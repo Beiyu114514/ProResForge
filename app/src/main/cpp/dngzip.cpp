@@ -59,7 +59,9 @@
 // 注意:libavutil/log.h 没有 extern "C" 保护(FFmpeg 的 libavutil 头是个例外),
 // C++ 里 include 会把 av_log 链成 C++ 符号 → 链接期 undefined symbol。
 extern "C" {
+#include <libavutil/frame.h>
 #include <libavutil/log.h>
+#include <libavutil/pixfmt.h>
 }
 
 // LibRaw 是 C++ 库(libraw.a 由 LibRaw-cmake 的 C++ target 产出),
@@ -292,8 +294,13 @@ int DngZip::open(int fd, int64_t len, std::string &err) {
     int64_t eocd = -1;
     for (int64_t i = win - 22; i >= 0; i--) {
         if (rd32(tail.data() + i) == kSigEOCD) {
-            eocd = tail_off + i;
-            break;                    // 最后一个 EOCD(注释里即便有同样的字节也罕见)
+            const int64_t cand = tail_off + i;
+            const uint16_t comment_len = rd16(tail.data() + i + 20);
+            // APPNOTE: 合法 EOCD 的 comment 必须精确结束于文件尾，防注释内伪造 PK\x05\x06 命中。
+            if (cand + 22 + (int64_t)comment_len == len) {
+                eocd = cand;
+                break;
+            }
         }
     }
     if (eocd < 0) {
@@ -495,7 +502,7 @@ int DngZip::open(int fd, int64_t len, std::string &err) {
             while (p + 4 <= xb.size()) {
                 uint16_t id = rd16(xb.data() + p);
                 uint16_t sz = rd16(xb.data() + p + 2);
-                if (p + 4 + sz > xb.size() || sz == 0) break;
+                if (p + 4 + sz > xb.size()) break; // sz == 0 为合法空 extra，仅跳过 4 字节头继续扫描
                 if (id == 0x0001) {
                     const uint8_t *v = xb.data() + p + 4;
                     const size_t sz_left = sz;              // extra 字段载荷长度
@@ -705,8 +712,6 @@ int DngZip::read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) {
         return 0;
     }
 
-    out.resize(ent.usize);
-
     if (ent.method != 8) {
         err = "zip 第 " + std::to_string(ordinal) + " 帧(" + ent.name +
               ")解压失败: 不支持的压缩方法 " + std::to_string((unsigned)ent.method);
@@ -721,6 +726,9 @@ int DngZip::read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) {
         out.clear();
         return -1;
     }
+
+    // 校验压缩方法与尺寸上限后再分配缓冲，防止恶意/损坏 zip 触发巨额内存申请
+    out.resize(ent.usize);
 
     // ---- deflate:raw inflate,1MB 一块喂,复用一次 z_stream ----------------------
     z_stream zs;
@@ -860,13 +868,17 @@ int DngZip::read_audio(std::vector<uint8_t> &out, std::string &err) {
     }
 
     // read_frame() 和 audio.wav 共用完全相同的本地头、store/deflate、尺寸和
-    // EOF 校验。临时把音频条目放入一个只有一项的帧表，避免复制另一份容易
-    // 漂移的 ZIP 解压实现；调用期间 DngZip 不会被其他线程访问。
+    // EOF 校验。临时把音频条目放入一个只有一项的帧表，用 RAII 守卫确保即便
+    // push_back / read_frame 抛出异常（如 std::bad_alloc），m_frames 也必被恢复。
     std::vector<DngZipEntry> saved;
     saved.swap(m_frames);
+    struct FrameListSwapGuard {
+        std::vector<DngZipEntry> &a;
+        std::vector<DngZipEntry> &b;
+        ~FrameListSwapGuard() { a.swap(b); }
+    } swap_guard{m_frames, saved};
     m_frames.push_back(m_audio);
     const int rc = read_frame(0, out, err);
-    m_frames.swap(saved);
     if (rc != 0) {
         err = "zip audio.wav 解压失败: " + err;
         return rc;
@@ -939,15 +951,60 @@ void apply_libraw_params(LibRaw &lr, DngQuality q, DngColorMode cm, DngMap map,
     }
 }
 
-} // namespace
+static bool ensure_gbrp16_frame(AVFrame *f, int fw, int fh,
+                                 std::atomic<int64_t> *hits,
+                                 std::atomic<int64_t> *misses) {
+    const int min_linesize = fw * static_cast<int>(sizeof(uint16_t));
+    if (f->buf[0] && f->buf[1] && f->buf[2] &&
+        f->width == fw && f->height == fh &&
+        f->format == AV_PIX_FMT_GBRP16LE &&
+        f->linesize[0] >= min_linesize &&
+        f->linesize[1] >= min_linesize &&
+        f->linesize[2] >= min_linesize &&
+        av_frame_is_writable(f)) {
+        f->pts = AV_NOPTS_VALUE;
+        if (hits) hits->fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    av_frame_unref(f);
+    f->format = AV_PIX_FMT_GBRP16LE;
+    f->width = fw;
+    f->height = fh;
+    if (av_frame_get_buffer(f, 32) < 0) return false;
+    if (misses) misses->fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
-int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
-                        DngQuality q, DngColorMode cm,
-                        std::vector<uint16_t> &out_rgb,
-                        int &w, int &h, std::string &err,
-                        int *raw_w_out, int *raw_h_out, DngMap map,
-                        bool want_half_size) {
-    out_rgb.clear();
+// GBRP16LE 平面序为 G(data[0]), B(data[1]), R(data[2]);linesize 单位为字节。
+static void unpack_to_gbrp16(const ushort (*img)[4], int w, int h,
+                             AVFrame *dst, const uint16_t *lut16) {
+    for (int y = 0; y < h; y++) {
+        const ushort *src = reinterpret_cast<const ushort *>(img + static_cast<size_t>(y) * static_cast<size_t>(w));
+        auto *g = reinterpret_cast<uint16_t *>(dst->data[0] + static_cast<size_t>(y) * static_cast<size_t>(dst->linesize[0]));
+        auto *b = reinterpret_cast<uint16_t *>(dst->data[1] + static_cast<size_t>(y) * static_cast<size_t>(dst->linesize[1]));
+        auto *r = reinterpret_cast<uint16_t *>(dst->data[2] + static_cast<size_t>(y) * static_cast<size_t>(dst->linesize[2]));
+        if (lut16) {
+            for (int x = 0; x < w; x++) {
+                r[x] = lut16[src[4 * x + 0]];
+                g[x] = lut16[src[4 * x + 1]];
+                b[x] = lut16[src[4 * x + 2]];
+            }
+        } else {
+            for (int x = 0; x < w; x++) {
+                r[x] = static_cast<uint16_t>(src[4 * x + 0]);
+                g[x] = static_cast<uint16_t>(src[4 * x + 1]);
+                b[x] = static_cast<uint16_t>(src[4 * x + 2]);
+            }
+        }
+    }
+}
+
+template <typename SinkFn>
+int dng_decode_with_sink(const uint8_t *buf, size_t size,
+                         DngQuality q, DngColorMode cm,
+                         int &w, int &h, std::string &err,
+                         int *raw_w_out, int *raw_h_out, DngMap map,
+                         bool want_half_size, SinkFn &&write_pixels) {
     w = 0;
     h = 0;
     if (raw_w_out) *raw_w_out = 0;
@@ -1046,8 +1103,7 @@ int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
         }
 
         // dcraw_process 之后 imgdata.image 是 [h][w][4](每像素 4 个 ushort 交错)。
-        // sRGB 输出时前 3 个就是 R/G/B,第 4 个是拾遗通道(相机 4 色 CFA 才有意义),
-        // 契约 §10.3 明确"取前 3 通道"。
+        // 取前 3 个通道(R/G/B),第 4 个是拾遗通道(相机 4 色 CFA 才有意义)。
         const int fw = (int)lr->imgdata.sizes.width;
         const int fh = (int)lr->imgdata.sizes.height;
         const ushort(*img)[4] = (const ushort(*)[4])lr->imgdata.image;
@@ -1070,15 +1126,10 @@ int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
             err = "DNG: 输出尺寸溢出";
             return -1;
         }
-        out_rgb.resize(pixels * 3);
-        for (int y = 0; y < fh; y++) {
-            const ushort *src = (const ushort *)(img + (size_t)y * (size_t)fw);
-            uint16_t *dst = out_rgb.data() + (size_t)y * (size_t)fw * 3;
-            for (int x = 0; x < fw; x++) {
-                dst[3 * x + 0] = (uint16_t)src[4 * x + 0];
-                dst[3 * x + 1] = (uint16_t)src[4 * x + 1];
-                dst[3 * x + 2] = (uint16_t)src[4 * x + 2];
-            }
+
+        if (!write_pixels(img, fw, fh, pixels, err)) {
+            lr->recycle();
+            return -1;
         }
         w = fw;
         h = fh;
@@ -1095,6 +1146,62 @@ int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
         err = "DNG: LibRaw 未知异常";
         return -1;
     }
+}
+
+} // namespace
+
+int dng_decode_to_gbrp16_frame(const uint8_t *buf, size_t size,
+                               DngQuality q, DngColorMode cm,
+                               AVFrame *dst_frame,
+                               int &w, int &h, std::string &err,
+                               int *raw_w_out, int *raw_h_out, DngMap map,
+                               bool want_half_size,
+                               std::atomic<int64_t> *pool_hits,
+                               std::atomic<int64_t> *pool_misses) {
+    if (!dst_frame) {
+        w = 0;
+        h = 0;
+        if (raw_w_out) *raw_w_out = 0;
+        if (raw_h_out) *raw_h_out = 0;
+        err = "DNG: dst_frame 为空";
+        return -1;
+    }
+    const uint16_t *lut16 =
+        (map == DngMap::APPLE_LOG) ? apple_log_lut16().data() : nullptr;
+    return dng_decode_with_sink(
+        buf, size, q, cm, w, h, err, raw_w_out, raw_h_out, map, want_half_size,
+        [&](const ushort (*img)[4], int fw, int fh, size_t, std::string &werr) -> bool {
+            if (!ensure_gbrp16_frame(dst_frame, fw, fh, pool_hits, pool_misses)) {
+                werr = "DNG: 分配 gbrp16le AVFrame 失败";
+                return false;
+            }
+            unpack_to_gbrp16(img, fw, fh, dst_frame, lut16);
+            return true;
+        });
+}
+
+int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
+                        DngQuality q, DngColorMode cm,
+                        std::vector<uint16_t> &out_rgb,
+                        int &w, int &h, std::string &err,
+                        int *raw_w_out, int *raw_h_out, DngMap map,
+                        bool want_half_size) {
+    out_rgb.clear();
+    return dng_decode_with_sink(
+        buf, size, q, cm, w, h, err, raw_w_out, raw_h_out, map, want_half_size,
+        [&](const ushort (*img)[4], int fw, int fh, size_t pixels, std::string &) -> bool {
+            out_rgb.resize(pixels * 3);
+            for (int y = 0; y < fh; y++) {
+                const ushort *src = (const ushort *)(img + (size_t)y * (size_t)fw);
+                uint16_t *dst = out_rgb.data() + (size_t)y * (size_t)fw * 3;
+                for (int x = 0; x < fw; x++) {
+                    dst[3 * x + 0] = (uint16_t)src[4 * x + 0];
+                    dst[3 * x + 1] = (uint16_t)src[4 * x + 1];
+                    dst[3 * x + 2] = (uint16_t)src[4 * x + 2];
+                }
+            }
+            return true;
+        });
 }
 
 } // namespace proresforge

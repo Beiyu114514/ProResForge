@@ -28,6 +28,8 @@
 //     工作线程」的判断都要走 thread_count(),不要直接摸某个容器。
 //     (2026-10-07 N-05 后续:零线程不再降级成「消费线程亲自解码」,start()
 //      直接返回 false —— 见 start() 内注释。)
+//     (阶段 1 零拷贝:改为模板 FrameQueue<Frame>,保留 using DngFrameQueue =
+//      FrameQueue<DngFrame> 兼容 host 单测;本头文件继续保持零 FFmpeg 依赖。)
 
 #ifndef PRORESFORGE_DNGFRAMEQ_H
 #define PRORESFORGE_DNGFRAMEQ_H
@@ -40,6 +42,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // 工作线程用 pthread 显式创建而不是 std::thread:std::thread 拿不到栈大小,
@@ -77,19 +80,27 @@ struct DngFrame {
     std::vector<uint16_t> rgb;     ///< rgb48le,长度 w*h*3
     int w = 0;
     int h = 0;
+
+    friend void swap(DngFrame &a, DngFrame &b) noexcept {
+        a.raw.swap(b.raw);
+        a.rgb.swap(b.rgb);
+        std::swap(a.w, b.w);
+        std::swap(a.h, b.h);
+    }
 };
 
-class DngFrameQueue {
+template <typename Frame>
+class FrameQueue {
 public:
     // 解码一帧:0 成功(<0 失败,err 带原因)。允许在多个线程上并发调用,
     // 但同一时刻不会有两个线程拿到同一个 index。
-    using DecodeFn = std::function<int(size_t index, DngFrame &out, std::string &err)>;
+    using DecodeFn = std::function<int(size_t index, Frame &out, std::string &err)>;
 
-    DngFrameQueue() = default;
-    ~DngFrameQueue() { stop(); }
+    FrameQueue() = default;
+    ~FrameQueue() { stop(); }
 
-    DngFrameQueue(const DngFrameQueue &) = delete;
-    DngFrameQueue &operator=(const DngFrameQueue &) = delete;
+    FrameQueue(const FrameQueue &) = delete;
+    FrameQueue &operator=(const FrameQueue &) = delete;
 
     /**
      * 按给定线程数/队列深度预取解码 total_frames 帧。
@@ -128,14 +139,14 @@ public:
      *
      * @return false = 已 seed 过或 start() 之后调用(忽略)。
      */
-    bool seed(DngFrame &&f);
+    bool seed(Frame &&f);
 
     /**
      * 按帧号顺序取下一帧解好的结果。
-     * @return kNextOk(帧已 move 进 out)/ kNextCancelled / kNextDrained;
+     * @return kNextOk(帧已 swap 进 out)/ kNextCancelled / kNextDrained;
      *         <0 失败(err 有原因)。
      */
-    int next(DngFrame &out, std::string &err);
+    int next(Frame &out, std::string &err);
 
     /** 请求取消:唤醒所有阻塞方,工作线程做完当前帧后退出。幂等。 */
     void cancel();
@@ -167,7 +178,7 @@ private:
 #if defined(PRFQ_USE_PTHREAD)
     static void *thread_trampoline(void *arg)
     {
-        static_cast<DngFrameQueue *>(arg)->worker_loop();
+        static_cast<FrameQueue<Frame> *>(arg)->worker_loop();
         return nullptr;
     }
 #endif
@@ -178,9 +189,9 @@ private:
     int      m_nthread = 1;
 
     struct Slot {
-        DngFrame frame;
-        size_t   seq   = 0;   // 属于哪一轮生产(防读到上一代残留的 ready)
-        bool     ready = false;
+        Frame  frame;
+        size_t seq   = 0;   // 属于哪一轮生产(防读到上一代残留的 ready)
+        bool   ready = false;
     };
     std::vector<Slot> m_slots;
 
@@ -196,7 +207,7 @@ private:
     std::string m_err;
 
     // seed() 暂存的首帧(m_slots/depth 要到 start() 才定型,故两段式落地)。
-    DngFrame m_seed_frame;
+    Frame    m_seed_frame;
     bool     m_seeded = false;   // seed() 已被调用过(只允许一次)
 
     std::vector<std::thread> m_workers;
@@ -208,7 +219,8 @@ private:
     bool m_started = false;
 };
 
-inline bool DngFrameQueue::seed(DngFrame &&f)
+template <typename Frame>
+inline bool FrameQueue<Frame>::seed(Frame &&f)
 {
     if (m_started || m_seeded) return false;   // 仅 start() 前、仅一次
     m_seed_frame = std::move(f);
@@ -216,7 +228,8 @@ inline bool DngFrameQueue::seed(DngFrame &&f)
     return true;
 }
 
-inline bool DngFrameQueue::start(size_t total_frames, DecodeFn fn, int nthreads, size_t depth)
+template <typename Frame>
+inline bool FrameQueue<Frame>::start(size_t total_frames, DecodeFn fn, int nthreads, size_t depth)
 {
     stop();
     m_total   = total_frames;
@@ -276,7 +289,7 @@ inline bool DngFrameQueue::start(size_t total_frames, DecodeFn fn, int nthreads,
         }
         for (int i = 0; i < m_nthread; i++) {
             pthread_t t;
-            int rc = pthread_create(&t, &attr, &DngFrameQueue::thread_trampoline, this);
+            int rc = pthread_create(&t, &attr, &FrameQueue<Frame>::thread_trampoline, this);
             if (rc == 0) {
                 m_threads.push_back(t);
             } else {
@@ -314,16 +327,18 @@ inline bool DngFrameQueue::start(size_t total_frames, DecodeFn fn, int nthreads,
     return true;
 }
 
-inline void DngFrameQueue::worker_loop()
+template <typename Frame>
+inline void FrameQueue<Frame>::worker_loop()
 {
     while (produce_one()) {}
 }
 
 // 解一帧并挂进环形队列。返回 false = 应该退出(出错/取消/没活了)。
-inline bool DngFrameQueue::produce_one()
+template <typename Frame>
+inline bool FrameQueue<Frame>::produce_one()
 {
     size_t seq;
-    DngFrame *target;   // 目标槽位(借引用,见下面「独占」的论证)
+    Frame *target;   // 目标槽位(借引用,见下面「独占」的论证)
     {
         std::unique_lock<std::mutex> lk(m_mu);
         // 等「有空位」或「没活了」或「出错/取消」。空位判定用未完成帧数
@@ -371,7 +386,8 @@ inline bool DngFrameQueue::produce_one()
     return true;
 }
 
-inline int DngFrameQueue::next(DngFrame &out, std::string &err)
+template <typename Frame>
+inline int FrameQueue<Frame>::next(Frame &out, std::string &err)
 {
     // L-8:start() 之前或 stop() 之后调用是调用方 bug。stop() 里 m_slots.clear()
     // 之后 m_slots 为空,继续走到下面的 m_slots[m_consumed % m_depth] 就是空
@@ -409,21 +425,18 @@ inline int DngFrameQueue::next(DngFrame &out, std::string &err)
     if (m_consumed >= m_total) { err = "队列已取空(正常收尾)"; return kNextDrained; }
 
     Slot &s = m_slots[m_consumed % m_depth];
-    // **swap 而不是 move**:把 buffer 的所有权换回来,槽位里留下的是调用方上一帧
-    // 用过的那块容量(72MB / 15.7MB)。这样 worker 解下一轮时直接往里 resize,不用
-    // 每帧重新 mmap 一遍 —— 335 帧就省掉 335 次 72MB + 335 次 15.7MB 的
-    // mmap/munmap,峰值内存也随之更稳。
-    out.raw.swap(s.frame.raw);
-    out.rgb.swap(s.frame.rgb);
-    out.w = s.frame.w;
-    out.h = s.frame.h;
+    // **swap 而不是 move**:把 buffer/AVFrame 句柄的所有权换回槽位,避免每帧
+    // 重新分配或 mmap/munmap 大块缓冲。ADL 优先匹配 Frame 自身的 swap()。
+    using std::swap;
+    swap(out, s.frame);
     s.ready = false;
     m_consumed++;
     m_cv_prod.notify_one();   // 放一个空位出来
     return kNextOk;
 }
 
-inline void DngFrameQueue::cancel()
+template <typename Frame>
+inline void FrameQueue<Frame>::cancel()
 {
     {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -434,7 +447,8 @@ inline void DngFrameQueue::cancel()
     m_cv_cons.notify_all();
 }
 
-inline void DngFrameQueue::stop()
+template <typename Frame>
+inline void FrameQueue<Frame>::stop()
 {
     if (!m_started) return;
     // 若调用方没 cancel 就 stop,先把工作线程放出来,否则 join 会卡死。
@@ -452,12 +466,8 @@ inline void DngFrameQueue::stop()
     m_started = false;
     // seed() 的两段式落地:stop() 会清掉 m_seed_frame 搬进去的 slot,所以
     // m_seeded 在这里复位,好让同一个对象能再 start(本类目前只 start 一次)。
-    m_seed_frame.raw.clear();
-    m_seed_frame.raw.shrink_to_fit();
-    m_seed_frame.rgb.clear();
-    m_seed_frame.rgb.shrink_to_fit();
-    m_seed_frame.w = 0;
-    m_seed_frame.h = 0;
+    // 用默认构造复位同时兼容 DngFrame(释放 vector)与 AVFrame 句柄(av_frame_free)。
+    m_seed_frame = Frame{};
     m_seeded = false;
     // 重置回「未取消」,好让同一个对象能再次 start(本类目前只 start 一次,但保持干净)
     {
@@ -467,6 +477,8 @@ inline void DngFrameQueue::stop()
     }
     m_cancel_flag.store(false, std::memory_order_relaxed);
 }
+
+using DngFrameQueue = FrameQueue<DngFrame>;
 
 } // namespace proresforge
 

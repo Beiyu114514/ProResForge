@@ -14,10 +14,16 @@
 #ifndef PRORESFORGE_DNGZIP_H
 #define PRORESFORGE_DNGZIP_H
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+struct AVFrame;
 
 namespace proresforge {
 
@@ -140,6 +146,54 @@ enum class DngMap : int {
  *                     复位,不会被上一帧的档位字段污染。
  * @return 0 成功;<0 失败,err 有原因(LibRaw 错误码会被格式化成文字)。
  */
+/**
+ * 16-bit Apple Log OETF 预计算查表(128 KiB,R/G/B 共用)。
+ * 常数来自 docs/INTERFACES.md §10.4(Apple 白皮书 2023-09),不可改动。
+ * C++11 magic static 初始化,天然无锁线程安全。
+ * 锚点:0→9861, 655→13665, 11796→31999, 65535→45518。
+ */
+inline const std::array<uint16_t, 65536> &apple_log_lut16() {
+    static const std::array<uint16_t, 65536> kLut = [] {
+        std::array<uint16_t, 65536> t{};
+        constexpr double kR0 = -0.05641088;
+        constexpr double kRt = 0.01;
+        constexpr double kC = 47.28711236;
+        constexpr double kBeta = 0.00964052;
+        constexpr double kGamma = 0.08550479;
+        constexpr double kDelta = 0.69336945;
+        for (uint32_t x = 0; x < 65536; ++x) {
+            const double r = static_cast<double>(x) / 65535.0;
+            const double p = (r >= kRt)
+                ? (kGamma * std::log2(r + kBeta) + kDelta)
+                : (kC * (r - kR0) * (r - kR0));
+            const long long v = std::llround(p * 65535.0);
+            t[x] = static_cast<uint16_t>(std::clamp<long long>(v, 0, 65535));
+        }
+        return t;
+    }();
+    return kLut;
+}
+
+/**
+ * 阶段 1 零拷贝解包:LibRaw 直接写入调用方持有的 AV_PIX_FMT_GBRP16LE AVFrame,
+ * 消除 out_rgb 缓冲 + 二次 memcpy + swscale rgb48le→gbrp16 重排。
+ * 若 map == DngMap::APPLE_LOG,在解包循环内直接查 apple_log_lut16(),
+ * 不再需要 filtergraph 里的 lutrgb 节点。
+ *
+ * 复用规则:仅当 dst_frame 尺寸/格式一致且 av_frame_is_writable(dst_frame) 为真
+ * (buf[0..2] 引用计数均为 1)时原地复用,否则 av_frame_unref 后重新分配。
+ * 注意 GBRP16LE 平面序为 data[0]=G, data[1]=B, data[2]=R,linesize 单位为字节。
+ */
+int dng_decode_to_gbrp16_frame(const uint8_t *buf, size_t size,
+                               DngQuality q, DngColorMode cm,
+                               AVFrame *dst_frame,
+                               int &w, int &h, std::string &err,
+                               int *raw_w = nullptr, int *raw_h = nullptr,
+                               DngMap map = DngMap::NONE,
+                               bool want_half_size = false,
+                               std::atomic<int64_t> *pool_hits = nullptr,
+                               std::atomic<int64_t> *pool_misses = nullptr);
+
 int dng_decode_to_rgb48(const uint8_t *buf, size_t size,
                         DngQuality q, DngColorMode cm,
                         std::vector<uint16_t> &out_rgb,

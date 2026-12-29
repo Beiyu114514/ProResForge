@@ -411,12 +411,8 @@ std::string collect_media_info(int fd, int64_t length)
     if (fd_io_open_input(fd, length, &ic, &ioctx, &pb, &buf) < 0) {
         return std::string();   // fd 由 fd_guard 关
     }
-
-    // 探测上限(只取头部参数;mov 的编解码/尺寸/旋转/色彩全在 stsd/colr/display matrix):
-    // 默认 5MB/5s 会让 find_stream_info 对 MotionCam 4K 4444XQ(单帧 10+MB)反复试解码,
-    // 手机上一次探测就是数秒,多文件排队时 UI 像卡死。收紧后拿到首帧即停,毫秒级返回。
-    ic->probesize = 2 * 1024 * 1024;
-    ic->max_analyze_duration = 1 * AV_TIME_BASE;
+    // 注：nativeInfo 不对 ic 调 avformat_find_stream_info（只读 avformat_open_input
+    // 解析出的容器/流头），故此处不再设置死代码 ic->probesize / max_analyze_duration。
 
     Spec kv;
     const AVRational utb = { 1, AV_TIME_BASE };   // 微秒时基
@@ -571,6 +567,9 @@ Java_com_proresforge_app_engine_FFmpeg_nativeRun(JNIEnv *env, jobject thiz,
     if (spec) {
         const char *chars = env->GetStringUTFChars(spec, nullptr);
         if (!chars) {
+            // GetStringUTFChars OOM 可能挂起 Java 异常;既然已自行 close fd 并返回
+            // AVERROR(ENOMEM),必须先清异常,防止 Kotlin 侧再进 catch 重复 close fd。
+            if (env->ExceptionCheck()) env->ExceptionClear();
             if (owns_lifecycle) proresforge::end_transcode();
             if (fd >= 0) close(fd);
             if (outFd >= 0 && outFd != fd) close(outFd);

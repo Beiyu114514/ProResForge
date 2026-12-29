@@ -19,6 +19,7 @@
 #include "strspec.h"
 #include "transcode.h"
 #include "dngzip.h"
+#include "pf_filtergraph.h"
 
 #include <cstdio>
 #include <cstring>
@@ -80,18 +81,7 @@ int jpeg_q_from_quality(int quality)
     return qs;
 }
 
-// 转义 filter 选项字符串里的特殊字符(LUT 路径可能带 ':' 等)
-std::string esc_path(const char *p)
-{
-    std::string s;
-    if (!p) return s;
-    for (const char *q = p; *q; ++q) {
-        if (*q == ':' || *q == ';' || *q == ',' || *q == '\'' || *q == '\\')
-            s.push_back('\\');
-        s.push_back(*q);
-    }
-    return s;
-}
+// 转义 filter 选项字符串里的特殊字符(已收敛至 pf_filtergraph.h)
 
 // ---------------------------------------------------------------------------
 // 内存 AVIO(mjpeg 输出):顺序追加写,只响应 AVSEEK_SIZE
@@ -217,7 +207,8 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         size_t idx = (size_t)(at_us < 0 ? 0 : at_us);
         if (idx >= dngzip.frame_count()) idx = dngzip.frame_count() - 1;
         std::vector<uint8_t> buf;
-        std::vector<uint16_t> rgb;
+        cand = av_frame_alloc();
+        if (!cand) goto cleanup;
         int w = 0, h = 0;
         bool got = false;
         for (size_t i = idx; i < dngzip.frame_count() && i - idx < (size_t)kPreviewBackscan; i++) {
@@ -228,15 +219,11 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
                 continue;
             }
             // N-7:预览按 JNI 传入的 dngq/dngcolor/dngmap 解,和转码 spec 一致;
-            // 不再写死 FAST/CAMERA(否则预览和成品画质/白平衡不一致)。
-            // N-08:want_half_size=true —— 预览只要「看得见的图」。4096x3072
-            // 全幅 RGB48 ≈ 72MB 解码占用,而预览输出上限 kPreviewMaxBytes
-            // 只有 64MB,全幅预览在编码前就撑爆;半尺寸输出 ≈18MB,长边缩放
-            // (见下面目标尺寸段)再把 640 边的 mjpeg 压到几十 KB。
-            // 注意这是**显式的降采样解码参数**(默认关),不是偷偷把档位换成
-            // FAST:demosaic 画质档 q 原样透传。
-            if (dng_decode_to_rgb48(buf.data(), buf.size(), dq, dcm, rgb, w, h, derr,
-                                    nullptr, nullptr, (DngMap)dng_map, true) != 0) {
+            // N-08:want_half_size=true —— 预览只要「看得见的图」,半尺寸避免 4K 全幅压力。
+            // 阶段 1 零拷贝:直接解包进 cand(gbrp16le),applelog 在解包循环内查
+            // 128 KiB 预计算表烘焙,消除临时 rgb vector + memcpy + lutrgb 节点。
+            if (dng_decode_to_gbrp16_frame(buf.data(), buf.size(), dq, dcm, cand, w, h, derr,
+                                           nullptr, nullptr, (DngMap)dng_map, true) != 0) {
                 av_log(nullptr, AV_LOG_WARNING, "preview: 第 %zu 帧解码:%s\n", i + 1,
                        derr.c_str());
                 continue;
@@ -249,23 +236,10 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
             av_log(nullptr, AV_LOG_ERROR, "preview: 目标帧起全部解不开,无预览\n");
             goto cleanup;
         }
-        cand = av_frame_alloc();
-        if (!cand) goto cleanup;
-        cand->format = AV_PIX_FMT_RGB48LE;
-        cand->width = w;
-        cand->height = h;
         cand->pts = 0;
         cand->sample_aspect_ratio = (AVRational){ 1, 1 };
-        if (av_frame_get_buffer(cand, 32) < 0) goto cleanup;
-        for (int y = 0; y < h; y++) {
-            uint8_t *dst = cand->data[0] + (size_t)y * (size_t)cand->linesize[0];
-            const uint16_t *src = rgb.data() + (size_t)y * (size_t)w * 3;
-            memcpy(dst, (const void *)src, (size_t)w * 3 * sizeof(uint16_t));
-        }
         buf.clear();
         buf.shrink_to_fit();
-        rgb.clear();
-        rgb.shrink_to_fit();
         av_log(nullptr, AV_LOG_INFO, "preview: zip 帧 %zu/%zu 预览成功(%dx%d)\n", idx + 1,
                dngzip.frame_count(), w, h);
         goto zip_ready;
@@ -440,50 +414,23 @@ zip_ready:
         std::string descr = "[in]";
 
         // 先做几何旋转(与转码 rotate=auto 同序:rotate → scale → LUT)
-        if (rot_deg == 90) descr += "transpose=clock,";
-        else if (rot_deg == 270) descr += "transpose=cclock,";
-        else if (rot_deg == 180) descr += "hflip,vflip,";
+        pf_append_rotation(descr, rot_deg);
 
-        // R12-7:applelog 档 LibRaw 出线性 Rec.2020(dngzip.cpp output_color=8),
-        // 曲线由滤镜层烘 —— transcode.cpp build_descr 在进 LUT 前于 16 位域套
-        // lutrgb,预览必须补同一段,否则 DNG 预览偏暗/高反差,违反契约 §2。
-        // 表达式逐字同步自 transcode.cpp(改须两处同改);触发条件同样限定
-        // DNG zip 源 + applelog 映射(与 build_descr 的判定一一对应)。
-        if (zip_src && dng_map == (int)DngMap::APPLE_LOG) {
-            const char *oetf =
-                "if(gte(val/65535,0.01),0.08550479*log(val/65535+0.00964052)/"
-                "0.6931471805599453+0.69336945,47.28711236*pow(val/65535+0.05641088,2))*65535";
-            descr += "format=gbrp16,lutrgb=r='";
-            descr += oetf;
-            descr += "':g='";
-            descr += oetf;
-            descr += "':b='";
-            descr += oetf;
-            descr += "',format=gbrp,";
-        }
+        // 阶段 1:applelog 曲线已在 dng_decode_to_gbrp16_frame 解包时查表烘进
+        // gbrp16le,这里不再插入 lutrgb;有 LUT 时 applelog 保留 16-bit gbrp16le
+        // 与转码管线同精度。注意 JFIF JPEG(yuvj420p)无 BT.2020 矩阵标签,Android
+        // BitmapFactory 固定按 BT.601 full-range 解码,故预览缩放绝不写
+        // out_color_matrix=bt2020nc,避免编码/解码矩阵错配引起预览色偏。
+        const bool is_applelog = zip_src && dng_map == (int)DngMap::APPLE_LOG;
 
         if (use_lut) {
-            const std::string lut = esc_path(lut_path);
-            // n6.1 lut3d 只支持 RGB planar(ARGB/…/GBRP/…/GBRP16),8 位预览转 gbrp
-            descr += "format=gbrp,";
-            if (intensity >= 0.999) {
-                // 全强度:直接过 LUT
-                descr += "lut3d=file=" + lut + ":interp=tetrahedral,";
-            } else {
-                // 部分强度:split 出原图 + LUT 图,按 all_opacity 混合
-                char op[32];
-                std::snprintf(op, sizeof(op), "%.4f", intensity);
-                descr += "split=2[a][b];";
-                descr += "[a]lut3d=file=" + lut + ":interp=tetrahedral[ga];";
-                // R12-1:blend 的 all_opacity 作用于第一个输入,LUT 路必须作 top,
-                // 与 transcode.cpp 对应分支([ga][gb])接线同序,否则强度语义互补反转。
-                descr += "[ga][b]blend=all_mode=normal:all_opacity=" + std::string(op) + ",";
-            }
+            pf_append_lut3d(descr, lut_path, intensity, is_applelog ? nullptr : "gbrp", false);
         }
 
         {
-            char tail[64];
-            std::snprintf(tail, sizeof(tail), "scale=%d:%d:flags=lanczos,format=yuvj420p", dw, dh);
+            char tail[128];
+            std::snprintf(tail, sizeof(tail),
+                          "scale=%d:%d:flags=lanczos,format=yuvj420p", dw, dh);
             descr += tail;
         }
         descr += "[out]";

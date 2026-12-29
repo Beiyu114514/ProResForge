@@ -115,7 +115,8 @@ AVIOContext *fd_io_new_avio(FdIoCtx *ctx, int buffer_size, bool for_write, uint8
 // "pb 未建成时的兜底",pb 存在时会被置空、绝不单独释放(否则双free)。
 void fd_io_free_avio(AVIOContext **pb, uint8_t **buf);
 
-// 打开输入:alloc context、挂自定义 pb、avformat_open_input(url="")、find_stream_info。
+// 打开输入:alloc context、挂自定义 pb、avformat_open_input(url="")。
+// 不调用 avformat_find_stream_info(如需流级分析，由调用方按需调用)。
 // 成功返回 0 并把四样东西都写回给调用者(由 fd_io_free_input 统一释放)。
 // fd 不在此关闭。
 int fd_io_open_input(int fd, int64_t length,

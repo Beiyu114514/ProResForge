@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# test-host-cpp.sh —— 纯宿主 C++17 单元测试(零 FFmpeg / LibRaw 依赖)。
+# 覆盖:
+#   * dngzip.h: apple_log_lut16() 4 个契约锚点、单调性、128 KiB 大小
+#   * dngframeq.h: DngFrameQueue 兼容性 + FrameQueue<DngFakeAvFrame> 零拷贝 swap/seed/报错
+#   * pf_tuning.h: moov_size 估算边界、/proc/meminfo 解析、MemAvailable 预算夹取、fps
+#   * pf_filtergraph.h: 转义、旋转、LUT 全/半强度([ga][b] 顺序)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+cat > "$TMP/host_tests.cpp" <<'CPP'
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "dngframeq.h"
+#include "dngzip.h"
+#include "pf_filtergraph.h"
+#include "pf_tuning.h"
+
+struct FakeAvFrame {
+    int id = -1;
+    int refcount = 1;
+    int value = -1;
+};
+
+static std::atomic<int> g_allocs{0};
+static std::atomic<int> g_frees{0};
+
+struct DngFakeAvFrame {
+    std::vector<uint8_t> raw;
+    FakeAvFrame *avf = nullptr;
+    int w = 0;
+    int h = 0;
+
+    DngFakeAvFrame() = default;
+    ~DngFakeAvFrame() {
+        if (avf) {
+            g_frees.fetch_add(1, std::memory_order_relaxed);
+            delete avf;
+            avf = nullptr;
+        }
+    }
+    DngFakeAvFrame(const DngFakeAvFrame &) = delete;
+    DngFakeAvFrame &operator=(const DngFakeAvFrame &) = delete;
+    DngFakeAvFrame(DngFakeAvFrame &&o) noexcept
+        : raw(std::move(o.raw)), avf(o.avf), w(o.w), h(o.h) {
+        o.avf = nullptr; o.w = 0; o.h = 0;
+    }
+    DngFakeAvFrame &operator=(DngFakeAvFrame &&o) noexcept {
+        if (this != &o) {
+            raw = std::move(o.raw);
+            if (avf) { g_frees.fetch_add(1, std::memory_order_relaxed); delete avf; }
+            avf = o.avf; o.avf = nullptr; w = o.w; h = o.h; o.w = 0; o.h = 0;
+        }
+        return *this;
+    }
+    friend void swap(DngFakeAvFrame &a, DngFakeAvFrame &b) noexcept {
+        a.raw.swap(b.raw); std::swap(a.avf, b.avf); std::swap(a.w, b.w); std::swap(a.h, b.h);
+    }
+};
+
+static void test_apple_log_lut() {
+    const auto &lut = proresforge::apple_log_lut16();
+    assert(sizeof(lut) == 65536 * 2);
+    assert(lut[0] == 9861);
+    assert(lut[655] == 13665);
+    assert(lut[11796] == 31999);
+    assert(lut[65535] == 45518);
+    for (size_t i = 0; i < 65535; ++i) assert(lut[i] <= lut[i + 1]);
+    assert(&lut == &proresforge::apple_log_lut16());
+    std::printf("[ok] apple_log_lut16\n");
+}
+
+static void test_tuning() {
+    using namespace proresforge;
+    assert(is_faststart_container("mp4"));
+    assert(is_faststart_container("mov"));
+    assert(!is_faststart_container("webm"));
+    assert(!is_faststart_container(nullptr));
+
+    assert(std::fabs(effective_fps(30000, 1001) - 29.97002997) < 1e-5);
+    assert(effective_fps(0, 1) == 0.0);
+
+    // 未知帧数与时长 → 返回 0(回退平移 faststart)
+    assert(estimate_reserved_moov_size(-1, 0, 25, 1, true) == 0);
+    // 短片下限 64 KiB(不再残留 256 KiB 占位)
+    const int64_t m10 = estimate_reserved_moov_size(10, 400000, 25, 1, false);
+    assert(m10 >= 64LL * 1024LL && m10 < 128LL * 1024LL);
+    // 升帧场景(源 240 帧 10s，输出 60fps 实出 600 帧):应按 duration * out_fps 取更大值
+    const int64_t m_up = estimate_reserved_moov_size(240, 10000000LL, 60, 1, false);
+    const int64_t m_600 = estimate_reserved_moov_size(600, 10000000LL, 60, 1, false);
+    assert(m_up == m_600);
+    // 900 帧 25fps 带音轨:远大于 64 KiB 且小于 2 MiB
+    const int64_t m900 = estimate_reserved_moov_size(900, 36000000LL, 25, 1, true);
+    assert(m900 >= 256LL * 1024LL && m900 < 2LL * 1024LL * 1024LL);
+    // 超长视频超出 64 MiB 安全上限 → 返回 0 回退 faststart_move_moov(绝不向下钳制)
+    assert(estimate_reserved_moov_size(5000000LL, 0, 60, 1, true) == 0);
+
+    // /proc/meminfo 解析与预算夹取
+    const char *sample = "MemTotal:       12288000 kB\nMemAvailable:    4194304 kB\n";
+    assert(parse_mem_available_bytes(sample) == 4194304LL * 1024LL);
+    assert(parse_mem_available_bytes("MemTotal: 100 kB\n") == 0);
+    assert(parse_mem_available_bytes(nullptr) == 0);
+
+    constexpr int64_t kMiB = 1024LL * 1024LL;
+    assert(compute_dng_mem_budget_bytes(0) == 1024LL * kMiB);           // 缺失回退 1 GiB
+    assert(compute_dng_mem_budget_bytes(512LL * kMiB) == 384LL * kMiB); // 下限 384 MiB
+    assert(compute_dng_mem_budget_bytes(2000LL * kMiB) == 700LL * kMiB);
+    assert(compute_dng_mem_budget_bytes(16384LL * kMiB) == 1536LL * kMiB); // 上限 1.5 GiB
+    std::printf("[ok] pf_tuning\n");
+}
+
+static void test_filtergraph() {
+    using namespace proresforge;
+    assert(pf_esc_filter_opt("a:b,c;d'e\\f") == "a\\:b\\,c\\;d\\'e\\\\f");
+
+    std::string d;
+    pf_append_rotation(d, 90);
+    assert(d == "transpose=clock,");
+    d.clear();
+    pf_append_rotation(d, 270);
+    assert(d == "transpose=cclock,");
+    d.clear();
+    pf_append_rotation(d, 180);
+    assert(d == "hflip,vflip,");
+
+    d.clear();
+    pf_append_lut3d(d, "/tmp/a:b.cube", 1.0, nullptr, false);
+    assert(d == "lut3d=file=/tmp/a\\:b.cube:interp=tetrahedral,");
+
+    d.clear();
+    pf_append_lut3d(d, "/a.cube", 0.5, nullptr, false);
+    assert(d == "split=2[a][b];[a]lut3d=file=/a.cube:interp=tetrahedral[ga];[ga][b]blend=all_mode=normal:all_opacity=0.5000,");
+
+    d.clear();
+    pf_append_lut3d(d, "/a.cube", 0.5, "gbrp16", true);
+    assert(d == "split=2[a][b];[a]format=gbrp16,lut3d=file=/a.cube:interp=tetrahedral[ga];[b]format=gbrp16[gb];[ga][gb]blend=all_mode=normal:all_opacity=0.5000,");
+
+    d.clear();
+    pf_append_lut3d(d, "/a.cube", 0.0, "gbrp", false);
+    assert(d.empty());
+    std::printf("[ok] pf_filtergraph\n");
+}
+
+static void test_queues() {
+    proresforge::DngFrameQueue dq;
+    proresforge::DngFrame ds;
+    ds.rgb = {0, 1, 2};
+    assert(dq.seed(std::move(ds)));
+    assert(dq.start(100, [](size_t idx, proresforge::DngFrame &out, std::string &) {
+        out.rgb.resize(3);
+        out.rgb[0] = (uint16_t)idx;
+        out.rgb[1] = (uint16_t)(idx + 1);
+        out.rgb[2] = (uint16_t)(idx + 2);
+        return 0;
+    }, 4, 2));
+    proresforge::DngFrame df;
+    std::string err;
+    for (size_t i = 0; i < 100; ++i) {
+        assert(dq.next(df, err) == proresforge::DngFrameQueue::kNextOk);
+        assert(df.rgb[0] == (uint16_t)i && df.rgb[1] == (uint16_t)(i + 1));
+    }
+    assert(dq.next(df, err) == proresforge::DngFrameQueue::kNextDrained);
+    dq.stop();
+
+    g_allocs = 0; g_frees = 0;
+    {
+        proresforge::FrameQueue<DngFakeAvFrame> q;
+        DngFakeAvFrame seed;
+        seed.avf = new FakeAvFrame{0, 1, 0};
+        g_allocs.fetch_add(1);
+        assert(q.seed(std::move(seed)));
+        assert(q.start(150, [](size_t idx, DngFakeAvFrame &out, std::string &) {
+            if (!out.avf) { out.avf = new FakeAvFrame{(int)idx, 1, (int)idx}; g_allocs.fetch_add(1); }
+            else { assert(out.avf->refcount == 1); out.avf->value = (int)idx; }
+            return 0;
+        }, 4, 2));
+        DngFakeAvFrame out;
+        for (size_t i = 0; i < 150; ++i) {
+            assert(q.next(out, err) == proresforge::FrameQueue<DngFakeAvFrame>::kNextOk);
+            assert(out.avf && out.avf->value == (int)i);
+        }
+        q.stop();
+        assert(g_allocs.load() == 3);
+    }
+    assert(g_allocs.load() == g_frees.load());
+    std::printf("[ok] dngframeq\n");
+}
+
+int main() {
+    test_apple_log_lut();
+    test_tuning();
+    test_filtergraph();
+    test_queues();
+    return 0;
+}
+CPP
+
+CXX="${CXX:-g++}"
+CXXFLAGS=(-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -I"$ROOT/app/src/main/cpp")
+if "$CXX" "${CXXFLAGS[@]}" -fsanitize=address,undefined "$TMP/host_tests.cpp" -o "$TMP/host_tests_san" 2>/dev/null; then
+    "$TMP/host_tests_san"
+else
+    "$CXX" "${CXXFLAGS[@]}" "$TMP/host_tests.cpp" -o "$TMP/host_tests"
+    "$TMP/host_tests"
+fi
