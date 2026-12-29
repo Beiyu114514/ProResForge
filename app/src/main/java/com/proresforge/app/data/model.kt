@@ -118,6 +118,9 @@ enum class DngMap(val labelRes: Int) {
     }
 }
 
+/** 应用界面外观模式(默认 Darkroom 专业暗房深色)。 */
+enum class AppThemeMode { DARK, LIGHT, SYSTEM }
+
 /** 画质档位。 */
 enum class QualityTier { HIGH, MEDIUM, LOW }
 
@@ -231,5 +234,13 @@ data class HistoryItem(
     /** DNG zip 的总帧数(DNG 序列 zip 才有意义;普通容器 0)。 */
     val frames: Long = 0L,
     /** 任务使用的帧率(zip 时为用户显式选择;0 = 跟随源)。 */
-    val fps: Int = 0
+    val fps: Int = 0,
+    /** 历史配方回填字段(带默认值,100% 向后兼容旧版 jobs.json)。 */
+    val tier: QualityTier = QualityTier.MEDIUM,
+    val tenBit: Boolean = false,
+    val scale: ScaleMode = ScaleMode.ORIG,
+    val audio: AudioMode = AudioMode.COPY,
+    val dngQuality: DngQuality = DngQuality.BALANCED,
+    val dngColor: DngColorMode = DngColorMode.CAMERA,
+    val dngMap: DngMap = DngMap.NONE
 )

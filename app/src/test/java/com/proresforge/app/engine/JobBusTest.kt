@@ -162,6 +162,20 @@ class JobBusTest {
         assertEquals(JobState.FAILED, record(id).state)
     }
 
+    @Test
+    fun cancelAllCancelsRunningAndQueuedButKeepsDone() {
+        val ids = JobBus.enqueue(listOf(spec("done"), spec("run"), spec("queued")))
+        assertTrue(JobBus.begin(ids[0]))
+        JobBus.finish(ids[0], JobState.DONE, null, 10L, 1L, 20L)
+        assertTrue(JobBus.begin(ids[1]))
+
+        JobBus.cancelAll()
+
+        assertEquals(JobState.DONE, record(ids[0]).state)
+        assertEquals(JobState.CANCELLED, record(ids[1]).state)
+        assertEquals(JobState.CANCELLED, record(ids[2]).state)
+    }
+
     // ------------------------------------------------------------------ removeQueued / clearFinished
 
     @Test

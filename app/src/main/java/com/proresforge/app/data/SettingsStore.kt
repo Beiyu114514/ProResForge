@@ -82,6 +82,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_LUT_NAME, null)
         set(value) = prefs.edit().putString(KEY_LUT_NAME, value).apply()
 
+    /** 外观主题模式(默认 DARK 专业暗房中性黑)。 */
+    var themeMode: AppThemeMode
+        get() = enumOr(prefs.getString(KEY_THEME_MODE, null), AppThemeMode.DARK)
+        set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
+
     private companion object {
         const val PREFS_NAME = "proresforge"
         const val KEY_FORMAT = "format"
@@ -97,6 +102,7 @@ class SettingsStore(context: Context) {
         const val KEY_DNGQ = "dng_quality"
         const val KEY_DNGCOLOR = "dng_color"
         const val KEY_DNGMAP = "dng_map"
+        const val KEY_THEME_MODE = "theme_mode"
     }
 }
 

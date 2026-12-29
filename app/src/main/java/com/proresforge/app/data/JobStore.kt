@@ -76,7 +76,14 @@ class JobStore internal constructor(private val file: File) {
             durationMs = record.durationMs,
             outputUriString = record.spec.outputUri.toString(),
             frames = record.totalFrames,
-            fps = record.spec.fps.fps
+            fps = record.spec.fps.fps,
+            tier = record.spec.tier,
+            tenBit = record.spec.tenBit,
+            scale = record.spec.scale,
+            audio = record.spec.audio,
+            dngQuality = record.spec.dngQuality,
+            dngColor = record.spec.dngColor,
+            dngMap = record.spec.dngMap
         )
         mutex.withLock {
             if (!loaded) loadLocked()

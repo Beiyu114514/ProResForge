@@ -93,4 +93,22 @@ class HistoryItemSerializationTest {
         )
         assertEquals(OutFormat.PRORES, byName.format)
     }
+
+    @Test
+    fun roundTripRecipeFieldsForReuse() {
+        val rich = item.copy(
+            format = OutFormat.H265,
+            state = JobState.DONE,
+            tier = QualityTier.HIGH,
+            tenBit = true,
+            scale = ScaleMode.P1080,
+            audio = AudioMode.AAC,
+            dngQuality = DngQuality.FINE,
+            dngColor = DngColorMode.D65,
+            dngMap = DngMap.APPLE_LOG,
+        )
+        val encoded = Json.encodeToString(HistoryItem.serializer(), rich)
+        val decoded = Json.decodeFromString(HistoryItem.serializer(), encoded)
+        assertEquals(rich, decoded)
+    }
 }

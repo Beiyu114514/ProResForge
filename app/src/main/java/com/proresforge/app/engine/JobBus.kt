@@ -118,6 +118,38 @@ object JobBus {
         }
     }
 
+    /** 取消队列中全部未终结(RUNNING/QUEUED)的任务;终态任务原样保留。 */
+    fun cancelAll() {
+        synchronized(lock) {
+            val hasRunning = _jobs.value.values.any { it.state == JobState.RUNNING }
+            if (hasRunning) {
+                try {
+                    FFmpeg.nativeCancel()
+                } catch (_: Throwable) {
+                    // .so 未就绪时忽略
+                }
+            }
+            val now = System.currentTimeMillis()
+            _jobs.update { map ->
+                var changed = false
+                val next = LinkedHashMap<String, JobRecord>(map.size)
+                map.forEach { (k, v) ->
+                    if (v.state == JobState.RUNNING || v.state == JobState.QUEUED) {
+                        changed = true
+                        next[k] = v.copy(
+                            state = JobState.CANCELLED,
+                            stage = STAGE_CANCELLED,
+                            endedAt = now
+                        )
+                    } else {
+                        next[k] = v
+                    }
+                }
+                if (changed) next else map
+            }
+        }
+    }
+
     /** 清掉已终结(DONE/FAILED/CANCELLED)的任务;队列与当前任务不受影响。 */
     fun clearFinished() {
         synchronized(lock) {
