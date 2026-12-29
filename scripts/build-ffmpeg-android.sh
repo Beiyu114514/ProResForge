@@ -701,9 +701,6 @@ EOF
         log "[skip] ${abi} libvpx.a 已安装"
     fi
 
-    # 三个静态库的 .pc 装好后,ffmpeg 的 pkg-config 探测才能找到它们
-    export PKG_CONFIG_PATH="${prefix}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-
     # -----------------------------------------------------------------------
     # 4) FFmpeg 6.1 —— 共享库,装到同一 prefix
     # -----------------------------------------------------------------------
@@ -718,6 +715,8 @@ EOF
 
     (
         cd "${ff_dir}"
+        # 仅在本子壳内设置当前 ABI 的 PKG_CONFIG_PATH，避免污染父 shell 导致下一 ABI 串库。
+        export PKG_CONFIG_PATH="${prefix}/lib/pkgconfig"
         make distclean >/dev/null 2>&1 || true
 
         # 说明(两处与委托清单/契约字面不同,原因见注释):
@@ -787,21 +786,25 @@ EOF
     # 发布用的 .so 被 strip 过,llvm-nm 只剩 171 个公共 API 符号,
     # ff_libx264_encoder 这种内部注册符号查不到(实测 arm64 产物)。
     # -----------------------------------------------------------------------
-    local ff_cfg="${ff_dir}/ffbuild/config.mak"
-    if [[ ! -f "${ff_cfg}" ]]; then
-        die "找不到 FFmpeg 配置产物 ${ff_cfg}(configure 未成功?)"
-    fi
-    local enc_bad=0
-    for enc in libx264 libx265 libvpx-vp9 prores; do
-        if grep -q "^CONFIG_$(echo "${enc}" | tr 'a-z-' 'A-Z_')_ENCODER=yes" "${ff_cfg}"; then
-            log "[${abi}] 编码器在位: ${enc}"
-        else
-            warn "FFmpeg 未启用 ${enc} 编码器(CONFIG_..._ENCODER != yes)"
-            enc_bad=1
+    if [[ ${ff_skip} -eq 1 ]]; then
+        log "[skip] ${abi} FFmpeg 复用已安装产物，跳过 ffbuild/config.mak 复核"
+    else
+        local ff_cfg="${ff_dir}/ffbuild/config.mak"
+        if [[ ! -f "${ff_cfg}" ]]; then
+            die "找不到 FFmpeg 配置产物 ${ff_cfg}(configure 未成功?)"
         fi
-    done
-    if [[ ${enc_bad} -ne 0 ]]; then
-        die "${abi} 编码能力不完整,继续只会得到「一半的产物」(详见 ${ff_cfg})"
+        local enc_bad=0
+        for enc in libx264 libx265 libvpx-vp9 prores; do
+            if grep -q "^CONFIG_$(echo "${enc}" | tr 'a-z-' 'A-Z_')_ENCODER=yes" "${ff_cfg}"; then
+                log "[${abi}] 编码器在位: ${enc}"
+            else
+                warn "FFmpeg 未启用 ${enc} 编码器(CONFIG_..._ENCODER != yes)"
+                enc_bad=1
+            fi
+        done
+        if [[ ${enc_bad} -ne 0 ]]; then
+            die "${abi} 编码能力不完整,继续只会得到「一半的产物」(详见 ${ff_cfg})"
+        fi
     fi
 
     # -----------------------------------------------------------------------
@@ -842,6 +845,7 @@ EOF
     local raw_dir="${SRC}/libraw"
     local raw_cmake_dir="${SRC}/libraw-cmake"
     clone_once "${raw_dir}" "${LIBRAW_REPO}" "${LIBRAW_TAG}" "${LIBRAW_MIRROR}"
+    verify_pin "${raw_dir}" "--ref:${LIBRAW_TAG}"
     # LibRaw-cmake 上游没有 tag,与 x264 一样只能 pin 提交 SHA(clone_once 见
     # 完整 SHA 走 init + fetch <sha>;clone -b 只认引用名,吃不下提交值)
     clone_once "${raw_cmake_dir}" "${LIBRAW_CMAKE_REPO}" "${LIBRAW_CMAKE_SHA}" "${LIBRAW_CMAKE_MIRROR}"
