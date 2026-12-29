@@ -80,10 +80,12 @@ jobs:
           if [[ "$INPUT_DRAFT" == "true" ]]; then
             IS_DRAFT="true"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "is_draft=${IS_DRAFT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_draft=${IS_DRAFT}"
+          } >> "$GITHUB_OUTPUT"
           echo "[ok] Release tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE} draft=${IS_DRAFT}"
 
       - name: Run contract, shader, string parity & host C++ gates
@@ -147,8 +149,10 @@ jobs:
           print(f"[ok] Verified {zpath} ({len(names)} entries)")
           PY
           SHA="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
-          echo "source_zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
-          echo "source_zip_sha256=${SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "source_zip_name=${ZIP_NAME}"
+            echo "source_zip_sha256=${SHA}"
+          } >> "$GITHUB_OUTPUT"
           echo "[ok] ${ZIP_NAME} sha256=${SHA}"
 
       - name: Upload source zip artifact
@@ -267,8 +271,10 @@ jobs:
             "ndk;${NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}" \
             "build-tools;${BUILD_TOOLS_VERSION}"
-          echo "NDK=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          echo "APKSIGNER=${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" >> "$GITHUB_ENV"
+          {
+            echo "NDK=${SDK_ROOT}/ndk/${NDK_VERSION}"
+            echo "APKSIGNER=${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/apksigner"
+          } >> "$GITHUB_ENV"
 
       - name: Download prebuilt & source zip artifacts
         uses: actions/download-artifact@v4
@@ -400,7 +406,7 @@ jobs:
             echo ""
             echo "## 主要变更（自 ${PREV_TAG:-初始版本}）"
             echo ""
-            git log --no-merges --reverse --format='- `%h` %s' "${COMMIT_RANGE}"
+            git log --no-merges --reverse --format='- %x60%h%x60 %s' "${COMMIT_RANGE}"
             echo ""
             echo "## 构建与合规信息"
             echo ""
