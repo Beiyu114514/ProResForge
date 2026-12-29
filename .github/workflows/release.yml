@@ -181,7 +181,15 @@ jobs:
         with:
           ref: ${{ inputs.tag || '' }}
 
+      - name: Restore cached prebuilt (${{ matrix.abi_dir }})
+        id: cache-prebuilt
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
+          key: prebuilt-v1-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh') }}
+
       - name: Install host cross-compile tools
+        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -203,23 +211,23 @@ jobs:
           echo "NDK=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "[ok] Using NDK=${NDK_DIR}"
 
-      - name: Restore cached prebuilt (${{ matrix.abi_dir }})
-        id: cache-prebuilt
-        uses: actions/cache@v4
-        with:
-          path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
-          key: prebuilt-v1-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh') }}
-
       - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx + LibRaw (${{ matrix.abi_dir }})
+        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
         shell: bash
         env:
           ABI_ARG: ${{ matrix.arg }}
-          ABI_DIR: ${{ matrix.abi_dir }}
         run: |
           set -euo pipefail
           # Preserve clean workspace by keeping upstream clones under RUNNER_TEMP
           export PRF_BUILD_DIR="${RUNNER_TEMP}/prf-ffmpeg-build"
           bash scripts/build-ffmpeg-android.sh "${ABI_ARG}"
+
+      - name: Verify prebuilt provenance (${{ matrix.abi_dir }})
+        shell: bash
+        env:
+          ABI_DIR: ${{ matrix.abi_dir }}
+        run: |
+          set -euo pipefail
           bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${ABI_DIR}" \
             --abi "${ABI_DIR}" --ndk-bin "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
@@ -296,7 +304,7 @@ jobs:
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Configure release signing (optional via repository secrets)
+      - name: Configure release signing (secrets or prerelease test key)
         id: signing
         shell: bash
         env:
@@ -304,6 +312,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           if [[ -n "$KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
@@ -313,10 +322,27 @@ jobs:
             printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
               "$KS_FILE" "$STORE_PASSWORD" "${KEY_ALIAS:-proresforge}" "$KEY_PASSWORD" > keystore.properties
             chmod 600 keystore.properties
-            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
             echo "[ok] Release signing configured from repository secrets"
+          elif [[ "$IS_PRERELEASE" == "true" ]]; then
+            KS_FILE="${RUNNER_TEMP}/proresforge-test.keystore"
+            TEST_PASS="proresforge-beta-test"
+            rm -f "$KS_FILE"
+            keytool -genkeypair -noprompt \
+              -keystore "$KS_FILE" \
+              -alias "proresforge-test" \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass "$TEST_PASS" \
+              -keypass "$TEST_PASS" \
+              -dname "CN=ProResForge Beta Test, O=ProResForge CI"
+            chmod 600 "$KS_FILE"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$KS_FILE" "$TEST_PASS" "proresforge-test" "$TEST_PASS" > keystore.properties
+            chmod 600 keystore.properties
+            echo "mode=test" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets not configured; using ephemeral test key for installable pre-release APK."
           else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
             echo "::warning::Signing secrets (KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD) not configured; assembling unsigned release APK."
           fi
 
@@ -344,7 +370,7 @@ jobs:
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
-          SIGNED: ${{ steps.signing.outputs.signed }}
+          SIGNED_MODE: ${{ steps.signing.outputs.mode }}
           SRC_ZIP_NAME: ${{ needs.preflight.outputs.source_zip_name }}
           SRC_ZIP_SHA: ${{ needs.preflight.outputs.source_zip_sha256 }}
         run: |
@@ -353,12 +379,18 @@ jobs:
           mkdir -p "$DIST"
 
           SIGN_FP="未签名（未配置 GitHub Secrets 签名密钥）"
-          if [[ "$SIGNED" == "true" ]]; then
+          if [[ "$SIGNED_MODE" == "release" ]]; then
             RAW_APK="app/build/outputs/apk/release/app-release.apk"
             APK_NAME="ProResForge-${VERSION}.apk"
             [[ -f "$RAW_APK" ]] || { echo "::error::Missing signed APK at $RAW_APK"; exit 1; }
             "$APKSIGNER" verify --verbose --print-certs "$RAW_APK" | tee "${RUNNER_TEMP}/apksigner.txt"
             SIGN_FP="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/apksigner.txt" | head -n 1)"
+          elif [[ "$SIGNED_MODE" == "test" ]]; then
+            RAW_APK="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="ProResForge-${VERSION}-test-signed.apk"
+            [[ -f "$RAW_APK" ]] || { echo "::error::Missing test-signed APK at $RAW_APK"; exit 1; }
+            "$APKSIGNER" verify --verbose --print-certs "$RAW_APK" | tee "${RUNNER_TEMP}/apksigner.txt"
+            SIGN_FP="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/apksigner.txt" | head -n 1)（临时测试签名）"
           else
             RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
             APK_NAME="ProResForge-${VERSION}-unsigned.apk"
@@ -388,16 +420,21 @@ jobs:
           {
             echo "ProResForge ${VERSION}（${TODAY}）"
             echo ""
-            if [[ "$SIGNED" != "true" ]]; then
-              echo "> ⚠️ **未签名预发布包**：本次云端构建尚未配置仓库签名 Secrets（\`KEYSTORE_BASE64\` / \`STORE_PASSWORD\` / \`KEY_PASSWORD\`），产物为未签名 release APK（\`${APK_NAME}\`）。Android 系统要求安装前先用 \`v1.0.0\` 同源密钥签名（见 \`docs/RELEASE-SIGNING.md\`），或在配置 Secrets 后重跑 Release 工作流产出同签名直装包。"
+            if [[ "$SIGNED_MODE" == "test" ]]; then
+              echo "> ⚠️ **测试签名预发布包（可直接安装）**：本次构建尚未配置 \`v1.0.0\` 正式私钥 Secrets，已使用 CI 临时测试密钥签名（\`${APK_NAME}\`），可直接安装到 Android 7.0+ 设备体验。若手机上已安装 \`v1.0.0\`，因签名不同需**先卸载旧版**再安装；后续配置好 Secrets 后重跑工作流即可产出与 \`v1.0.0\` 同签名的覆盖升级包。"
+              echo ""
+            elif [[ "$SIGNED_MODE" != "release" ]]; then
+              echo "> ⚠️ **未签名发布包**：本次云端构建尚未配置仓库签名 Secrets（\`KEYSTORE_BASE64\` / \`STORE_PASSWORD\` / \`KEY_PASSWORD\`），产物为未签名 release APK（\`${APK_NAME}\`）。安装前需先使用 \`v1.0.0\` 同源密钥签名（见 \`docs/RELEASE-SIGNING.md\`）。"
               echo ""
             fi
             echo "## 下载与校验"
             echo ""
             echo "| 产物 | 大小 / 说明 | SHA-256 |"
             echo "|---|---|---|"
-            if [[ "$SIGNED" == "true" ]]; then
-              echo "| \`${APK_NAME}\` | ${APK_MIB}（release 签名，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
+            if [[ "$SIGNED_MODE" == "release" ]]; then
+              echo "| \`${APK_NAME}\` | ${APK_MIB}（正式 release 签名，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
+            elif [[ "$SIGNED_MODE" == "test" ]]; then
+              echo "| \`${APK_NAME}\` | ${APK_MIB}（测试签名直装包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
             else
               echo "| \`${APK_NAME}\` | ${APK_MIB}（未签名 release 包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
             fi
@@ -422,7 +459,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f keystore.properties "${RUNNER_TEMP}/proresforge-release.keystore"
+          rm -f keystore.properties "${RUNNER_TEMP}/proresforge-release.keystore" "${RUNNER_TEMP}/proresforge-test.keystore"
 
       - name: Upload release dist artifact
         uses: actions/upload-artifact@v4
@@ -437,6 +474,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNED_MODE: ${{ steps.signing.outputs.mode }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.preflight.outputs.is_draft }}
         run: |
@@ -453,6 +492,12 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${DIST}/"* --clobber
+            if [[ "$SIGNED_MODE" == "release" ]]; then
+              gh release delete-asset "$TAG" "ProResForge-${VERSION}-unsigned.apk" --yes >/dev/null 2>&1 || true
+              gh release delete-asset "$TAG" "ProResForge-${VERSION}-test-signed.apk" --yes >/dev/null 2>&1 || true
+            elif [[ "$SIGNED_MODE" == "test" ]]; then
+              gh release delete-asset "$TAG" "ProResForge-${VERSION}-unsigned.apk" --yes >/dev/null 2>&1 || true
+            fi
             gh release edit "$TAG" \
               --title "ProResForge ${TAG}" \
               --notes-file "$NOTES" \
