@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts-and-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check interface contracts
+        run: bash scripts/check-contracts.sh
+
+      - name: Check strings.xml parity (zh vs en)
+        run: |
+          python3 - <<'PY'
+          import re, xml.etree.ElementTree as ET
+          zh = {e.attrib['name']: (e.text or '') for e in ET.parse('app/src/main/res/values/strings.xml').getroot().findall('string')}
+          en = {e.attrib['name']: (e.text or '') for e in ET.parse('app/src/main/res/values-en/strings.xml').getroot().findall('string')}
+          missing_en = sorted(set(zh) - set(en))
+          missing_zh = sorted(set(en) - set(zh))
+          fmt_re = re.compile(r'%\d*\$?[sdifx%]')
+          mismatched = [
+              k for k in sorted(set(zh) & set(en))
+              if sorted(fmt_re.findall(zh[k])) != sorted(fmt_re.findall(en[k]))
+          ]
+          if missing_en or missing_zh or mismatched:
+              raise SystemExit(f"strings mismatch: missing_en={missing_en} missing_zh={missing_zh} fmt={mismatched}")
+          print(f"[ok] strings parity verified ({len(zh)} keys)")
+          PY
+
+      - name: Run host C++17 tests (ASan/UBSan)
+        run: bash scripts/test-host-cpp.sh
+
+      - name: Run GPU parity & shader script checks (M3.1/M3.2)
+        run: bash scripts/test-gpu-parity.sh
+
+      - name: Run HwSurfaceEncoder host tests (M3.3, ASan/UBSan)
+        run: bash scripts/test-hw-encoder.sh
+
+      - name: Run M3.4 GPU policy & HwMuxBridge tests (ASan/UBSan)
+        run: bash scripts/test-m34-bridge.sh
+
+  lint-workflows-and-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure shellcheck is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+
+      - name: Run shellcheck (error gate on all scripts, warning gate on new M3/host scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck -S error scripts/*.sh
+          shellcheck -S warning \
+            scripts/compile-shaders.sh \
+            scripts/test-host-cpp.sh \
+            scripts/test-gpu-parity.sh \
+            scripts/test-hw-encoder.sh \
+            scripts/test-m34-bridge.sh
+
+      - name: Install and run actionlint v1.7.12 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AL_VER="1.7.12"
+          AL_TGZ="actionlint_${AL_VER}_linux_amd64.tar.gz"
+          AL_SHA="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP_AL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_AL"' EXIT
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/${AL_TGZ}" -o "${TMP_AL}/${AL_TGZ}"
+          echo "${AL_SHA}  ${TMP_AL}/${AL_TGZ}" | sha256sum -c -
+          tar -xzf "${TMP_AL}/${AL_TGZ}" -C "${TMP_AL}" actionlint
+          "${TMP_AL}/actionlint" -version
+          "${TMP_AL}/actionlint" -color
+
+  shader-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve shader toolchain (NDK r27 shader-tools or apt fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 优先复用 runner 预装 NDK 的 shader-tools（零下载；匹配 app/build.gradle.kts 的 27.0.12077973）
+          candidates=()
+          [[ -n "${ANDROID_NDK_ROOT:-}" ]] && candidates+=("${ANDROID_NDK_ROOT}")
+          [[ -n "${ANDROID_NDK_HOME:-}" ]] && candidates+=("${ANDROID_NDK_HOME}")
+          for sdk in "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}"; do
+            [[ -z "$sdk" || ! -d "$sdk/ndk" ]] && continue
+            [[ -d "$sdk/ndk/27.0.12077973" ]] && candidates+=("$sdk/ndk/27.0.12077973")
+            for d in "$sdk/ndk/"*; do
+              [[ -d "$d" ]] && candidates+=("$d")
+            done
+          done
+          for ndk in "${candidates[@]}"; do
+            tools="${ndk}/shader-tools/linux-x86_64"
+            if [[ -x "${tools}/glslc" && -x "${tools}/spirv-val" ]]; then
+              echo "Found NDK shader-tools: ${tools}"
+              echo "${tools}" >> "$GITHUB_PATH"
+              export PATH="${tools}:${PATH}"
+              break
+            fi
+          done
+
+          # 若 runner 未预装完整 shader-tools，回退到 Ubuntu Universe 的 glslc / spirv-tools
+          pkgs=()
+          command -v glslc >/dev/null 2>&1 || pkgs+=(glslc)
+          command -v spirv-val >/dev/null 2>&1 || pkgs+=(spirv-tools)
+          if [[ "${#pkgs[@]}" -gt 0 ]]; then
+            echo "Installing missing shader tools via apt: ${pkgs[*]}"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+          command -v glslc
+          glslc --version
+          command -v spirv-val
+          spirv-val --version
+
+      - name: Compile and validate color_fused.comp (Vulkan 1.1 + spirv-val)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/compile-shaders.sh
+          OUT_H="${RUNNER_TEMP}/color_fused_spv.h"
+          bash scripts/compile-shaders.sh --require-spirv-val --out "$OUT_H"
+          # 验证生成头文件本身可无警告通过 C++17 语法检查，且 --check 校验通过
+          g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ "$OUT_H"
+          bash scripts/compile-shaders.sh --check --out "$OUT_H"
+          echo "[ok] Generated SPIR-V header compiles cleanly and matches SHA-256"
+
+      - name: Upload verified color_fused_spv.h artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: color-fused-spv-header
+          path: ${{ runner.temp }}/color_fused_spv.h
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Enforce committed SPIR-V header freshness (--check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMITTED="app/src/main/cpp/shaders/color_fused_spv.h"
+          if [[ -f "$COMMITTED" ]]; then
+            bash scripts/compile-shaders.sh --check
+          else
+            echo "::warning file=${COMMITTED}::color_fused_spv.h 尚未入库；本次已通过 glslc + spirv-val 校验并上传 artifact (color-fused-spv-header)。将该头文件提交后 CI 将自动强制执行 --check 防过期。"
+          fi
+
+  jvm-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run JVM unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
