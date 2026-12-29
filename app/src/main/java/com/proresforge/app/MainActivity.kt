@@ -1,10 +1,16 @@
-// MainActivity.kt — 应用唯一入口 Activity:挂载 ProResForgeTheme{AppNav()}。
+// MainActivity.kt — 应用唯一入口 Activity:读取并同步外观主题(Darkroom 深色/浅色/跟随系统),
+// 挂载 ProResForgeTheme { AppNav(...) }。
 package com.proresforge.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.proresforge.app.data.SettingsStore
 import com.proresforge.app.ui.AppNav
 import com.proresforge.app.ui.theme.ProResForgeTheme
 
@@ -12,13 +18,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // U-01:显式声明 edge-to-edge(Android 15 / targetSdk 35 下系统本就强制),
-        // 系统栏图标明暗交给 enableEdgeToEdge 按系统深浅色决定;此前 XML 主题把
-        // windowLightStatusBar 写死 false,浅色模式下白图标叠白底 = 状态栏完全看不见。
+        // 系统栏图标明暗由 ProResForgeTheme 随深浅色同步更新,确保浅色模式图标清晰可读。
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        val settings = SettingsStore(applicationContext)
         setContent {
-            ProResForgeTheme {
-                AppNav()
+            var themeMode by remember { mutableStateOf(settings.themeMode) }
+            ProResForgeTheme(themeMode = themeMode) {
+                AppNav(
+                    themeMode = themeMode,
+                    onThemeModeChange = { next ->
+                        themeMode = next
+                        settings.themeMode = next
+                    },
+                )
             }
         }
     }

@@ -1,14 +1,14 @@
-// HistoryScreen.kt — 历史记录页:读 JobStore 历史(文件 → 输出名、格式、状态 chip、体积/耗时/LUT),
-// DONE 项可打开(ACTION_VIEW)/分享(ACTION_SEND),FAILED/CANCELLED 展示错误,顶部可清空。
+// HistoryScreen.kt — Darkroom 历史归档页:
+// - 移除重复标题栏与内置日志/许可按钮(已收进 AppNav 全局顶栏与设置抽屉);
+// - 新增「全部 / 已完成 / 失败·取消」状态筛选芯片;
+// - 卡片展示相对时间戳、语义状态胶囊、体积压缩率(-XX%)、LUT 标签、轻量化打开/分享与一键「复用参数/重试」。
 package com.proresforge.app.ui
 
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,18 +19,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,198 +36,251 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.proresforge.app.R
-import com.proresforge.app.data.JobStore
 import com.proresforge.app.data.HistoryItem
 import com.proresforge.app.data.JobState
+import com.proresforge.app.data.JobStore
 import com.proresforge.app.data.OutFormat
-import com.proresforge.app.engine.AppLog
-import com.proresforge.app.ui.FactRow
-import com.proresforge.app.ui.formatDurationMs
-import com.proresforge.app.ui.formatSize
-import kotlinx.coroutines.launch
+import com.proresforge.app.ui.theme.DarkroomTheme
+import com.proresforge.app.ui.theme.MonoSpecStyle
+
+private const val FILTER_ALL = 0
+private const val FILTER_DONE = 1
+private const val FILTER_FAILED = 2
 
 @Composable
-fun HistoryScreen(modifier: Modifier = Modifier) {
+fun HistoryScreen(
+    modifier: Modifier = Modifier,
+    onReuseRecipe: (HistoryItem) -> Unit = {},
+) {
     val context = LocalContext.current
-    val jobStore = remember { JobStore.get(context) }
+    val jobStore = remember(context) { JobStore.get(context) }
     val history by jobStore.history.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
-    val ordered = remember(history) { history.sortedByDescending { it.ts } }
-    // S-2:开源许可弹窗入口(文本在 assets/licenses/,随包分发)
-    var showLicenses by remember { mutableStateOf(false) }
-    // 清空是破坏性操作:先确认,且只删除历史记录,不删除已导出的文件。
-    var showClearConfirmation by remember { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableIntStateOf(FILTER_ALL) }
 
-    Box(modifier.fillMaxSize()) {
-        if (showLicenses) {
-            LicensesDialog(onDismiss = { showLicenses = false })
+    val ordered = remember(history) { history.sortedByDescending { it.ts } }
+    val doneCount = remember(ordered) { ordered.count { it.state == JobState.DONE } }
+    val failedCount = remember(ordered) {
+        ordered.count { it.state == JobState.FAILED || it.state == JobState.CANCELLED }
+    }
+    val filtered = remember(ordered, filter) {
+        when (filter) {
+            FILTER_DONE -> ordered.filter { it.state == JobState.DONE }
+            FILTER_FAILED -> ordered.filter {
+                it.state == JobState.FAILED || it.state == JobState.CANCELLED
+            }
+            else -> ordered
         }
-        if (showClearConfirmation) {
-            AlertDialog(
-                onDismissRequest = { showClearConfirmation = false },
-                title = { Text(stringResource(R.string.history_clear_title)) },
-                text = { Text(stringResource(R.string.history_clear_message)) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            showClearConfirmation = false
-                            scope.launch { jobStore.clear() }
-                        },
-                    ) {
-                        Text(stringResource(R.string.history_clear_confirm))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showClearConfirmation = false }) {
-                        Text(stringResource(R.string.history_clear_cancel))
-                    }
-                },
-            )
-        }
-        if (ordered.isEmpty()) {
-            Text(
-                text = stringResource(R.string.history_empty),
-                modifier = modifier.align(Alignment.Center),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else {
-            // U-18:标题与操作行放在列表外(原先作为第一个 item,内容一滚就跟着消失)
-            Column(Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = stringResource(R.string.history_title),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Row {
-                        TextButton(onClick = { shareLogs(context) }) {
-                            Text(stringResource(R.string.btn_logs))
-                        }
-                        TextButton(onClick = { showLicenses = true }) {
-                            Text(stringResource(R.string.btn_licenses))
-                        }
-                        TextButton(
-                            onClick = { showClearConfirmation = true },
-                        ) {
-                            Text(stringResource(R.string.btn_clear_history))
-                        }
-                    }
-                }
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = 4.dp,
-                        bottom = 12.dp,
+    }
+
+    Column(modifier.fillMaxSize()) {
+        if (ordered.isNotEmpty()) {
+            Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp)) {
+                DarkroomChipFlow(
+                    options = listOf(
+                        "${stringResource(R.string.history_filter_all)} ${ordered.size}",
+                        "${stringResource(R.string.history_filter_done)} $doneCount",
+                        "${stringResource(R.string.history_filter_failed)} $failedCount",
                     ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(ordered, key = { it.id }) { item ->
-                        HistoryCard(
-                            item = item,
-                            onOpen = {
-                                openOutputUri(context, item.outputUriString, item.format.mime)
-                            },
-                            onShare = {
-                                shareOutputUri(
-                                    context,
-                                    item.outputUriString,
-                                    item.format.mime,
-                                    item.outputName,
-                                )
-                            },
-                        )
-                    }
+                    selectedIndex = filter,
+                    onSelect = { filter = it },
+                )
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                EmptyStateView(
+                    iconRes = R.drawable.ic_nav_history,
+                    title = stringResource(R.string.history_empty),
+                    description = stringResource(R.string.history_empty_desc),
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(filtered, key = { it.id }) { item ->
+                    HistoryCard(
+                        item = item,
+                        onOpen = {
+                            openOutputUri(context, item.outputUriString, item.format.mime)
+                        },
+                        onShare = {
+                            shareOutputUri(
+                                context,
+                                item.outputUriString,
+                                item.format.mime,
+                                item.outputName,
+                            )
+                        },
+                        onReuse = { onReuseRecipe(item) },
+                    )
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HistoryCard(item: HistoryItem, onOpen: () -> Unit, onShare: () -> Unit) {
-    Card {
-        Column(Modifier.padding(12.dp)) {
-            Text(
-                text = item.inputName,
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "→ ${item.outputName}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+private fun HistoryCard(
+    item: HistoryItem,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onReuse: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    val isDone = item.state == JobState.DONE
+    val isFailed = item.state == JobState.FAILED
+    val savedPct = if (isDone) compressionSavedPct(item.inSize, item.outSize) else null
+
+    ForgeCard(contentPadding = PaddingValues(13.dp)) {
+        // 顶行:输入输出名 + 右侧语义状态胶囊与相对时间
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    text = formatLabel(item.format),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = item.inputName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
+                    text = "→ ${item.outputName}",
+                    style = MonoSpecStyle,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                StatusBadge(
                     text = historyStateLabel(item.state),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = when (item.state) {
-                        JobState.DONE -> MaterialTheme.colorScheme.primary
-                        JobState.FAILED, JobState.CANCELLED -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    tone = when {
+                        isDone -> BadgeTone.DONE
+                        isFailed -> BadgeTone.ERROR
+                        else -> BadgeTone.NEUTRAL
                     },
                 )
-            }
-            Spacer(Modifier.height(6.dp))
-            FactRow(
-                stringResource(R.string.fact_size),
-                "${formatSize(item.inSize)} → ${formatSize(item.outSize)}",
-            )
-            FactRow(stringResource(R.string.fact_duration), formatDurationMs(item.durationMs))
-            if (!item.lutName.isNullOrEmpty()) {
-                FactRow(
-                    stringResource(R.string.fact_lut),
-                    stringResource(
-                        R.string.fact_lut_value,
-                        item.lutName.orEmpty(),
-                        (item.lutIntensity * 100).toInt(),
-                    ),
-                )
-            }
-            val error = item.error
-            if ((item.state == JobState.FAILED || item.state == JobState.CANCELLED) &&
-                !error.isNullOrEmpty()
-            ) {
                 Text(
-                    text = error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
+                    text = formatRelativeTime(item.ts),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ext.textMuted,
                 )
             }
-            if (item.state == JobState.DONE) {
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onOpen) {
-                        Text(stringResource(R.string.open))
-                    }
-                    OutlinedButton(onClick = onShare) {
-                        Text(stringResource(R.string.share))
-                    }
-                }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // 规格与压缩率标签条
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val fmtTag = stringResource(item.format.labelRes) +
+                if (item.format == OutFormat.H265 && item.tenBit) " 10b" else ""
+            MonoSpecPill(fmtTag)
+            if (!item.lutName.isNullOrEmpty()) {
+                StatusBadge(
+                    text = "LUT ${(item.lutIntensity * 100).toInt()}%",
+                    tone = BadgeTone.PRIMARY,
+                    mono = true,
+                )
             }
+            if (savedPct != null) {
+                StatusBadge(
+                    text = stringResource(R.string.saved_size_pct, savedPct),
+                    tone = BadgeTone.DONE,
+                    mono = true,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(7.dp))
+
+        // 体积与耗时行(等宽数字)
+        val sizeText = if (isDone) {
+            "${formatSize(item.inSize)} → ${formatSize(item.outSize)}"
+        } else {
+            formatSize(item.inSize)
+        }
+        Text(
+            text = "$sizeText · ${formatDurationMs(item.durationMs)}",
+            style = MonoSpecStyle,
+            color = cs.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        if (!item.lutName.isNullOrEmpty()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = stringResource(
+                    R.string.fact_lut_value,
+                    item.lutName.orEmpty(),
+                    (item.lutIntensity * 100).toInt(),
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        val error = item.error
+        if (!isDone && !error.isNullOrEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            InlineAlertBanner(message = error, tone = BadgeTone.ERROR)
+        }
+
+        // 轻量化操作条:打开 / 分享 + 复用参数/一键重试
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider(thickness = 1.dp, color = ext.hairline)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (isDone) {
+                CompactTonalActionButton(
+                    iconRes = R.drawable.ic_play,
+                    label = stringResource(R.string.open),
+                    onClick = onOpen,
+                )
+                CompactTonalActionButton(
+                    iconRes = R.drawable.ic_share,
+                    label = stringResource(R.string.share),
+                    onClick = onShare,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            CompactTonalActionButton(
+                iconRes = R.drawable.ic_reuse,
+                label = stringResource(if (isDone) R.string.btn_reuse_recipe else R.string.btn_retry_recipe),
+                primary = !isDone,
+                onClick = onReuse,
+            )
         }
     }
 }
-
-@Composable
-private fun formatLabel(format: OutFormat): String = stringResource(format.labelRes)
 
 @Composable
 private fun historyStateLabel(state: JobState): String = stringResource(
@@ -243,26 +292,3 @@ private fun historyStateLabel(state: JobState): String = stringResource(
         JobState.CANCELLED -> R.string.job_state_cancelled
     },
 )
-
-// U-18:打开/分享的实现已抽到 OutputActions.kt(任务页也要用,避免两份 Intent 代码)
-
-/** 通过系统分享面板发送日志文件(FileProvider,见 AndroidManifest / res/xml/file_paths.xml)。 */
-private fun shareLogs(context: Context) {
-    val uris = AppLog.logShareUris(context)
-    if (uris.isEmpty()) {
-        toast(context, context.getString(R.string.toast_no_logs))
-        return
-    }
-    val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-        type = "text/plain"
-        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    runCatching {
-        context.startActivity(Intent.createChooser(send, context.getString(R.string.btn_logs)))
-    }.onFailure { toast(context, context.getString(R.string.toast_share_failed)) }
-}
-
-private fun toast(context: Context, message: String) {
-    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-}
