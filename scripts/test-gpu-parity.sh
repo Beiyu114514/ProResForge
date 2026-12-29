@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# test-gpu-parity.sh —— 阶段 3 M3.1 + M3.2 宿主一致性测试框架（零 NDK/Vulkan 硬依赖）
+#
+# 验证:
+#   1) scripts/compile-shaders.sh 语法正确
+#   2) gpu_caps.h 的 dlopen 动态探测在宿主安全执行、不崩不泄漏
+#   3) pf_color_ref.h 的 float32 Apple Log OETF（与 color_fused.comp 同表达式）对照
+#      dngzip.h::apple_log_lut16() 全 65536 码点误差（要求 <= 1 LSB）
+#   4) 仓库 sample-luts/*.cube 实盘解析 + 四面体 3D LUT 插值（节点零误差、identity 透传、
+#      强度混合、非默认 DOMAIN_MIN/MAX）
+#   5) 旋转逆 UV 变换（0/90/180/270）与 PSNR 辅助函数
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bash -n "$ROOT/scripts/compile-shaders.sh"
+echo "[ok] compile-shaders.sh syntax"
+if [[ ! -f "$ROOT/app/src/main/cpp/shaders/color_fused_spv.h" ]]; then
+    if bash "$ROOT/scripts/compile-shaders.sh" --check >/dev/null 2>&1; then
+        echo "[error] compile-shaders.sh --check unexpectedly passed without header" >&2
+        exit 1
+    fi
+    echo "[ok] compile-shaders.sh --check rejects missing header"
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# 用最小 stub 工具端到端验证 compile-shaders.sh 的 --out / --require-spirv-val / --check 分支
+# （不写入仓库，不伪造真实 color_fused_spv.h）
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/fake-glslc" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-o" ]]; then out="$2"; shift 2; else shift; fi
+done
+python3 - "$out" <<'PY'
+import pathlib, struct, sys
+# 5 个 uint32 最小合法 SPIR-V 头 (magic, version 1.3, gen, bound, schema)
+pathlib.Path(sys.argv[1]).write_bytes(struct.pack("<5I", 0x07230203, 0x00010300, 0, 1, 0))
+PY
+SH
+cat > "$TMP/bin/fake-spirv-val" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+chmod +x "$TMP/bin/fake-glslc" "$TMP/bin/fake-spirv-val"
+
+GLSLC="$TMP/bin/fake-glslc" SPIRV_VAL="$TMP/bin/fake-spirv-val" \
+    bash "$ROOT/scripts/compile-shaders.sh" --require-spirv-val --out "$TMP/test_spv.h" >/dev/null
+bash "$ROOT/scripts/compile-shaders.sh" --check --out "$TMP/test_spv.h" >/dev/null
+"${CXX:-g++}" -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ "$TMP/test_spv.h"
+# 篡改 SHA 或损坏魔数均必须被拦截
+sed 's/^\/\/ source-sha256: .*/\/\/ source-sha256: 0000/' "$TMP/test_spv.h" > "$TMP/stale_spv.h"
+if bash "$ROOT/scripts/compile-shaders.sh" --check --out "$TMP/stale_spv.h" >/dev/null 2>&1; then
+    echo "[error] compile-shaders.sh --check unexpectedly passed on stale SHA" >&2
+    exit 1
+fi
+sed 's/0x07230203u/0xdeadbeefu/' "$TMP/test_spv.h" > "$TMP/bad_magic_spv.h"
+if bash "$ROOT/scripts/compile-shaders.sh" --check --out "$TMP/bad_magic_spv.h" >/dev/null 2>&1; then
+    echo "[error] compile-shaders.sh --check unexpectedly passed on corrupt magic" >&2
+    exit 1
+fi
+# 缺少 spirv-val 时 --require-spirv-val 必须以明确错误失败（而非命令不存在）。
+# 使用隔离 PATH（仅保留基础命令、排除 spirv-val），避免本机已安装 spirv-tools 时误命中系统 spirv-val。
+mkdir -p "$TMP/noval-path"
+for tool in bash sh env awk sed grep head mktemp rm mkdir dirname sha256sum shasum python3; do
+    tool_bin="$(command -v "$tool" || true)"
+    if [[ -n "$tool_bin" ]]; then
+        ln -sf "$tool_bin" "$TMP/noval-path/$tool"
+    fi
+done
+no_val_log="$TMP/no_val.log"
+if PATH="$TMP/noval-path" GLSLC="$TMP/bin/fake-glslc" SPIRV_VAL="" NDK="" ANDROID_NDK_HOME="" ANDROID_NDK_ROOT="" NDK_HOME="" \
+    bash "$ROOT/scripts/compile-shaders.sh" --require-spirv-val --out "$TMP/no_val.h" >"$no_val_log" 2>&1; then
+    echo "[error] compile-shaders.sh --require-spirv-val unexpectedly passed without spirv-val" >&2
+    exit 1
+fi
+grep -q "未找到 spirv-val" "$no_val_log" || {
+    echo "[error] unexpected --require-spirv-val failure reason:" >&2
+    cat "$no_val_log" >&2
+    exit 1
+}
+echo "[ok] compile-shaders.sh --out / --require-spirv-val / --check (stub e2e)"
+
+cat > "$TMP/gpu_parity_test.cpp" <<'CPP'
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "dngzip.h"
+#include "gpu_caps.h"
+#include "pf_color_ref.h"
+
+static std::string read_file(const std::string &path) {
+    std::ifstream ifs(path);
+    assert(ifs.is_open());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+static void test_gpu_caps_smoke() {
+    const auto &c1 = proresforge::probe_gpu_caps();
+    const auto &c2 = proresforge::probe_gpu_caps();
+    assert(&c1 == &c2); // 进程内缓存同一实例
+#if !defined(__ANDROID__)
+    assert(c1.android_api == 0);
+    assert(!c1.vulkan_zero_copy_ready());
+#endif
+    std::printf("[ok] gpu_caps: %s\n", c1.summary().c_str());
+}
+
+static void test_apple_log_shader_vs_cpu_lut() {
+    const auto &lut = proresforge::apple_log_lut16();
+    int max_diff = 0;
+    int worst_x = 0;
+    std::vector<uint16_t> gpu_vals(65536);
+    for (int x = 0; x < 65536; ++x) {
+        const float r = static_cast<float>(x) / 65535.0f;
+        const float p = proresforge::ref_apple_log_oetf_f32(r);
+        const uint16_t q = static_cast<uint16_t>(std::llround(p * 65535.0f));
+        gpu_vals[x] = q;
+        const int diff = std::abs(static_cast<int>(q) - static_cast<int>(lut[x]));
+        if (diff > max_diff) { max_diff = diff; worst_x = x; }
+    }
+    const double psnr = proresforge::compute_psnr_16bit_db(lut.data(), gpu_vals.data(), 65536);
+    std::printf("[ok] apple_log f32 vs f64 lut16: max_diff=%d LSB (at x=%d), PSNR=%.2f dB\n",
+                max_diff, worst_x, psnr);
+    assert(max_diff <= 1);
+    assert(psnr >= 90.0);
+}
+
+static void test_rotate_uv() {
+    using proresforge::ref_rotate_uv;
+    auto near = [](float a, float b) { return std::fabs(a - b) < 1e-6f; };
+    auto u0 = ref_rotate_uv({0.2f, 0.3f}, 0);
+    assert(near(u0.u, 0.2f) && near(u0.v, 0.3f));
+    auto u90 = ref_rotate_uv({0.0f, 0.0f}, 90);
+    assert(near(u90.u, 0.0f) && near(u90.v, 1.0f));
+    auto u180 = ref_rotate_uv({0.2f, 0.3f}, 180);
+    assert(near(u180.u, 0.8f) && near(u180.v, 0.7f));
+    auto u270 = ref_rotate_uv({0.0f, 0.0f}, 270);
+    assert(near(u270.u, 1.0f) && near(u270.v, 0.0f));
+    std::printf("[ok] rotate_uv (0/90/180/270)\n");
+}
+
+static void test_sample_luts(const std::string &root) {
+    using namespace proresforge;
+    // 1) identity_passthrough.cube: 密集半网格（覆盖节点与 6 个四面体内部）误差 <= 1 LSB
+    {
+        CubeLut3D lut;
+        std::string err;
+        assert(parse_cube_lut_text(read_file(root + "/sample-luts/identity_passthrough.cube"), lut, err));
+        assert(lut.size == 17);
+        int max_diff = 0;
+        for (int b = 0; b <= 32; ++b) {
+            for (int g = 0; g <= 32; ++g) {
+                for (int r = 0; r <= 32; ++r) {
+                    const Rgb3f in{r / 32.0f, g / 32.0f, b / 32.0f};
+                    const Rgb3f out = ref_eval_color_fused_pixel(in, false, &lut, 1.0f);
+                    const int dr = std::abs(static_cast<int>(std::llround(out.r * 65535.0f)) -
+                                            static_cast<int>(std::llround(in.r * 65535.0f)));
+                    const int dg = std::abs(static_cast<int>(std::llround(out.g * 65535.0f)) -
+                                            static_cast<int>(std::llround(in.g * 65535.0f)));
+                    const int db = std::abs(static_cast<int>(std::llround(out.b * 65535.0f)) -
+                                            static_cast<int>(std::llround(in.b * 65535.0f)));
+                    max_diff = std::max(max_diff, std::max(dr, std::max(dg, db)));
+                }
+            }
+        }
+        std::printf("[ok] identity_passthrough.cube (33^3 incl. half-grid): max_diff=%d LSB\n", max_diff);
+        assert(max_diff <= 1);
+    }
+
+    // 1b) 非对称仿射 3D LUT 显式覆盖全部 6 个四面体分支
+    {
+        CubeLut3D affine;
+        affine.size = 2;
+        affine.entries.resize(8);
+        auto eval_affine = [](float r, float g, float b) -> Rgb3f {
+            return {
+                0.10f + 0.50f * r + 0.20f * g + 0.15f * b,
+                0.05f + 0.12f * r + 0.60f * g + 0.18f * b,
+                0.08f + 0.11f * r + 0.14f * g + 0.62f * b,
+            };
+        };
+        for (int b = 0; b < 2; ++b) {
+            for (int g = 0; g < 2; ++g) {
+                for (int r = 0; r < 2; ++r) {
+                    affine.entries[r + g * 2 + b * 4] = eval_affine(float(r), float(g), float(b));
+                }
+            }
+        }
+        const Rgb3f probes[6] = {
+            {0.80f, 0.50f, 0.20f}, // r >= g >= b
+            {0.80f, 0.20f, 0.50f}, // r >= b > g
+            {0.50f, 0.20f, 0.80f}, // b > r >= g
+            {0.20f, 0.50f, 0.80f}, // b >= g > r
+            {0.20f, 0.80f, 0.50f}, // g > b >= r
+            {0.50f, 0.80f, 0.20f}, // g > r > b
+        };
+        for (const auto &p : probes) {
+            const Rgb3f got = ref_lut3d_tetrahedral(p, affine);
+            const Rgb3f want = eval_affine(p.r, p.g, p.b);
+            assert(std::fabs(got.r - want.r) < 1e-5f);
+            assert(std::fabs(got.g - want.g) < 1e-5f);
+            assert(std::fabs(got.b - want.b) < 1e-5f);
+        }
+        std::printf("[ok] tetrahedral all 6 simplex branches (affine exact)\n");
+    }
+
+    // 2) golden_hour_17.cube & teal_orange_17.cube: 网格节点精确匹配 + 强度混合
+    for (const char *name : {"golden_hour_17.cube", "teal_orange_17.cube"}) {
+        CubeLut3D lut;
+        std::string err;
+        assert(parse_cube_lut_text(read_file(root + "/sample-luts/" + name), lut, err));
+        for (int b = 0; b < lut.size; b += 4) {
+            for (int g = 0; g < lut.size; g += 4) {
+                for (int r = 0; r < lut.size; r += 4) {
+                    const Rgb3f in{r / float(lut.size - 1), g / float(lut.size - 1), b / float(lut.size - 1)};
+                    const Rgb3f out = ref_lut3d_tetrahedral(in, lut);
+                    const Rgb3f want = lut.entries[r + g * lut.size + b * lut.size * lut.size];
+                    assert(std::fabs(out.r - want.r) < 1e-5f);
+                    assert(std::fabs(out.g - want.g) < 1e-5f);
+                    assert(std::fabs(out.b - want.b) < 1e-5f);
+                }
+            }
+        }
+        const Rgb3f sample{0.35f, 0.52f, 0.71f};
+        const Rgb3f off = ref_eval_color_fused_pixel(sample, false, &lut, 0.0f);
+        const Rgb3f full = ref_eval_color_fused_pixel(sample, false, &lut, 1.0f);
+        const Rgb3f half = ref_eval_color_fused_pixel(sample, false, &lut, 0.5f);
+        assert(std::fabs(off.r - sample.r) < 1e-6f);
+        assert(std::fabs(half.r - 0.5f * (sample.r + full.r)) < 1e-5f);
+        std::printf("[ok] %s: exact nodes & intensity mix\n", name);
+    }
+
+    // 3) DOMAIN_MIN/MAX + 拒绝 LUT_1D_SIZE
+    {
+        CubeLut3D lut;
+        std::string err;
+        assert(!parse_cube_lut_text("LUT_1D_SIZE 1024\n", lut, err));
+        const std::string custom =
+            "LUT_3D_SIZE 2\n"
+            "DOMAIN_MIN 0.2 0.2 0.2\n"
+            "DOMAIN_MAX 0.6 0.6 0.6\n"
+            "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert(parse_cube_lut_text(custom, lut, err));
+        const Rgb3f mid = ref_lut3d_tetrahedral({0.4f, 0.4f, 0.4f}, lut);
+        assert(std::fabs(mid.r - 0.5f) < 1e-5f && std::fabs(mid.g - 0.5f) < 1e-5f);
+        std::printf("[ok] custom DOMAIN_MIN/MAX & 1D rejection\n");
+    }
+
+    // 4) PSNR helper sanity
+    {
+        uint16_t a[4] = {100, 200, 300, 400};
+        uint16_t b[4] = {101, 200, 299, 400};
+        assert(std::isinf(compute_psnr_16bit_db(a, a, 4)));
+        assert(compute_psnr_16bit_db(a, b, 4) > 90.0);
+        std::printf("[ok] compute_psnr_16bit_db\n");
+    }
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    test_gpu_caps_smoke();
+    test_apple_log_shader_vs_cpu_lut();
+    test_rotate_uv();
+    test_sample_luts(argv[1]);
+    return 0;
+}
+CPP
+
+CXX="${CXX:-g++}"
+CXXFLAGS=(-std=c++17 -O1 -g -Wall -Wextra -Werror -I"$ROOT/app/src/main/cpp")
+if "$CXX" "${CXXFLAGS[@]}" -fsanitize=address,undefined "$TMP/gpu_parity_test.cpp" -ldl -o "$TMP/gpu_parity_test_san" 2>/dev/null; then
+    "$TMP/gpu_parity_test_san" "$ROOT"
+else
+    "$CXX" "${CXXFLAGS[@]}" "$TMP/gpu_parity_test.cpp" -ldl -o "$TMP/gpu_parity_test"
+    "$TMP/gpu_parity_test" "$ROOT"
+fi

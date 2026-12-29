@@ -1,0 +1,108 @@
+// color_fused.comp —— 阶段 3 Vulkan Compute 融合色彩内核（GLSL 450）
+//
+// 单 Pass 完成: 旋转逆映射 → 缩放采样 → 可选 Apple Log OETF（仅 DNG 线性 Rec.2020）
+//              → 可选 .cube 3D LUT（四面体插值，支持 DOMAIN_MIN/DOMAIN_MAX）→ 强度混合。
+//
+// 离线编译: scripts/compile-shaders.sh → app/src/main/cpp/shaders/color_fused_spv.h
+// 数值基准: 与 app/src/main/cpp/pf_color_ref.h 及 docs/INTERFACES.md §10.4 逐项对齐。
+// SSBO 布局: 与 .cube 规范及 FFmpeg lut3d 一致,R 变化最快(idx = r + g*N + b*N*N)。
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1) readonly buffer Lut3D {
+    vec4 entries[]; // rgb 有效,w 保留(满足 std430 16 字节对齐)
+} uLut;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform ColorParams {
+    int dstW;
+    int dstH;
+    int rotDeg;          // 顺时针旋转角: 0 / 90 / 180 / 270
+    int applyAppleLog;   // 1 = 编码 Apple Log OETF
+    int lutSize;         // 0 = 不套 LUT; >1 = N(如 17 / 33 / 65)
+    float lutIntensity;  // 0.0..1.0（与 FFmpeg blend [ga][b] 同序）
+    float _pad0;
+    float _pad1;
+    vec4 domainMin;      // .xyz 有效
+    vec4 domainMax;      // .xyz 有效
+} p;
+
+vec2 rotateUv(vec2 uv, int deg) {
+    if (deg == 90)  return vec2(uv.y, 1.0 - uv.x);
+    if (deg == 270) return vec2(1.0 - uv.y, uv.x);
+    if (deg == 180) return vec2(1.0 - uv.x, 1.0 - uv.y);
+    return uv;
+}
+
+// Apple 白皮书 2023-09 公开常数（docs/INTERFACES.md §10.4，不可改动）
+vec3 appleLogOetf(vec3 r) {
+    const float R0 = -0.05641088;
+    const float Rt = 0.01;
+    const float C = 47.28711236;
+    const float BETA = 0.00964052;
+    const float GAMMA = 0.08550479;
+    const float DELTA = 0.69336945;
+    vec3 d = r - R0;
+    vec3 lo = C * d * d;
+    vec3 hi = GAMMA * log2(max(r + BETA, vec3(1e-6))) + DELTA;
+    return clamp(mix(lo, hi, greaterThanEqual(r, vec3(Rt))), 0.0, 1.0);
+}
+
+vec3 lut3dTetrahedral(vec3 rgb, int N, vec3 dmin, vec3 dmax) {
+    vec3 span = max(dmax - dmin, vec3(1e-6));
+    vec3 norm = clamp((rgb - dmin) / span, 0.0, 1.0);
+    vec3 x = norm * float(N - 1);
+    ivec3 i0 = clamp(ivec3(floor(x)), ivec3(0), ivec3(N - 2));
+    vec3 f = x - vec3(i0);
+
+    int s1 = N;
+    int s2 = N * N;
+    int base = i0.x + i0.y * s1 + i0.z * s2;
+
+    vec3 c000 = uLut.entries[base].rgb;
+    vec3 c100 = uLut.entries[base + 1].rgb;
+    vec3 c010 = uLut.entries[base + s1].rgb;
+    vec3 c110 = uLut.entries[base + 1 + s1].rgb;
+    vec3 c001 = uLut.entries[base + s2].rgb;
+    vec3 c101 = uLut.entries[base + 1 + s2].rgb;
+    vec3 c011 = uLut.entries[base + s1 + s2].rgb;
+    vec3 c111 = uLut.entries[base + 1 + s1 + s2].rgb;
+
+    if (f.r >= f.g) {
+        if (f.g >= f.b) {
+            return c000 + f.r * (c100 - c000) + f.g * (c110 - c100) + f.b * (c111 - c110);
+        }
+        if (f.r >= f.b) {
+            return c000 + f.r * (c100 - c000) + f.b * (c101 - c100) + f.g * (c111 - c101);
+        }
+        return c000 + f.b * (c001 - c000) + f.r * (c101 - c001) + f.g * (c111 - c101);
+    } else {
+        if (f.b >= f.g) {
+            return c000 + f.b * (c001 - c000) + f.g * (c011 - c001) + f.r * (c111 - c011);
+        }
+        if (f.b >= f.r) {
+            return c000 + f.g * (c010 - c000) + f.b * (c011 - c010) + f.r * (c111 - c011);
+        }
+        return c000 + f.g * (c010 - c000) + f.r * (c110 - c010) + f.b * (c111 - c110);
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.dstW || gid.y >= p.dstH) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.dstW, p.dstH);
+    vec3 rgb = texture(uSrc, rotateUv(uv, p.rotDeg)).rgb;
+
+    if (p.applyAppleLog != 0) {
+        rgb = appleLogOetf(rgb);
+    }
+    if (p.lutSize > 1 && p.lutIntensity > 0.0) {
+        vec3 graded = lut3dTetrahedral(rgb, p.lutSize, p.domainMin.xyz, p.domainMax.xyz);
+        rgb = mix(rgb, graded, clamp(p.lutIntensity, 0.0, 1.0));
+    }
+    imageStore(uDst, gid, vec4(clamp(rgb, 0.0, 1.0), 1.0));
+}
