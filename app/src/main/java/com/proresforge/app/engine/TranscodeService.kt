@@ -101,6 +101,12 @@ class TranscodeService : Service() {
      */
     private var wakeLock: android.os.PowerManager.WakeLock? = null
 
+    /** API 29+ 热状态:SEVERE 及以上把 DNG 解码线程收紧至 1,避免降频/过热杀进程。 */
+    @Volatile
+    private var thermalStatus: Int = 0
+
+    private var thermalListener: Any? = null
+
     private val resolver get() = applicationContext.contentResolver
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -109,6 +115,7 @@ class TranscodeService : Service() {
         probe = MediaProbe(applicationContext)
         jobStore = JobStore.get(applicationContext)
         Notifications.ensureChannel(this)
+        registerThermalMonitor()
         AppLog.i(TAG, "service create")
         // 长队列/启动慢时尽早进前台,避免被系统判定为后台服务(5s 内必须 startForeground)。
         // R10-10:失败意味着没法以前台身份跑(函数内部已 stopSelf),此时**不**继续:
@@ -174,6 +181,7 @@ class TranscodeService : Service() {
         // 0 字节文档。这里统一兜底(细节见 finalizeRemainingJobs)。
         finalizeRemainingJobs()
         clearPendingCancel()
+        unregisterThermalMonitor()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         AppLog.i(TAG, "service destroy")
@@ -366,7 +374,11 @@ class TranscodeService : Service() {
             // 3) spec 串(契约 §3)。序列化失败不再「退回默认参数」:那会用默认
             //    尺寸/质量跑完整个转码,产出与用户选择不符的文件。直接失败。
             val specStr = try {
-                FFmpeg.buildSpec(spec, facts)
+                val dngCap = if (facts.isDngZip) recommendedDngThreads(thermalStatus) else 0
+                if (dngCap > 0) {
+                    AppLog.i(TAG, "热状态=$thermalStatus,收紧 dngthreads=$dngCap")
+                }
+                FFmpeg.buildSpec(spec, facts, dngCap)
             } catch (t: Throwable) {
                 AppLog.e(TAG, "buildSpec 异常,任务失败", t)
                 runCatching { closeDetachedFd(inPair.first) }
@@ -405,7 +417,8 @@ class TranscodeService : Service() {
             val rc: Int? = try {
                 FFmpeg.nativeRun(inPair.first, inPair.second, outFd, specStr, makeProgress(id, spec))
             } catch (e: UnsatisfiedLinkError) {
-                // .so 缺失或 JNI 符号不匹配(装包不完整/ABI 没编进去)
+                // .so 缺失或 JNI 符号不匹配:native 代码从未执行,fd 所有权仍在 Kotlin,
+                // 自关成对的两个 fd 避免泄漏。
                 AppLog.e(TAG, "Native 库未加载: ${e.message}", e)
                 runCatching { closeDetachedFd(inPair.first) }
                 runCatching { closeDetachedFd(outFd) }
@@ -416,10 +429,9 @@ class TranscodeService : Service() {
                     0L, elapsed(startedAt), inSize
                 )
             } catch (e: OutOfMemoryError) {
-                // 大文件/高分辨率下 JVM 或 native 分配失败
+                // 与 MediaProbe.kt 一致:native 已进入执行后 fd 由 native 的 FdGuard 负责
+                // close,这里绝不二次 close(可能误关其他线程复用的 fd 号)。
                 AppLog.e(TAG, "内存不足: ${e.message}", e)
-                runCatching { closeDetachedFd(inPair.first) }
-                runCatching { closeDetachedFd(outFd) }
                 clearPendingCancel()
                 deleteOutputDocument(spec.outputUri)
                 return JobOutcome(
@@ -427,10 +439,7 @@ class TranscodeService : Service() {
                     0L, elapsed(startedAt), inSize
                 )
             } catch (e: SecurityException) {
-                // SAF/SELinux 拒绝(fd 已开出,但 native 侧访问被拒等)
                 AppLog.e(TAG, "权限不足: ${e.message}", e)
-                runCatching { closeDetachedFd(inPair.first) }
-                runCatching { closeDetachedFd(outFd) }
                 clearPendingCancel()
                 deleteOutputDocument(spec.outputUri)
                 return JobOutcome(
@@ -438,10 +447,7 @@ class TranscodeService : Service() {
                     0L, elapsed(startedAt), inSize
                 )
             } catch (t: Throwable) {
-                // 兜底:其它未预期异常,带上类型名便于排查
                 AppLog.e(TAG, "nativeRun 未知异常: ${t.javaClass.simpleName} - ${t.message}", t)
-                runCatching { closeDetachedFd(inPair.first) }
-                runCatching { closeDetachedFd(outFd) }
                 clearPendingCancel()
                 deleteOutputDocument(spec.outputUri)
                 return JobOutcome(
@@ -569,14 +575,27 @@ class TranscodeService : Service() {
                 // 先等 native 停止写输出，再读 native 的结论 —— 顺序反了就会把
                 // 已成功的任务判成取消。
                 run?.done?.await()
-                val cur = JobBus.jobs.value[id] ?: rec
-                val decision = resolveInterruptedOutcome(cur, run?.outcome?.state)
+                val outcome = run?.outcome
+                val cur = outcome?.record ?: JobBus.jobs.value[id] ?: rec
+                val decision = resolveInterruptedOutcome(cur, outcome?.state)
                 // 守卫保证:用户取消已写下的 CANCELLED 不会被 outcome 覆盖回去;
                 // 已 DONE 的记录也不会被改判取消。
                 val dur = cur.durationMs.takeIf { it > 0L }
+                    ?: outcome?.durationMs?.takeIf { it > 0L }
                     ?: (System.currentTimeMillis() - rec.startedAt).coerceAtLeast(0L)
-                JobBus.finish(id, decision.state, cur.error, cur.outSize, dur, cur.inSize)
-                val finalRec = JobBus.jobs.value[id] ?: rec
+                val outSize = if (cur.outSize > 0L) cur.outSize else (outcome?.outSize ?: 0L)
+                val inSize = if (cur.inSize > 0L) cur.inSize else (outcome?.inSize ?: 0L)
+                val err = cur.error ?: outcome?.error
+                val finished = JobBus.finish(id, decision.state, err, outSize, dur, inSize)
+                val finalRec = finished
+                    ?: outcome?.record
+                    ?: cur.copy(
+                        state = decision.state,
+                        error = err,
+                        outSize = outSize,
+                        durationMs = dur,
+                        inSize = inSize,
+                    )
                 runCatching { jobStore.recordFinish(finalRec) }
                     .onFailure { AppLog.w(TAG, "interrupted job 落库失败: ${it.message}") }
                 if (decision.deleteOutput) deleteOutputDocument(outputUri)
@@ -754,6 +773,36 @@ class TranscodeService : Service() {
     /** 关闭尚未交给 native 的 detachFd，避免异常路径泄漏。 */
     private fun closeDetachedFd(fd: Int) {
         runCatching { android.os.ParcelFileDescriptor.adoptFd(fd).close() }
+    }
+
+    private fun registerThermalMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        runCatching {
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            thermalStatus = pm.currentThermalStatus
+            val listener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
+                val prev = thermalStatus
+                thermalStatus = status
+                if (prev != status) {
+                    AppLog.i(
+                        TAG,
+                        "thermal status: $prev -> $status (dngThreads=${recommendedDngThreads(status)})"
+                    )
+                }
+            }
+            pm.addThermalStatusListener(ContextCompat.getMainExecutor(this), listener)
+            thermalListener = listener
+        }.onFailure { AppLog.w(TAG, "注册热状态监听失败: ${it.message}") }
+    }
+
+    private fun unregisterThermalMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val listener = thermalListener as? android.os.PowerManager.OnThermalStatusListener ?: return
+        thermalListener = null
+        runCatching {
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            pm.removeThermalStatusListener(listener)
+        }.onFailure { AppLog.w(TAG, "注销热状态监听失败: ${it.message}") }
     }
 
     private fun elapsed(startedAt: Long): Long = SystemClock.elapsedRealtime() - startedAt

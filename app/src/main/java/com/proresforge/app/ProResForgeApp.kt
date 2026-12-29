@@ -2,6 +2,7 @@
 package com.proresforge.app
 
 import android.app.Application
+import androidx.core.content.pm.PackageInfoCompat
 import com.proresforge.app.engine.AppLog
 
 class ProResForgeApp : Application() {
@@ -11,7 +12,7 @@ class ProResForgeApp : Application() {
         AppLog.init(this)
         val ver = runCatching {
             val info = packageManager.getPackageInfo(packageName, 0)
-            "v${info.versionName} (${info.longVersionCode})"
+            "v${info.versionName} (${PackageInfoCompat.getLongVersionCode(info)})"
         }.getOrDefault("?")
         AppLog.i(TAG, "app start $ver")
     }

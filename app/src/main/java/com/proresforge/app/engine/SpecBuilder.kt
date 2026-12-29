@@ -37,7 +37,7 @@ object SpecBuilder {
      *   faststart:VP9 恒 0(容器不支持),其余取 JobSpec.faststart
      * - title 行省略(容器元数据由 native 自行决定)
      */
-    fun buildSpec(spec: JobSpec, facts: MediaFacts): String {
+    fun buildSpec(spec: JobSpec, facts: MediaFacts, dngThreadsOverride: Int = 0): String {
         val fmt = FormatCatalog.spec(spec.format)
         val isVp9 = spec.format == OutFormat.VP9
         val isProres = spec.format == OutFormat.PRORES
@@ -135,6 +135,10 @@ object SpecBuilder {
             sb.append("dngq=").append(spec.dngQuality.specValue()).append('\n')
             sb.append("dngcolor=").append(spec.dngColor.specValue()).append('\n')
             sb.append("dngmap=").append(spec.dngMap.specValue()).append('\n')
+            // 仅在热控/外部策略需要限流时显式写出 dngthreads(契约 §3:0=自动)
+            if (dngThreadsOverride > 0) {
+                sb.append("dngthreads=").append(dngThreadsOverride).append('\n')
+            }
         }
         // title 行省略(§3 未要求写入容器标题)
         return sb.toString()
@@ -180,3 +184,11 @@ object SpecBuilder {
     /** GOP(秒)= 2,§3.2。 */
     private const val GOP_SEC = 2
 }
+
+/**
+ * 热状态 → DNG 解码线程上限(0 = 交给 native 按 MemAvailable 自动推导)。
+ * API 29+ PowerManager.THERMAL_STATUS_SEVERE 为 3;SEVERE 及以上收紧到 1 线程,
+ * 保证任何低内存设备上都不会把线程数抬高超过 by_mem。
+ */
+internal fun recommendedDngThreads(thermalStatus: Int): Int =
+    if (thermalStatus >= 3) 1 else 0

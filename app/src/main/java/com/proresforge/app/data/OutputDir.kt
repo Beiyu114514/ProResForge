@@ -3,6 +3,7 @@ package com.proresforge.app.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -60,7 +61,9 @@ class OutputDir(context: Context) {
      * MediaStore.Files / Video 里 Movies/ProResForge 对应的树 URI;表里没有该目录
      * (或查询抛异常)时返回 null。仅用于给选择器一个「已存在的落点」。
      */
-    private fun mediaStoreTreeUri(): Uri? = try {
+    private fun mediaStoreTreeUri(): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
         val rel = "${Environment.DIRECTORY_MOVIES}/ProResForge"
         val projection = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH)
         resolver.query(
@@ -82,6 +85,7 @@ class OutputDir(context: Context) {
     } catch (e: Exception) {
         AppLog.w(TAG, "initialTreeUri: MediaStore 查询被拒: ${e.message}")
         null
+    }
     }
 
     /** 拿持久化权限并存盘;没有拿到持久化授权(未从选择器返回等)时忽略。 */

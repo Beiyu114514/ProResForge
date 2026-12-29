@@ -107,14 +107,32 @@ object AppLog {
         }
     }
 
-    /** app.log → app.log.1(覆盖上一份);native 侧的行可能随改名落进旧文件,可接受。 */
+    /** app.log → app.log.1(覆盖上一份,与 logShareUris 及 native-lib.cpp 一致)。 */
     private fun rotate(f: File) {
-        val old = File(f.parentFile, "${f.nameWithoutExtension}.1")
+        val old = File(f.parentFile, "${f.name}.1")
         if (old.isFile) old.delete()
         if (!f.renameTo(old)) Log.w(TAG, "日志轮转失败")
     }
 
     // ------------------------------------------------------------------ 分享
+
+    /** 读取当前日志末尾最多 [maxLines] 行(最多扫最后 32KB),供设置抽屉日志预览页快速展示。 */
+    fun readRecentLines(context: Context, maxLines: Int = 80): String {
+        val f = logFile ?: File(File(context.applicationContext.filesDir, "logs"), "app.log")
+        if (!f.isFile || f.length() <= 0L) return ""
+        return runCatching {
+            val len = f.length()
+            val window = minOf(len, 32L * 1024L).toInt()
+            val buf = ByteArray(window)
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                raf.seek(len - window)
+                raf.readFully(buf)
+            }
+            val text = buf.toString(Charsets.UTF_8)
+            val lines = text.lines().filter { it.isNotEmpty() }
+            lines.takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("")
+    }
 
     /** 可分享的日志文件(FileProvider uri);没有内容时返回空列表。 */
     fun logShareUris(context: Context): List<Uri> {

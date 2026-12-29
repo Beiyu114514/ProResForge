@@ -5,7 +5,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
@@ -38,32 +40,51 @@ class LutManager(context: Context) {
     private val lutDir: File
         get() = File(appContext.cacheDir, "luts").apply { if (!exists()) mkdirs() }
 
-    /** 暂存;非法(扩展名/1D 表/无法读取/无 LUT 数据)返回 null。 */
+    /** 暂存;非法(扩展名/1D 表/非法 LUT_3D_SIZE/无法读取/无 LUT 数据)返回 null。 */
     suspend fun stage(uri: Uri): StagedLut? = withContext(Dispatchers.IO) {
         val ext = extensionOf(uri) ?: return@withContext null
 
-        val bytes = try {
-            appContext.contentResolver.openInputStream(uri)?.use { it.readCapped(MAX_BYTES) }
-        } catch (e: IOException) {
-            null
-        } catch (e: SecurityException) {
-            null
-        } ?: return@withContext null
-
-        // 空文件判非法(超大文件 readCapped 会直接返回 null)
-        if (bytes.isEmpty()) return@withContext null
-
-        val header = parseHeader(bytes)
-        if (!header.valid) return@withContext null
-
-        // 原子落盘:先写临时文件再改名,避免缓存里留下半个 LUT。
-        // renameTo 在 Linux/ext4 上就是原子替换,所以不需要先 delete dest(删了反而
-        // 凭空多出一段「目标不存在」的窗口,和 JobStore 写 jobs.json 同理)。
+        // 原子落盘:直接流式写入唯一临时文件(免除整文件 ByteArray + String 双份驻留内存),
+        // 校验通过后再 renameTo 原子替换(ext4 原子替换，无需先 delete dest)。
         val dest = File(lutDir, digest(uri.toString()) + "." + ext)
         // tmp 名带唯一后缀:固定名 "<dest>.tmp" 时,同一 uri 并发 stage 会写坏同一文件。
         val tmp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.tmp")
+        val writtenBytes = try {
+            val ins = appContext.contentResolver.openInputStream(uri) ?: return@withContext null
+            ins.use { input ->
+                FileOutputStream(tmp).use { output ->
+                    input.copyCappedTo(output, MAX_BYTES)
+                }
+            }
+        } catch (e: IOException) {
+            tmp.delete()
+            null
+        } catch (e: SecurityException) {
+            tmp.delete()
+            null
+        } ?: run {
+            tmp.delete()
+            return@withContext null
+        }
+
+        // 空文件判非法(超大文件 copyCappedTo 会直接返回 null)
+        if (writtenBytes <= 0L) {
+            tmp.delete()
+            return@withContext null
+        }
+
+        val header = try {
+            tmp.bufferedReader(Charsets.UTF_8).use { parseHeader(it) }
+        } catch (e: IOException) {
+            tmp.delete()
+            return@withContext null
+        }
+        if (!header.valid) {
+            tmp.delete()
+            return@withContext null
+        }
+
         try {
-            tmp.writeBytes(bytes)
             if (!tmp.renameTo(dest)) {
                 tmp.delete()
                 return@withContext null
@@ -82,7 +103,7 @@ class LutManager(context: Context) {
             title = header.title,
             size = header.size,
             ext = ext,
-            bytes = bytes.size.toLong(),
+            bytes = writtenBytes,
         )
     }
 
@@ -90,17 +111,26 @@ class LutManager(context: Context) {
 
     private data class Header(val valid: Boolean, val title: String?, val size: Int?)
 
-    /** 解析 LUT 头部:TITLE / LUT_3D_SIZE / SIZE(1D 表判非法);并用数据行数量兜底校验。 */
-    private fun parseHeader(bytes: ByteArray): Header {
-        // 去掉可能的 UTF-8 BOM
-        val text = String(bytes, Charsets.UTF_8).trimStart('\uFEFF')
+    /**
+     * 流式解析 LUT 头部:TITLE / LUT_3D_SIZE / SIZE(1D 表或越界 size 立即判非法);
+     * 用数据行数量兜底校验，最多扫描 HEADER_SCAN_LINES 行，且每行限长防超长垃圾行 OOM。
+     */
+    private fun parseHeader(reader: BufferedReader): Header {
         var title: String? = null
         var size: Int? = null
         var dataLines = 0
         var scanned = 0
-        for (raw in text.lineSequence()) {
-            if (++scanned > HEADER_SCAN_LINES) break
-            val line = raw.trim()
+        var isFirstLine = true
+        while (scanned < HEADER_SCAN_LINES) {
+            val raw = readLineCapped(reader, MAX_HEADER_LINE_CHARS) ?: break
+            scanned++
+            val cleaned = if (isFirstLine) {
+                isFirstLine = false
+                raw.trimStart('\uFEFF')
+            } else {
+                raw
+            }
+            val line = cleaned.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             // 按空白切成「键 + 值」:不要用固定偏移(line.drop(11)),否则键名/分隔符
             // 稍有出入就取到错内容(旧实现假设键长恒为 11)。
@@ -115,21 +145,44 @@ class LutManager(context: Context) {
                     // 免得 stage 成功后每个转码/预览必失败。
                     return Header(valid = false, title = title, size = null)
 
-                "LUT_3D_SIZE", "SIZE" ->
-                    size = firstInt(value) ?: size
+                "LUT_3D_SIZE", "SIZE" -> {
+                    val parsed = firstInt(value)
+                    if (parsed == null || parsed !in 2..256) {
+                        return Header(valid = false, title = title, size = null)
+                    }
+                    size = parsed
+                }
 
                 else ->
                     if (isNumericRow(line) && ++dataLines >= MIN_DATA_LINES && size != null) return Header(
                         valid = true,
                         title = title,
-                        size = size.takeIf { it in 2..256 },
+                        size = size,
                     )
             }
         }
-        val saneSize = size?.takeIf { it in 2..256 }
-        // 有合理 size → 合法;没有 size 但至少有 MIN_DATA_LINES 行「三个浮点」的数据也放行
-        val valid = saneSize != null || dataLines >= MIN_DATA_LINES
-        return Header(valid = valid, title = title, size = saneSize)
+        // 走到这里时 size 若非空则必然已满足 2..256；无 size 则至少要有 MIN_DATA_LINES 行数据
+        val valid = size != null || dataLines >= MIN_DATA_LINES
+        return Header(valid = valid, title = title, size = size)
+    }
+
+    /** 读取单行并限制缓冲字符数；兼容 LF / CRLF / 纯 CR 换行，遇到超长行时丢弃行尾防 OOM。 */
+    private fun readLineCapped(reader: BufferedReader, maxChars: Int): String? {
+        val sb = StringBuilder()
+        var sawAny = false
+        while (true) {
+            val ch = reader.read()
+            if (ch < 0) return if (sawAny) sb.toString() else null
+            sawAny = true
+            if (ch == '\n'.code) break
+            if (ch == '\r'.code) {
+                reader.mark(1)
+                if (reader.read() != '\n'.code) reader.reset()
+                break
+            }
+            if (sb.length < maxChars) sb.append(ch.toChar())
+        }
+        return sb.toString()
     }
 
     /** 一行是否 LUT 数据行:至少 3 个可解析为实数的分量(RGB 三元组)。 */
@@ -165,11 +218,10 @@ class LutManager(context: Context) {
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
             .joinToString("") { b -> "%02x".format(b) }
 
-    /** 限长读取:超过 limit 字节返回 null(判非法),避免坏文件吃内存。 */
-    private fun InputStream.readCapped(limit: Int): ByteArray? {
-        val out = java.io.ByteArrayOutputStream()
+    /** 限长流式复制:超过 limit 字节立即返回 null(判非法),不占用整文件内存。 */
+    private fun InputStream.copyCappedTo(out: FileOutputStream, limit: Long): Long? {
         val chunk = ByteArray(16 * 1024)
-        var total = 0
+        var total = 0L
         while (true) {
             val n = read(chunk)
             if (n < 0) break
@@ -177,7 +229,7 @@ class LutManager(context: Context) {
             if (total > limit) return null
             out.write(chunk, 0, n)
         }
-        return out.toByteArray()
+        return total
     }
 
     companion object {
@@ -187,10 +239,13 @@ class LutManager(context: Context) {
         /** 头部最多扫这么多行,够覆盖 TITLE / SIZE / 数据行校验,又不会被垃圾文件拖住。 */
         private const val HEADER_SCAN_LINES = 4096
 
+        /** 头部单行字符上限,防单行超大垃圾文件占内存。 */
+        private const val MAX_HEADER_LINE_CHARS = 4096
+
         /** 没有 SIZE 行时,至少要有这么多「三个浮点」数据行才算合法 LUT。 */
         private const val MIN_DATA_LINES = 8
 
         /** LUT 文件体积上限(16 MiB):超过即判非法。 */
-        private const val MAX_BYTES = 16 * 1024 * 1024
+        private const val MAX_BYTES = 16L * 1024L * 1024L
     }
 }

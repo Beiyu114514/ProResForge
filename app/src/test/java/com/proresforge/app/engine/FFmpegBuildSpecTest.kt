@@ -231,4 +231,22 @@ class FFmpegBuildSpecTest {
         assertEquals(1, parse(SpecBuilder.buildSpec(spec(faststart = true), facts())).geti("faststart"))
         assertEquals(0, parse(SpecBuilder.buildSpec(spec(format = OutFormat.VP9), facts())).geti("faststart"))
     }
+
+    @Test
+    fun dngThreadsOverrideWrittenOnlyWhenPositiveAndSevereThermalThrottles() {
+        val autoSpec = parse(
+            SpecBuilder.buildSpec(spec(), facts(codec = "dng", container = "zip"), dngThreadsOverride = 0)
+        )
+        assertFalse(autoSpec.containsKey("dngthreads"))
+
+        val cappedSpec = parse(
+            SpecBuilder.buildSpec(spec(), facts(codec = "dng", container = "zip"), dngThreadsOverride = 1)
+        )
+        assertEquals("1", cappedSpec["dngthreads"])
+
+        assertEquals(0, recommendedDngThreads(0)) // NONE
+        assertEquals(0, recommendedDngThreads(2)) // MODERATE
+        assertEquals(1, recommendedDngThreads(3)) // SEVERE
+        assertEquals(1, recommendedDngThreads(4)) // CRITICAL
+    }
 }

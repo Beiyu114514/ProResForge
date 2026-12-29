@@ -123,7 +123,8 @@ object FFmpeg {
      * 实现已迁到 [SpecBuilder.buildSpec](2026-10-07):FFmpeg object 的 <clinit> 会
      * System.loadLibrary,纯 JVM 单测无法触碰;规则注释与测试见 SpecBuilder。
      */
-    fun buildSpec(spec: JobSpec, facts: MediaFacts): String = SpecBuilder.buildSpec(spec, facts)
+    fun buildSpec(spec: JobSpec, facts: MediaFacts, dngThreadsOverride: Int = 0): String =
+        SpecBuilder.buildSpec(spec, facts, dngThreadsOverride)
 
     /**
      * 以只读方式打开输入并 detach 出裸 fd(§2)。
