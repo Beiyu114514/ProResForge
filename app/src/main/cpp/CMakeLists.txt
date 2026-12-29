@@ -25,27 +25,29 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-  if(CMAKE_CXX_FLAGS_RELEASE MATCHES "-ffast-math" OR CMAKE_CXX_FLAGS_RELEASE MATCHES "-Ofast")
-    message(FATAL_ERROR
-        "Release flags 里含 -ffast-math/-Ofast: ${CMAKE_CXX_FLAGS_RELEASE}\n"
-        "本仓库禁用(改变浮点语义,影响转码/PCM 跨平台一致性)。\n"
-        "请检查 externalNativeBuild 的 cmake arguments 与 CMakePresets/缓存。")
-  endif()
-  # 剥掉所有优化级别标记(-O0/-O1/-O2/-O3/-Os/-Oz/-Ofast/-O 单独一个),
-  # 以及重复的 -DNDEBUG(下面会统一补一个,避免 flags 串里出现两遍)。
-  # 注意用的是「替换成空」而不是「追加」:CMake 里后出现的 -O 才生效,
-  # 不删掉旧的 -O0 就可能被后面的 clang 参数再翻回去。
-  string(REGEX REPLACE "-O([0123szf]|fast)?" "" _prf_release_flags "${CMAKE_CXX_FLAGS_RELEASE}")
-  string(REGEX REPLACE "-DNDEBUG" "" _prf_release_flags "${_prf_release_flags}")
-  string(STRIP "${_prf_release_flags}" _prf_release_flags)
-  # 剥掉 -O1/-DNDEBUG 后可能留下的连续空格,纯粹为了 flags 串可读
-  string(REGEX REPLACE "  +" " " _prf_release_flags "${_prf_release_flags}")
-  if(_prf_release_flags STREQUAL "")
-    set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
-  else()
-    set(CMAKE_CXX_FLAGS_RELEASE "${_prf_release_flags} -O3 -DNDEBUG")
-  endif()
-  message(STATUS "[prf] Release CXX flags = ${CMAKE_CXX_FLAGS_RELEASE}")
+  foreach(_lang CXX C)
+    if(CMAKE_${_lang}_FLAGS_RELEASE MATCHES "-ffast-math" OR CMAKE_${_lang}_FLAGS_RELEASE MATCHES "-Ofast")
+      message(FATAL_ERROR
+          "Release ${_lang} flags 里含 -ffast-math/-Ofast: ${CMAKE_${_lang}_FLAGS_RELEASE}\n"
+          "本仓库禁用(改变浮点语义,影响转码/PCM 跨平台一致性)。\n"
+          "请检查 externalNativeBuild 的 cmake arguments 与 CMakePresets/缓存。")
+    endif()
+    # 剥掉所有优化级别标记(-O0/-O1/-O2/-O3/-Os/-Oz/-Ofast/-O 单独一个),
+    # 以及重复的 -DNDEBUG(下面会统一补一个,避免 flags 串里出现两遍)。
+    # 注意用的是「替换成空」而不是「追加」:CMake 里后出现的 -O 才生效,
+    # 不删掉旧的 -O0 就可能被后面的 clang 参数再翻回去。
+    string(REGEX REPLACE "-O([0123szf]|fast)?" "" _prf_release_flags "${CMAKE_${_lang}_FLAGS_RELEASE}")
+    string(REGEX REPLACE "-DNDEBUG" "" _prf_release_flags "${_prf_release_flags}")
+    string(STRIP "${_prf_release_flags}" _prf_release_flags)
+    # 剥掉 -O1/-DNDEBUG 后可能留下的连续空格,纯粹为了 flags 串可读
+    string(REGEX REPLACE "  +" " " _prf_release_flags "${_prf_release_flags}")
+    if(_prf_release_flags STREQUAL "")
+      set(CMAKE_${_lang}_FLAGS_RELEASE "-O3 -DNDEBUG")
+    else()
+      set(CMAKE_${_lang}_FLAGS_RELEASE "${_prf_release_flags} -O3 -DNDEBUG")
+    endif()
+    message(STATUS "[prf] Release ${_lang} flags = ${CMAKE_${_lang}_FLAGS_RELEASE}")
+  endforeach()
 endif()
 # <<< prf-release-flags-end
 
@@ -67,6 +69,7 @@ set(NATIVE_SOURCES
     preview.cpp
     transcode.cpp
     dngzip.cpp
+    hw_encoder.cpp
 )
 
 add_library(ffmpeg-transcode SHARED ${NATIVE_SOURCES})
@@ -75,6 +78,22 @@ target_include_directories(ffmpeg-transcode PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${FFMPEG_PREBUILT}/include"
 )
+
+# 将 Gradle 传入的 PRF_* CMake 变量转发为 C++ 预处理宏（否则 C++ 源码看不到 -D 参数）
+if(DEFINED PRF_PRORES_THREADS)
+    if(NOT PRF_PRORES_THREADS MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "Invalid PRF_PRORES_THREADS='${PRF_PRORES_THREADS}' (expected positive integer)")
+    endif()
+    target_compile_definitions(ffmpeg-transcode PRIVATE "PRF_PRORES_THREADS=${PRF_PRORES_THREADS}")
+    message(STATUS "[prf] PRF_PRORES_THREADS=${PRF_PRORES_THREADS}")
+endif()
+if(DEFINED PRF_ENABLE_GPU_ZERO_COPY)
+    if(NOT PRF_ENABLE_GPU_ZERO_COPY MATCHES "^[01]$")
+        message(FATAL_ERROR "Invalid PRF_ENABLE_GPU_ZERO_COPY='${PRF_ENABLE_GPU_ZERO_COPY}' (expected 0 or 1)")
+    endif()
+    target_compile_definitions(ffmpeg-transcode PRIVATE "PRF_ENABLE_GPU_ZERO_COPY=${PRF_ENABLE_GPU_ZERO_COPY}")
+    message(STATUS "[prf] PRF_ENABLE_GPU_ZERO_COPY=${PRF_ENABLE_GPU_ZERO_COPY}")
+endif()
 
 # ---------------------------------------------------------------------------
 # 链接 FFmpeg 共享库(IMPORTED,显式指定 IMPORTED_LOCATION 便于校验存在性)
@@ -99,9 +118,10 @@ foreach(lib ${FFMPEG_LIBS})
     target_link_libraries(ffmpeg-transcode PRIVATE ffmpeg-${lib})
 endforeach()
 
-# 日志 + Android 特例(mediacodec 编码器需要 libmediandk/libandroid)
+# 日志 + dlopen 动态探测/加载(libmediandk/libandroid/libvulkan/libEGL 一律走 dlopen,
+# 不做静态链接,保障 minSdk=24 在 API 24-25 上可安全加载 libffmpeg-transcode.so)
 find_library(LOG_LIB log)
-target_link_libraries(ffmpeg-transcode PRIVATE ${LOG_LIB})
+target_link_libraries(ffmpeg-transcode PRIVATE ${LOG_LIB} ${CMAKE_DL_LIBS})
 
 # ---------------------------------------------------------------------------
 # LibRaw(DNG 序列 zip 解码,契约 §6/§10):静态库 libraw.a + 头文件 libraw/。
@@ -186,30 +206,37 @@ function(prf_raw_manifest_get key outvar)
     set(${outvar} "" PARENT_SCOPE)
 endfunction()
 
-prf_raw_manifest_get("abi"           RAW_M_ABI)
-prf_raw_manifest_get("api_level"     RAW_M_API)
-prf_raw_manifest_get("ndk_revision"  RAW_M_NDK)
-prf_raw_manifest_get("libraw_tag"    RAW_M_TAG)
+prf_raw_manifest_get("abi"              RAW_M_ABI)
+prf_raw_manifest_get("api_level"        RAW_M_API)
+prf_raw_manifest_get("ndk_revision"     RAW_M_NDK)
+prf_raw_manifest_get("libraw_tag"       RAW_M_TAG)
 prf_raw_manifest_get("libraw_cmake_sha" RAW_M_CMAKE_SHA)
-prf_raw_manifest_get("script_sha256" RAW_M_SCRIPT_SHA)
-prf_raw_manifest_get("raw_r_target"  RAW_M_TARGET)
+prf_raw_manifest_get("raw_r_target"     RAW_M_TARGET)
 prf_raw_manifest_get("libraw_nothreads" RAW_M_NOTHREADS)
 prf_raw_manifest_get("raw_r_cmake_flags" RAW_M_FLAGS)
-# B-06:threads_lib 与 build.gradle.kts / scripts/verify-prebuilt.sh 的必填口径对齐
-prf_raw_manifest_get("threads_lib"   RAW_M_THREADS)
-prf_raw_manifest_get("libraw_sha256" RAW_M_SHA)
-prf_raw_manifest_get("manual"        RAW_M_MANUAL)
+# 与 app/build.gradle.kts PRF_LIBRAW_MANIFEST_REQUIRED_FIELDS / scripts/verify-prebuilt.sh 对齐(16 项必填)
+prf_raw_manifest_get("threads_lib"      RAW_M_THREADS)
+prf_raw_manifest_get("libraw_sha256"    RAW_M_SHA)
+prf_raw_manifest_get("symbols_sha256"   RAW_M_SYMS_SHA)
+prf_raw_manifest_get("members_sha256"   RAW_M_MEMBERS_SHA)
+prf_raw_manifest_get("script_sha256"    RAW_M_SCRIPT_SHA)
+prf_raw_manifest_get("build_time_utc"   RAW_M_BUILD_TIME)
+prf_raw_manifest_get("manual"           RAW_M_MANUAL)
+prf_raw_manifest_get("tls_probe"        RAW_M_TLS_PROBE)
 
 if(RAW_M_ABI STREQUAL "" OR RAW_M_API STREQUAL ""
    OR RAW_M_NDK STREQUAL "" OR RAW_M_TAG STREQUAL ""
-   OR RAW_M_CMAKE_SHA STREQUAL "" OR RAW_M_SCRIPT_SHA STREQUAL ""
-   OR RAW_M_TARGET STREQUAL "" OR RAW_M_NOTHREADS STREQUAL ""
-   OR RAW_M_FLAGS STREQUAL "" OR RAW_M_THREADS STREQUAL ""
-   OR RAW_M_SHA STREQUAL "" OR RAW_M_MANUAL STREQUAL "")
+   OR RAW_M_CMAKE_SHA STREQUAL "" OR RAW_M_TARGET STREQUAL ""
+   OR RAW_M_NOTHREADS STREQUAL "" OR RAW_M_FLAGS STREQUAL ""
+   OR RAW_M_THREADS STREQUAL "" OR RAW_M_SHA STREQUAL ""
+   OR RAW_M_SYMS_SHA STREQUAL "" OR RAW_M_MEMBERS_SHA STREQUAL ""
+   OR RAW_M_SCRIPT_SHA STREQUAL "" OR RAW_M_BUILD_TIME STREQUAL ""
+   OR RAW_M_MANUAL STREQUAL "" OR RAW_M_TLS_PROBE STREQUAL "")
     message(FATAL_ERROR
         "LibRaw provenance manifest 缺字段: ${LIBRAW_MANIFEST}\n"
-        "至少需要 abi/api_level/ndk_revision/libraw_tag/libraw_cmake_sha/script_sha256/"
-        "raw_r_target/libraw_nothreads/raw_r_cmake_flags/threads_lib/libraw_sha256/manual。\n"
+        "需要全部 16 项: abi/api_level/ndk_revision/libraw_tag/libraw_cmake_sha/"
+        "raw_r_target/libraw_nothreads/raw_r_cmake_flags/threads_lib/libraw_sha256/"
+        "symbols_sha256/members_sha256/script_sha256/build_time_utc/manual/tls_probe。\n"
         "请重跑 ./scripts/build-ffmpeg-android.sh。")
 endif()
 

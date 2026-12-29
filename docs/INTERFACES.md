@@ -23,13 +23,16 @@ ProResForge/
   docs/, sample-luts/, README.md                             [lead]
 ```
 
-CPP 源文件固定为 4 个 `.cpp` + 4 个 `.h`: `native-lib.cpp`(JNI 入口)、
+CPP 源文件固定为 5 个 `.cpp`: `native-lib.cpp`(JNI 入口)、
 `transcode.cpp`+`transcode.h`(转码管线)、`preview.cpp`+`preview.h`(抽帧预览)、
 `dngzip.cpp`+`dngzip.h`(DNG 序列 zip: ZIP 中央目录解析 + zlib inflate + LibRaw
-单帧解码,见 §10)、`dngframeq.h`(§10.7 的并行解码帧队列,header-only,BEGIN 边界助手)。
-`strspec.h`(spec k=v 解析,header-only)。
-CMakeLists.txt 只允许引用这些文件名(`app/src/main/cpp/CMakeLists.txt:29-34`
-正是这 4 个 .cpp + 上述头文件)。
+单帧解码,见 §10)、`hw_encoder.cpp`+`hw_encoder.h`+`hw_encoder_abi.h`(阶段 3
+M3.3 `AMediaCodec` InputSurface 硬件编码器与 EGL 精确 PTS 桥,全量 `dlopen`,见 §11);
+另有 header-only 助手 `dngframeq.h`(§10.7 并行解码帧队列)、`strspec.h`(spec k=v 解析)、
+`pf_tuning.h` / `pf_filtergraph.h` / `pf_encpump.h`(阶段 2 调参/滤镜/泵控)、
+`gpu_caps.h` / `gpu_pipeline.h` / `hw_mux_bridge.h` / `pf_color_ref.h`(阶段 3 M3.1–M3.4
+能力探测、零拷贝策略/复用桥与色彩参考实现)。
+CMakeLists.txt `NATIVE_SOURCES` 必须与上述 5 个 `.cpp` 一致(不静态链接 API 26+ 图形/媒体库)。
 
 ## 2. JNI 契约(签名逐字一致,改一处两边同步)
 
@@ -343,7 +346,7 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
    `nativeRun` / `nativeCancel` / `nativeInfo` / `nativePreview` / `initNativeLogging` /
    `clearPendingCancel`(`scripts/check-contracts.sh` 每次自动核对)
 2. `app/src/main/java/com/proresforge/app/engine/FFmpeg.kt` 的 external 声明与 §2 一致
-3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp dngzip.cpp`,链接 prebuilt 同名 abi
+3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp dngzip.cpp hw_encoder.cpp`,链接 prebuilt 同名 abi(且不静态链接 `mediandk`/`vulkan`/`EGL`)
 4. Manifest service 全限定名 `.engine.TranscodeService` 与 Kotlin 类路径一致
 5. app/build.gradle.kts 的 externalNativeBuild 指向 `src/main/cpp/CMakeLists.txt`
 6. Kotlin 编译单元不引用不存在的类(所有跨文件引用以 §8 为准)
@@ -451,8 +454,13 @@ inflate 用 `inflateInit2(&strm, -15)` 裸 deflate,按 1MB pread 喂,`inflateRes
 | 三者通用 | `output_bps=16`; `no_auto_bright=1`(**必须显式**,
   LibRaw 默认会给半尺寸解算做提亮,改变曝光语义); `gamm[0]=gamm[1]=0` |
 
-`applelog` 档在 `setsar=1` 后、`format=<out_fmt>` 前插入 `format=gbrp16,lutrgb` 逐通道 Apple Log OETF,
-再用 `scale=out_color_matrix=bt2020nc` 做 RGB→YUV 的 Rec.2020 非恒定亮度矩阵转换。
+`applelog` 档不再使用 `lutrgb` 节点,而是在 `dng_decode_to_gbrp16_frame()` 解包循环内通过
+128 KiB 预计算表 `apple_log_lut16()`(见 `dngzip.h`,magic static 初始化)直接写入
+`AV_PIX_FMT_GBRP16LE`(统一单池零拷贝槽位,取代 `DngFrame::rgb` + `AvFramePool`);
+转码与预览若叠加 LUT,均直接在 16-bit `gbrp16le` 域套用。转码侧随后以
+`scale=out_color_matrix=bt2020nc` 做 RGB→YUV 的 Rec.2020 非恒定亮度矩阵转换(配合容器
+`write_colr`);预览侧输出普通 JFIF JPEG(`yuvj420p`)时保持标准 BT.601 矩阵(不写
+`bt2020nc`,避免与 Android `BitmapFactory` 的 BT.601 解码错配)。
 
 **Apple Log OETF 编码函数**(Apple 白皮书 2023-09 公开常数,不可改动;与 colour-science、
 AMPAS IDT CTL 三方一致):
@@ -470,8 +478,7 @@ R₀=−0.05641088  Rt=0.01  c=47.28711236  β=0.00964052  γ=0.08550479  δ=0.6
 - 反函数(验证/回归用):`R = 2^((P−δ)/γ) − β`(P ≥ Pt);`R = sqrt(P/c) + R₀`(0 ≤ P < Pt);
   `Pt = c·(Rt−R₀)² ≈ 0.2085`。
 - 数值锚点(回归期望值,16-bit 码;**核对口径**:输入先按 `round(R·65535)` 量化为 16-bit
-  码 x、以 `x/65535` 进曲线,输出按 `round(P·65535)` 取码 —— 与 lutrgb 在 gbrp16 上的实际
-  行为一致。容差 ±1 LSB):
+  码 x、以 `x/65535` 进曲线,输出按 `round(P·65535)` 取码。容差 ±1 LSB):
 
 | 输入码 x | R = x/65535 | P(Apple Log 出) | 期望 16-bit 码 | 备注 |
 |---:|---|---|---:|---|
@@ -480,8 +487,8 @@ R₀=−0.05641088  Rt=0.01  c=47.28711236  β=0.00964052  γ=0.08550479  δ=0.6
 | 11796 | ≈0.18 | 0.488269 | 31999 | 18% 灰锚点(白皮书/colour-science 一致) |
 | 65535 | 1.0 | 0.694553 | 45518 | clip white;曲线全程 ∈[0,1] 不削顶 |
 
-`scripts/applelog-curve-check.sh` 以本表为期望值核对 filtergraph 实现
-(`transcode.cpp` 内嵌的 lutrgb 表达式);两端任何一处改动跑不通本表即回归。
+`scripts/applelog-curve-check.sh` 核对契约公式与锚点表;宿主 C++ 测试同时直接校验
+`apple_log_lut16()` 的全部 4 个锚点与单调性,两端任一改动不符即回归。
 
 ### 10.5 预览(`preview.cpp`)
 `nativePreview` 读前 4 字节,`is_zip` 为真走 zip 分支:`atUs` 语义变成**帧下标**
@@ -634,9 +641,9 @@ T=4 下 depth=2 23.9/15.7/25.1/23.1s vs depth=4 30.0/33.5/30.0/33.5s。
 T=2 17.6~24.3s),user CPU 同步涨 2.3×,判定为宿主 SMT 拥挤 + 9p 读盘,不是 decode bug
 (decode-only 微基准 1T 419ms → 2T 235ms 健康)。
 
-**P1-3 第一步(AVFrame 跨帧小池)**,编译宏 `PRF_AVFRAME_POOL`
-(**当前代码默认 0,2026-10-06 整改;此处原文「默认 1」为整改前历史口径**,`#else` 保留原逐帧
-`av_frame_get_buffer` 路径,便于 A/B 与回退):
+**P1-3 第一步(AVFrame 跨帧小池,历史方案)**:旧编译宏 `PRF_AVFRAME_POOL` 与 `AvFramePool`
+已在阶段 1 被统一单池零拷贝 `FrameQueue<DngAvFrame>`(`dng_decode_to_gbrp16_frame()` 直写
+`gbrp16le` `AVFrame`)取代并移除;下方保留原 host A/B 实验数据与 2026-10-06 整改口径作历史证据:
 > **当前默认值口径(2026-10-06 整改)**:发布默认已由 1 改为 **0**
 > (`app/src/main/cpp/transcode.cpp:216-218`)。依据即下方 host A/B 负收益证据原文
 > (墙钟慢 1.4~1.7×、RSS +220MB)与 arm64 真机证据缺失;开启(=1)准入条件见本节末尾真机协议。
@@ -861,3 +868,51 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - **条目名兼容(2026-10-04 反馈)**: `frame-#####.dng` / `frame_######.dng` /
   `IMG_####.dng`(大小写不敏感、可带目录前缀)都要能识别;识别不到时 app.log 里要能查到
   zip 的实际条目名前 8 个 + 匹配/回退计数(便于远程定位新导出格式)。
+
+## 11. 阶段 3 GPU 融合色彩与 `HwSurfaceEncoder` 契约(M3.1–M3.4)
+
+### 11.1 `minSdk = 24` 动态加载红线
+- `CMakeLists.txt` **禁止**静态链接 `libmediandk.so`、`libandroid.so`、`libvulkan.so`、
+  `libEGL.so`(由 `scripts/check-contracts.sh` 校验 `target_link_libraries` 行)。
+- 所有 API 26+/33+ 能力一律经 `dlopen(RTLD_NOW | RTLD_LOCAL)` + `dlsym` 运行时探测/加载:
+  - `gpu_caps.h`: `probe_gpu_caps()` 进程内只探测一次(magic static),报告
+    `libvulkan.so` / `VK_ANDROID_external_memory_android_hardware_buffer` /
+    `VK_KHR_sampler_ycbcr_conversion` / `AHardwareBuffer_*` / `eglPresentationTimeANDROID`。
+  - `hw_encoder.cpp`: `HwSurfaceEncoder::start()` 在 API < 26、缺符号或编码器拒绝配置时
+    返回 `false` 并附错误文本,调用方必须回退现有 FFmpeg/CPU 管线。
+
+### 11.2 SPIR-V 预编译与色彩数值基准(M3.1 / M3.2)
+- `app/src/main/cpp/shaders/color_fused.comp` 由 `scripts/compile-shaders.sh` 离线编译为
+  `color_fused_spv.h`(不打包运行时 shaderc),`--check` 核对 `source-sha256`。
+- `pf_color_ref.h` 提供与 shader 逐项对齐的 C++17 参考实现;宿主门禁
+  `scripts/test-gpu-parity.sh` 验证 Apple Log(f32 vs f64 `apple_log_lut16()` max_diff <= 1 LSB)、
+  旋转逆 UV、全部 6 个四面体分支与仓库 `sample-luts/*.cube`。
+
+### 11.3 `HwSurfaceEncoder` 与 `EglWindowBridge`(M3.3)
+- 源文件:`hw_encoder_abi.h`(纯 C++17 常量/校验/Annex-B 扫描/`HwOutputAssembler` 状态机)、
+  `hw_encoder.h` / `hw_encoder.cpp`(运行时加载 `libmediandk.so` / `libandroid.so` / `libEGL.so`)。
+- 不耦合 `AVFormatContext`,通过 `HwEncoderCallbacks` 输出:
+  - `on_config_data(extradata_annexb)`: 在首帧媒体包前下发 SPS/PPS(H.264)或 VPS/SPS/PPS(HEVC)。
+    `HwOutputAssembler` 依次兼容 `INFO_OUTPUT_FORMAT_CHANGED`(`csd-0`/`csd-1`)、
+    独立或拆分的 `BUFFER_FLAG_CODEC_CONFIG`、以及缺失两者时的首帧内嵌参数集兜底;
+    `CODEC_CONFIG | KEY_FRAME` 同包携带 VCL 时不得丢首帧。
+  - `on_packet(pkt)`: 合并 `BUFFER_FLAG_PARTIAL_FRAME` 分片,并强制微秒 PTS 严格单调递增
+    (`mono_pts >= 0 && mono_pts > last_pts_us`)。
+- 死锁与挂死防护:
+  - 输出排空在独立后台线程运行(轮询超时默认 10 ms),避免主线程 `eglSwapBuffers` 与 BufferQueue 互锁。
+  - `signal_end_of_stream()` 幂等;EOS 后超过 `eos_stall_limit_us`(默认 5 s)无输出即判失败退出,
+    析构自动调用 `finish(cancel=true)`。
+- 10-bit 契约: 仅 `kHevc` 允许 `ten_bit=true`;`configure` 或 `EGL 10/10/10/2` 选型失败时
+  **禁止静默降级为 8-bit**,必须返回 `false` 交给上层显式决策。
+- `EglWindowBridge`: 绑定 `EGL_RECORDABLE_ANDROID(0x3142)`,在每次 `eglSwapBuffers` 前调用
+  `eglPresentationTimeANDROID(pts_ns)` 注入精确 PTS。
+- JNI 契约(§2)与 27 个 `spec` 键(§3)保持**零变化**;与 Vulkan Compute Dispatch 主循环联调
+  归入后续 M3.5。
+
+### 11.4 零拷贝策略接缝与 `HwMuxBridge`(M3.4)
+- `gpu_pipeline.h`: 以 `PRF_ENABLE_GPU_ZERO_COPY`(默认 `0`,可由 `-PprfEnableGpuZeroCopy=1`
+  经 CMake `target_compile_definitions` 开启)门控;按序校验 SPV、编码家族、`.cube` 3D LUT
+  (native 读取限 16 MiB)、偶数尺寸、GPU 能力与 API 33+ 10-bit 约束,任一失败均在写容器前安全回退
+  FFmpeg/CPU 管线,并按 Apple Log / PQ / HLG / BT.709 正确映射 MediaCodec 色彩空间。
+- `hw_mux_bridge.h`: 串行化后台 drain 线程与主线程音频写入对 `AVFormatContext` 的并发访问,
+  并在收到 `on_config_data` 并完成 `write_header` 前以有界队列缓存首段音视频包。

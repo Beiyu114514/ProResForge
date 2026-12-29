@@ -23,6 +23,13 @@
 #include "transcode.h"
 #include "dngzip.h"
 #include "dngframeq.h"
+#include "pf_tuning.h"
+#include "pf_filtergraph.h"
+#include "pf_encpump.h"
+#include "gpu_caps.h"
+#include "gpu_pipeline.h"
+#include "hw_encoder.h"
+#include "hw_mux_bridge.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -113,15 +120,8 @@ void clear_cancel_pending()
 
 bool is_cancelled() { return g_cancel.load(std::memory_order_relaxed); }
 
-// R10-5:连续「零进展」轮数上限,收尾 flush 与主路径 encode_out(R12-3)共用。
-// 零进展 = send_frame 被 EAGAIN 拒绝、紧接着 receive_packet 也是 EAGAIN、
-// 且这一个包都没写出去。
-// 符合约定的编码器在 send EAGAIN 时 receive 应吐包;硬件编码器异步取缓冲时
-// 两边同时 EAGAIN 是真实可能的状态,但把两级 EAGAIN 各自吸收掉才是正确行为 ——
-// 停在「两边同时 EAGAIN 且没有任何包写出」= 零进展,继续等只会把取消拖住
-// (取消点在主循环,flush 期间不再有人看 g_cancel),最终是转码关不掉。
-// 上限吸收合法抖动,触顶则以真实负错误走 done,不把截断文件报成成功。
-constexpr int kFlushStallLimit = 8;
+// R10-5:连续「零进展」轮数上限 kFlushStallLimit = 8 已收敛至 pf_encpump.h，
+// 供收尾 flush、主路径 encode_out(R12-3)与 BSF 泵控共用，此处不再重复定义。
 
 // ---------------------------------------------------------------------------
 // DNG 序列 zip 的并行解码定参(dngthreads/dngdepth)
@@ -144,6 +144,8 @@ constexpr int kFlushStallLimit = 8;
 struct DngParallel {
     int nthreads = 1;
     int depth = 2;
+    int64_t mem_avail_bytes = 0;
+    int64_t budget_bytes = 0;
 };
 
 DngParallel dng_parallel_params(int spec_threads, int spec_depth, int w, int h)
@@ -169,9 +171,11 @@ DngParallel dng_parallel_params(int spec_threads, int spec_depth, int w, int h)
     const double rgb_bytes = (double)(w > 0 ? w : 4096) * (double)(h > 0 ? h : 3072) *
                              3.0 * 2.0;
     const double peak_per_frame = rgb_bytes * 2.95 + 16.0 * 1048576.0;
-    // 1GB:4096x3072 实测 4 线程 VmHWM 才 ~500MB(bionic/scudo 的 malloc 复用率比 glibc
-    // 还高),留一倍余量给编码器/IO buffer。
-    const double kBudget = 1024.0 * 1048576.0;  // 整个解码池的 native 峰值预算
+    // 阶段 2:按 /proc/meminfo MemAvailable 动态推导预算(35%,夹取 [384MiB, 1.5GiB],
+    // 读不到时回退 1GiB),避免低内存机 LMK 同时允许旗舰机吃满内存余量。
+    p.mem_avail_bytes = read_mem_available_bytes();
+    p.budget_bytes = compute_dng_mem_budget_bytes(p.mem_avail_bytes);
+    const double kBudget = static_cast<double>(p.budget_bytes);
 
     int by_mem = (int)(kBudget / (peak_per_frame > 1.0 ? peak_per_frame : 1.0));
     if (by_mem < 1) by_mem = 1;
@@ -191,126 +195,54 @@ DngParallel dng_parallel_params(int spec_threads, int spec_depth, int w, int h)
 }
 
 // ---------------------------------------------------------------------------
-// AVFrame 小池(P1-3 第一步,2026-10-06,PRF_AVFRAME_POOL)
+// 阶段 1 统一单池帧载体(DNG zip 直写 AV_PIX_FMT_GBRP16LE AVFrame):
+//   删掉 DngFrame::rgb(72 MiB) + 独立 AvFramePool(最多 3×72 MiB)双重缓冲,
+//   改为把 AVFrame* 直接放进 FrameQueue<DngAvFrame> 槽位。
+//   worker 直接解包进 avf(Apple Log 顺手查 128 KiB 1D 表);next() 仅做指针
+//   swap(0 B 拷贝);消费端以 AV_BUFFERSRC_FLAG_KEEP_REF 借引用进滤镜图,
+//   drain_graph 消费后引用计数回落 1,环回时 worker 通过 av_frame_is_writable()
+//   校验后原地复用热页,仅在 fps 滤镜等临时扣帧时安全回退重新分配。
 // ---------------------------------------------------------------------------
-// 动机:zip 路径每帧都 av_frame_get_buffer(dframe, 32)。4096x3072 rgb48le 的
-// buf[0] 是 75,497,600 B(= 4*32 对齐 padding + linesize[0] 24576 * FFALIGN(h,32)
-// 3072,见 av_image_get_buffer_size),av_buffer_alloc 内部清零,即每帧一次 72MB
-// 的 mmap + memset(free 时 munmap)。N 帧序列就是 N 次这样的抖动,且换进来的
-// 新页在 sws/缩放链里还要再被 fault 读一次。
-// 池化后壳和 buffer 都跨帧复用,memcpy 目标页常驻,分配次数只剩首帧 + 回退。
-//
-// 所有权与释放时机(buffersrc.h 的文档 + n6.1 libavfilter/buffersrc.c
-// av_buffersrc_add_frame_flags 实测):
-//   * flags=0 且帧有引用计数: buffersrc 自己 av_frame_alloc 一个壳,
-//     av_frame_move_ref(copy, frame) 把我们的 AVBufferRef 整体搬进滤镜图,
-//     再 get_frame_defaults(frame) 把我们的壳重置(data/buf/linesize 全 NULL)。
-//     所以 flags=0 之后 av_frame_unref(dframe) 是 no-op(move 已拿走引用),
-//     留着只是错误路径兜底(帧不被触碰);也所以 flags=0 下 buffer 归滤镜图,
-//     壳还能复用,72MB 的分配省不掉。
-//   * flags=AV_BUFFERSRC_FLAG_KEEP_REF(8): buffersrc 走 av_frame_clone →
-//     av_frame_ref 新建一份引用(计数 +1),滤镜图吃 clone,我们的壳继续持有
-//     buffer —— 这才有池化的意义。
-// 安全复用条件:buffer 引用计数回到 1(= 只有池持有)时才能覆盖写。推帧后计数
-// 是 2(池 + 滤镜图的 clone);drain_graph 逐帧把快推到 sink,滤镜链消费完后
-// 释放 clone 回到 1。N ≥ depth+2 给「某帧在链里多待一会儿」留余量;万一环回
-// 时计数仍 >1,该壳退化为 av_frame_unref + av_frame_get_buffer 重新分配
-// (正确回退,绝不去写滤镜图还在引用的 buffer)。
-// 注意 av_frame_get_buffer 不检查壳上已有 buffer(直接 get_video_buffer 覆盖),
-// 所以复用前必须由本结构先判引用计数,不能盲目接着写。
-// 「第二步 worker 直写目标 buffer 的零拷贝」不在此列(生命周期风险最高,等真机
-// soak,见 INTERFACES.md §10.7)。
-//
-// 发布默认值 = 0(P1-02,2026-10-06):host A/B 实测池化墙钟慢 1.4–1.7 倍、
-// RSS 增约 220MB,而 arm64 真机证据缺失。开启(=1)的真机条件:相同设备与负载
-// 下比 nopool 有 ≥10% 吞吐提升且 VmHWM 不增,interleaved 4 轮方向一致 ——
-// 当前未验证,因此不作为发布默认。A/B 实验构建用 -DPRF_AVFRAME_POOL=1。
-// #if/#else 两条实现路径都必须保持可编译(见下方使用点)。
-#ifndef PRF_AVFRAME_POOL
-#define PRF_AVFRAME_POOL 0
-#endif
+struct DngAvFrame {
+    std::vector<uint8_t> raw;   ///< zip 里读出的原始 DNG 字节(压缩态,容量跨轮复用)
+    AVFrame *avf = nullptr;     ///< gbrp16le 帧缓冲(由 av_frame_free 回收)
+    int w = 0;
+    int h = 0;
 
-struct AvFramePool {
-    std::vector<AVFrame *> fr;
-    size_t next = 0;
-    int64_t hits = 0;     // 原地复用(省掉 72MB 分配清零)
-    int64_t misses = 0;   // 回退:重新分配(图谱还持引用 / 尺寸变化)
+    DngAvFrame() = default;
+    ~DngAvFrame() { if (avf) av_frame_free(&avf); }
 
-    // RAII:取消/失败路径是 goto 跳出作用域,靠析构兜底释放(否则每个壳连它
-    // 72MB 的 buffer 一起泄漏,而转码进程取消后进程还活着,泄漏会累加)。
-    ~AvFramePool() { stop(); }
+    DngAvFrame(const DngAvFrame &) = delete;
+    DngAvFrame &operator=(const DngAvFrame &) = delete;
 
-    // count 个壳,壳上的 buffer 首帧才分配
-    bool start(int count)
-    {
-        stop();
-        if (count < 1) count = 1;
-        fr.assign((size_t)count, nullptr);
-        for (auto &f : fr) {
-            f = av_frame_alloc();
-            if (!f) {
-                stop();
-                return false;
-            }
-        }
-        return true;
+    DngAvFrame(DngAvFrame &&o) noexcept
+        : raw(std::move(o.raw)), avf(o.avf), w(o.w), h(o.h) {
+        o.avf = nullptr;
+        o.w = 0;
+        o.h = 0;
     }
 
-    void stop()
-    {
-        for (auto &f : fr) av_frame_free(&f);
-        fr.clear();
-        next = 0;
+    DngAvFrame &operator=(DngAvFrame &&o) noexcept {
+        if (this != &o) {
+            raw = std::move(o.raw);
+            if (avf) av_frame_free(&avf);
+            avf = o.avf;
+            o.avf = nullptr;
+            w = o.w;
+            h = o.h;
+            o.w = 0;
+            o.h = 0;
+        }
+        return *this;
     }
 
-    size_t size() const { return fr.size(); }
-
-    // 取一个壳并填好本帧参数。能原地复用就复用(count==1),否则重新分配。
-    // 成功时 *out 的 data[0]/linesize[0] 已有效,调用方直接逐行 memcpy。
-    bool acquire(int w, int h, int64_t pts, AVFrame **out)
-    {
-        if (fr.empty() || next >= fr.size()) return false;   // 未 start / 已 stop
-        AVFrame *f = fr[next];
-        next = (next + 1) % fr.size();
-        if (f->buf[0] && f->width == w && f->height == h &&
-            f->format == AV_PIX_FMT_RGB48LE &&
-            av_buffer_get_ref_count(f->buf[0]) == 1) {
-            f->pts = pts;   // data/linesize 沿用一个字节都不动
-            hits++;
-            *out = f;
-            return true;
-        }
-        av_frame_unref(f);
-        f->format = AV_PIX_FMT_RGB48LE;
-        f->width = w;
-        f->height = h;
-        f->pts = pts;
-        if (av_frame_get_buffer(f, 32) < 0) {
-            *out = nullptr;
-            return false;
-        }
-        misses++;
-        *out = f;
-        return true;
+    friend void swap(DngAvFrame &a, DngAvFrame &b) noexcept {
+        a.raw.swap(b.raw);
+        std::swap(a.avf, b.avf);
+        std::swap(a.w, b.w);
+        std::swap(a.h, b.h);
     }
 };
-
-// 池大小:N = depth+2(≥2)。N 不是正确性条件(引用计数判据兜底),只是余量 ——
-// 给「fps 滤镜等会内部扣帧的链」多一点环回空间。上限按同一预算口径封顶:
-// 池的常驻 = N × rgb 字节数(4096x3072 ≈ 72MB/槽),取 kBudget 的 1/4 封顶,
-// 4096x3072 下 N≤3;1080p(12.4MB/槽)不受限。
-int avframe_pool_count(int depth, int w, int h)
-{
-    const double rgb_bytes = (double)(w > 0 ? w : 4096) * (double)(h > 0 ? h : 3072) *
-                             3.0 * 2.0;
-    const double kBudget = 1024.0 * 1048576.0;   // 与 dng_parallel_params 同口径
-    const double cap = kBudget * 0.25 / (rgb_bytes > 1.0 ? rgb_bytes : 1.0);
-    int n = depth + 2;
-    if (n < 2) n = 2;
-    if ((double)n > cap) n = (int)cap;
-    if (n < 1) n = 1;
-    return n;
-}
 
 // ---------------------------------------------------------------------------
 // fd IO 回调(pread/pwrite + 自维护偏移)
@@ -390,6 +322,10 @@ int64_t fd_io_seek(void *opaque, int64_t offset, int whence)
         default:
             return AVERROR(EINVAL);
     }
+    if (offset > 0 && base > std::numeric_limits<int64_t>::max() - offset)
+        return AVERROR(EINVAL);
+    if (offset < 0 && base < std::numeric_limits<int64_t>::min() - offset)
+        return AVERROR(EINVAL);
     int64_t np = base + offset;
     if (np < 0) return AVERROR(EINVAL);
     c->pos = np;
@@ -663,19 +599,6 @@ int pix_depth(enum AVPixelFormat f)
     return d ? d->comp[0].depth : 8;
 }
 
-// filtergraph 选项值转义(':' ',' ';' '\'' '\\')
-std::string esc_opt(const std::string &s)
-{
-    std::string o;
-    o.reserve(s.size() + 8);
-    for (size_t i = 0; i < s.size(); i++) {
-        char c = s[i];
-        if (c == ':' || c == ',' || c == ';' || c == '\'' || c == '\\') o += '\\';
-        o += c;
-    }
-    return o;
-}
-
 // 进度上报:frames 由调用方传入(Pipe::frames),这里不持有计数状态
 struct Reporter {
     const TranscodeParams *p = nullptr;
@@ -872,6 +795,11 @@ bool pwrite_exact(int fd, const void *buf, size_t n, int64_t off)
         ssize_t r = pwrite64(fd, p + done, n - done, (off64_t)(off + (int64_t)done));
         if (r < 0) {
             if (errno == EINTR) continue;
+            return false;
+        }
+        // 与 fd_io_write(A4)对齐:pwrite64 返回 0 表示无进展,避免收尾死循环。
+        if (r == 0) {
+            errno = EIO;
             return false;
         }
         done += (size_t)r;
@@ -1142,19 +1070,7 @@ const AVCodec *pick_video_encoder(const std::vector<std::string> &chain,
 // crf → mediacodec 目标码率(契约 §3.2:18→0.35 / 23→0.18 / 28→0.10 线性插值)
 int64_t estimate_mc_bitrate(int64_t src_bps, int crf, int w, int h, int fps)
 {
-    if (src_bps <= 0) {
-        src_bps = (int64_t)((double)w * h * (double)(fps > 0 ? fps : 25) * 0.5);
-        if (src_bps <= 0) src_bps = 20000000;
-    }
-    double f;
-    if (crf <= 18) f = 0.35;
-    else if (crf <= 23) f = 0.35 + (double)(crf - 18) * (0.18 - 0.35) / 5.0;
-    else if (crf <= 28) f = 0.18 + (double)(crf - 23) * (0.10 - 0.18) / 5.0;
-    else f = 0.10;
-    double bps = (double)src_bps * f;
-    if (bps < 200000.0) bps = 200000.0;
-    if (bps > 80000000.0) bps = 80000000.0;
-    return (int64_t)bps;
+    return hw_estimate_bitrate(src_bps, crf, w, h, fps);
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,9 +1087,7 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
     std::string d = "[in]";
     char b[160];
 
-    if (rotation == 90) d += "transpose=clock,";
-    else if (rotation == 270) d += "transpose=cclock,";
-    else if (rotation == 180) d += "hflip,vflip,";
+    pf_append_rotation(d, rotation);
 
     if (need_scale) {
         const std::string flags = spec.get(SpecKeys::kScaleFlags);
@@ -1184,47 +1098,36 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
 
     d += "setsar=1,";
 
-    // Apple Log 先在 LibRaw 的 2020 线性 RGB 上逐通道编码，再转成目标 YUV。
-    // 必须位于 format=<out_fmt> 之前，否则 lutrgb 会把 YUV 分量当作 RGB 套曲线。
-    const bool applelog =
-        spec.get(SpecKeys::kSource) == "dngzip" &&
-        spec.get(SpecKeys::kDngMap) == "applelog";
-    if (applelog) {
-        const char *expr =
-            "if(gte(val/65535,0.01),0.08550479*log(val/65535+0.00964052)/"
-            "0.6931471805599453+0.69336945,47.28711236*pow(val/65535+0.05641088,2))*65535";
-        d += "format=gbrp16,lutrgb=r='";
-        d += expr;
-        d += "':g='";
-        d += expr;
-        d += "':b='";
-        d += expr;
-        d += "',scale=out_color_matrix=bt2020nc,";
-    }
+    // Apple Log 曲线已在 dng_decode_to_gbrp16_frame 解包时通过 128 KiB 查表
+    // 烘进 gbrp16le;此处不再插入 format=gbrp16 / lutrgb 节点。
+    // DNG zip 源进入滤镜图时本就是 gbrp16le:若有 LUT 则留在 RGB 域直接套用,
+    // 再统一转为目标 YUV(applelog 走 out_color_matrix=bt2020nc),消除旧路径
+    // RGB→YUV(bt2020nc)→RGB→LUT→YUV 的有损往返。
+    const bool zip_src = spec.get(SpecKeys::kSource) == "dngzip";
+    const bool applelog = zip_src && spec.get(SpecKeys::kDngMap) == "applelog";
 
     const char *pf = av_get_pix_fmt_name(out_fmt);
     const std::string pfname = (pf && *pf) ? pf : "yuv420p";
-    d += "format=" + pfname + ",";
 
-    // LUT(lut3d 只接受 RGB planar,所以需要一次 YUV→RGB→YUV 往返)
     const std::string lut = spec.get(SpecKeys::kLut);
-    double intensity = spec.get_d(SpecKeys::kLutIntensity, 1.0);
-    if (intensity < 0.0) intensity = 0.0;
-    if (intensity > 1.0) intensity = 1.0;
-    if (!lut.empty() && intensity > 0.0) {
-        // 10/12 位用 gbrp16 往返,尽量少损失
-        const std::string rgb = (pix_depth(out_fmt) >= 10) ? "gbrp16" : "gbrp";
-        const std::string lut3d = "lut3d=file=" + esc_opt(lut) + ":interp=tetrahedral";
-        if (intensity >= 0.999) {
-            d += "format=" + rgb + "," + lut3d + ",format=" + pfname + ",";
-        } else {
-            // <1:一路过 LUT,一路原图,按 intensity 混合(两路都要先 format 成同一 RGB)
-            char op[64];
-            std::snprintf(op, sizeof(op), "%.4f", intensity);
-            d += "split=2[a][b];";
-            d += "[a]format=" + rgb + "," + lut3d + "[ga];";
-            d += "[b]format=" + rgb + "[gb];";
-            d += "[ga][gb]blend=all_mode=normal:all_opacity=" + std::string(op) + ",";
+    const double intensity = spec.get_d(SpecKeys::kLutIntensity, 1.0);
+    const bool use_lut = !lut.empty() && intensity > 0.0;
+
+    if (zip_src) {
+        if (use_lut) {
+            // applelog 固定在 16-bit gbrp16le 域套 LUT(与预览同精度);
+            // 普通 DNG zip 10bit+ 走 gbrp16le(零转换),8bit 走 gbrp。
+            const char *rgb = (applelog || pix_depth(out_fmt) >= 10) ? nullptr : "gbrp";
+            pf_append_lut3d(d, lut, intensity, rgb, false);
+        }
+        if (applelog) d += "scale=out_color_matrix=bt2020nc,";
+        d += "format=" + pfname + ",";
+    } else {
+        d += "format=" + pfname + ",";
+        // LUT(lut3d 只接受 RGB planar,普通容器需要一次 YUV→RGB→YUV 往返)
+        if (use_lut) {
+            const char *rgb = (pix_depth(out_fmt) >= 10) ? "gbrp16" : "gbrp";
+            pf_append_lut3d(d, lut, intensity, rgb, intensity < 0.999);
             d += "format=" + pfname + ",";
         }
     }
@@ -1271,136 +1174,7 @@ struct Pipe {
     Reporter rep;
 };
 
-// ---------------------------------------------------------------------------
-// 编码器 send/drain/flush 共用核心(R12-3 修复 + 三处 flush 收敛)
-// ---------------------------------------------------------------------------
-// R10-5(:116-123)已论证:「send 被 EAGAIN 拒绝、receive 也 EAGAIN、无包写出」
-// 是硬件编码器的正常瞬态,连续多轮零进展才是真死。此前只有收尾 flush 按
-// kFlushStallLimit 吸收,主路径 encode_out 一轮 EAGAIN 即判死 —— 硬件编码器
-// (h264/hevc_mediacodec)编码中段输入缓冲全满时,健康文件会中途失败。
-// 共用不变量(enc_send_retry / flush_encoder 遵守同一套):
-//   * 每轮先 drain(receive_packet 到 EAGAIN/EOF),写出包 = 有进展,抖动清零;
-//   * send 被 EAGAIN 拒绝时重送同一输入(实帧 pts 已由调用方定好,NULL 即 flush);
-//   * 「send EAGAIN 且本轮一个包都没写出」计一次零进展,连续超过 kFlushStallLimit
-//     轮才判致命(*err = AVERROR(EAGAIN),真实负错误,不把截断输出报成成功)。
-
-// drain 结果类别。Recv/Write 分开只为 encode_out 的日志口径(收尾 flush 两者
-// 同路由);EOF 只说明编码器已进入完成态,不是错误。
-enum EncPumpHow {
-    kPumpOk = 0,     // 输入已被编码器接受
-    kPumpEof,        // drain 中收到 EOF
-    kPumpSendErr,    // send 返回真实负错误(*err;EOF 除外)
-    kPumpRecvErr,    // drain 的 receive_packet 失败(*err)
-    kPumpWriteErr,   // drain 的写盘失败(*err)
-    kPumpStall,      // 零进展触顶(*err = AVERROR(EAGAIN))
-    kPumpCancel,     // cancel_check=true 且 g_cancel 置位
-};
-
-// 排空编码器已就绪的包并逐包写出(rescale + stream_index + 写盘)。
-// 返回最后一次 avcodec_receive_packet 的返回值(EAGAIN/EOF)或首个负错误;
-// wrote(可空)带「本轮是否写出过包」(零进展判定),wr_failed(可空)标记
-// 负错误来自写盘而非 receive(encode_out 的日志区分用)。
-int enc_drain_write(AVCodecContext *ec, AVFormatContext *oc, AVStream *ost,
-                    AVPacket *pk, bool *wrote, bool *wr_failed)
-{
-    if (wrote) *wrote = false;
-    if (wr_failed) *wr_failed = false;
-    while (true) {
-        int ret = avcodec_receive_packet(ec, pk);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return ret;
-        if (ret < 0) {
-            av_packet_unref(pk);
-            return ret;
-        }
-        av_packet_rescale_ts(pk, ec->time_base, ost->time_base);
-        pk->stream_index = ost->index;
-        ret = av_interleaved_write_frame(oc, pk);
-        av_packet_unref(pk);
-        if (ret < 0) {
-            if (wr_failed) *wr_failed = true;
-            return ret;
-        }
-        if (wrote) *wrote = true;
-    }
-}
-
-// 把 send_input(实帧或 flush 的 NULL)送进编码器,被 EAGAIN 拒绝时按上述
-// 不变量排空重试。cancel_check:flush 期间主循环取消点已过,必须自己看
-// g_cancel(否则取消按不下去);encode_out 的取消点在主循环下一轮,传 false。
-EncPumpHow enc_send_retry(AVCodecContext *ec, AVFormatContext *oc, AVStream *ost,
-                          AVFrame *send_input, AVPacket *pk,
-                          bool cancel_check, int *err)
-{
-    int stall = 0;
-    while (true) {
-        if (cancel_check && g_cancel.load(std::memory_order_relaxed)) {
-            *err = 0;
-            return kPumpCancel;
-        }
-        int ret = avcodec_send_frame(ec, send_input);
-        if (ret != AVERROR(EAGAIN)) {
-            if (ret < 0 && ret != AVERROR_EOF) {
-                *err = ret;
-                return kPumpSendErr;
-            }
-            // 0(或理论上可能的 EOF):输入通道已了结,尾包交给调用方收尾 drain
-            return kPumpOk;
-        }
-        bool wrote = false, wr_failed = false;
-        ret = enc_drain_write(ec, oc, ost, pk, &wrote, &wr_failed);
-        if (ret == AVERROR_EOF) return kPumpEof;
-        // EAGAIN 是「排空到头、本轮无包」的正常出口,必须落进下方零进展计数;
-        // 当成致命错误会让 stall 重试成为不可达死代码(R12-3 验收发现)。
-        if (ret < 0 && ret != AVERROR(EAGAIN)) {
-            *err = ret;
-            return wr_failed ? kPumpWriteErr : kPumpRecvErr;
-        }
-        if (!wrote) {
-            if (++stall > kFlushStallLimit) {
-                *err = AVERROR(EAGAIN); // 真实负错误,不是「成功」
-                return kPumpStall;
-            }
-        } else {
-            stall = 0; // 有产出:抖动重新计数
-        }
-    }
-}
-
-// 收尾 flush 助手:视频/AAC 两段成功收尾逐行收敛于此(差异只在编码器/流/包,
-// 由参数带出);类别到 result/goto 的路由由调用方完成,与被替换代码逐项对齐:
-//   kFlushOk       全部尾包已写出
-//   kFlushCancel   g_cancel → result=1(与主循环取消点同一返回码),done
-//   kFlushStall    零进展触顶 → result=AVERROR(EAGAIN),done
-//   kFlushDrainErr receive/写盘失败 → result=*err,done
-//   kFlushSendErr  send_frame(NULL) 真实失败 → result=*err,loop_error(尽力收尾)
-enum EncFlushHow {
-    kFlushOk = 0,
-    kFlushCancel,
-    kFlushStall,
-    kFlushDrainErr,
-    kFlushSendErr,
-};
-
-EncFlushHow flush_encoder(AVCodecContext *ec, AVFormatContext *oc, AVStream *ost,
-                          AVPacket *pk, int *err)
-{
-    EncPumpHow how = enc_send_retry(ec, oc, ost, nullptr, pk, true, err);
-    if (how == kPumpCancel) return kFlushCancel;
-    if (how == kPumpSendErr) return kFlushSendErr;
-    if (how == kPumpStall) return kFlushStall;
-    if (how == kPumpRecvErr || how == kPumpWriteErr) return kFlushDrainErr;
-    // kPumpOk / kPumpEof:输入已了结,补末轮收尾 drain(send 最终被接受后剩余
-    // 的包在此全部写完;EAGAIN/EOF 都算收完)。
-    bool wr_failed = false;
-    int ret = enc_drain_write(ec, oc, ost, pk, nullptr, &wr_failed);
-    if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
-        *err = ret;
-        return kFlushDrainErr;
-    }
-    return kFlushOk;
-}
-
-// sframe 里的帧 → 编码 → 写盘(内含 pts 单调化)
+// sframe 里的帧 → 编码 → 写盘(内含 pts 单调化;泵控核心见 pf_encpump.h)
 int encode_out(Pipe *p)
 {
     AVFrame *f = p->sframe;
@@ -1434,7 +1208,7 @@ int encode_out(Pipe *p)
     // 零进展才以真实负错误失败。硬件编码器编码中段「输入缓冲全满 + 输出未就绪」
     // 的瞬态由此吸收,健康文件不再中途报错。
     int err = 0;
-    switch (enc_send_retry(p->enc, p->oc, p->vost, f, p->pkt, false, &err)) {
+    switch (enc_send_retry(p->enc, p->oc, p->vost, f, p->pkt, nullptr, &err)) {
     case kPumpOk: break;
     case kPumpEof: return AVERROR_EOF;
     case kPumpSendErr: return log_encode_error("send_frame", err);
@@ -1497,7 +1271,7 @@ int drain_graph(Pipe *p)
 
 // 一帧解码输出 → filtergraph。
 // keep=true 时用 AV_BUFFERSRC_FLAG_KEEP_REF 推帧且不 unref:帧的 buffer 归调用方
-// 继续持有(P1-3 池化路径专用,见 AvFramePool 的所有权注释);keep=false 是老路径
+// 继续持有(DNG zip 零拷贝直写槽位专用);keep=false 是常规容器路径
 // (flags=0,move 之后 unref 是 no-op,仅兜底)。
 static int push_frame(Pipe *p, AVFrame *f, bool keep)
 {
@@ -1578,34 +1352,20 @@ int aac_emit_fifo(APipe *a, bool allow_partial)
             return AVERROR(EINVAL);
         fout->pts = a->last_out_pts;
         a->last_out_pts += take;
-        ret = avcodec_send_frame(a->enc, fout);
-        if (ret == AVERROR(EAGAIN)) {
-            // 编码器未接受当前 AAC 帧时先排空输出,再重送同一帧。
-            while (true) {
-                ret = avcodec_receive_packet(a->enc, a->pkt);
-                if (ret == AVERROR(EAGAIN)) break;
-                if (ret == AVERROR_EOF) return ret;
-                if (ret < 0) return ret;
-                av_packet_rescale_ts(a->pkt, a->enc->time_base, a->ost->time_base);
-                a->pkt->stream_index = a->ost->index;
-                ret = av_interleaved_write_frame(a->oc, a->pkt);
-                av_packet_unref(a->pkt);
-                if (ret < 0) return ret;
-            }
-            ret = avcodec_send_frame(a->enc, fout);
+        int send_err = 0;
+        // 音频重采样发射沿用 enc_send_retry 的有限次 EAGAIN 排空;取消已在包边界检查,
+        // 这里传 nullptr 保持 aac_emit_fifo/pump_audio_dec 返回契约严格为 0 或 <0(AVERROR)。
+        switch (enc_send_retry(a->enc, a->oc, a->ost, fout, a->pkt, nullptr, &send_err)) {
+        case kPumpOk: break;
+        case kPumpCancel: return AVERROR_EXIT;
+        case kPumpEof: return AVERROR_EOF;
+        case kPumpSendErr:
+        case kPumpRecvErr:
+        case kPumpWriteErr:
+        case kPumpStall: return send_err;
         }
-        if (ret < 0) return ret;
-        while (true) {
-            ret = avcodec_receive_packet(a->enc, a->pkt);
-            if (ret == AVERROR(EAGAIN)) break;
-            if (ret == AVERROR_EOF) return ret;
-            if (ret < 0) return ret;
-            av_packet_rescale_ts(a->pkt, a->enc->time_base, a->ost->time_base);
-            a->pkt->stream_index = a->ost->index;
-            ret = av_interleaved_write_frame(a->oc, a->pkt);
-            av_packet_unref(a->pkt);
-            if (ret < 0) return ret;
-        }
+        ret = enc_drain_write(a->enc, a->oc, a->ost, a->pkt, nullptr, nullptr);
+        if (ret < 0 && ret != AVERROR(EAGAIN)) return ret;
     }
     return 0;
 }
@@ -1690,26 +1450,9 @@ int pump_audio_dec(APipe *a)
         if (a->fin->pts == AV_NOPTS_VALUE) a->fin->pts = a->last_out_pts;
         ret = aac_encode_frame(a, a->fin);
         av_frame_unref(a->fin);
-        if (ret < 0) return ret;
+        if (ret != 0) return ret;
     }
     return 0;
-}
-
-int drain_audio_bsf(AVBSFContext *bsf, AVFormatContext *oc, AVStream *ost, AVPacket *pkt)
-{
-    while (true) {
-        int ret = av_bsf_receive_packet(bsf, pkt);
-        if (ret == AVERROR(EAGAIN)) return AVERROR(EAGAIN);
-        if (ret == AVERROR_EOF) return AVERROR_EOF;
-        if (ret < 0) {
-            av_packet_unref(pkt);
-            return ret;
-        }
-        pkt->stream_index = ost->index;
-        ret = av_interleaved_write_frame(oc, pkt);
-        av_packet_unref(pkt);
-        if (ret < 0) return ret;
-    }
 }
 
 } // namespace
@@ -1755,6 +1498,11 @@ int run_transcode(const TranscodeParams &params)
     // moov 已由 trailer 写入,因此只允许在「trailer 已写过(且仅此一次,
     // 绝不重复 av_write_trailer)」之后跑;成功路径与 loop_error 路径共用。
     bool trailer_written = false;
+    // 阶段 2 单遍 faststart:若 muxer 接受了 moov_size 预留,trailer 会直接回填头部,
+    // 不再执行 faststart_move_moov 的全文件平移 IO。
+    // 注意:reserved_moov 必须在首个 goto done 之前声明,避免跨越初始化编译报错。
+    bool used_reserved_moov = false;
+    int64_t reserved_moov = 0;
 
     // 视频
     int vstream = -1;
@@ -1792,15 +1540,15 @@ int run_transcode(const TranscodeParams &params)
     std::string audio_mode;
 
     // DNG 序列 zip(契约 §10):src=dngzip 时整条视频链换成「ZIP 中央目录 + zlib inflate
-    // + LibRaw」,不走 avformat/avcodec 解码。zip_w/zip_h 是首帧解出的真实尺寸。
+    // + LibRaw 直写 gbrp16le AVFrame」,不走 avformat/avcodec 解码。zip_w/zip_h 是首帧真实尺寸。
     DngZip dngzip;
-    std::vector<uint8_t> dng_buf;   // 单帧 DNG(压缩态),循环外声明只为复用容量
-    std::vector<uint16_t> dng_rgb;  // 单帧解出的 rgb48le(w*h*3 个 uint16)
     int zip_w = 0, zip_h = 0;
-    // init 段首帧解码产物:zip 路径直接 seed 进 DngFrameQueue(见下方主循环),
+    // init 段首帧解码产物:zip 路径直接 seed 进 FrameQueue<DngAvFrame>(见下方主循环),
     // 非 zip 路径保持空,零影响。
-    proresforge::DngFrame seed_frame;
+    DngAvFrame seed_frame;
     bool have_seed = false;
+    std::atomic<int64_t> dng_pool_hits{0};
+    std::atomic<int64_t> dng_pool_misses{0};
     DngQuality dngq = DngQuality::BALANCED;
     DngColorMode dngcm = DngColorMode::CAMERA;
     DngMap dngmap = DngMap::NONE;
@@ -1875,10 +1623,16 @@ int run_transcode(const TranscodeParams &params)
             result = kTranscodeInvalidInput;
             goto done;
         }
-        if (dngzip.read_frame(0, dng_buf, zerr) != 0 ||
-            dng_decode_to_rgb48(dng_buf.data(), dng_buf.size(), dngq, dngcm, dng_rgb,
-                                zip_w, zip_h, zerr, nullptr, nullptr, dngmap,
-                                false) != 0) {
+        seed_frame.avf = av_frame_alloc();
+        if (!seed_frame.avf) {
+            result = AVERROR(ENOMEM);
+            goto done;
+        }
+        if (dngzip.read_frame(0, seed_frame.raw, zerr) != 0 ||
+            dng_decode_to_gbrp16_frame(seed_frame.raw.data(), seed_frame.raw.size(),
+                                       dngq, dngcm, seed_frame.avf,
+                                       zip_w, zip_h, zerr, nullptr, nullptr, dngmap,
+                                       false, &dng_pool_hits, &dng_pool_misses) != 0) {
             av_log(nullptr, AV_LOG_ERROR, "transcode: dngzip 首帧解码失败: %s\n", zerr.c_str());
             zip_w = 0;
             zip_h = 0;
@@ -1907,12 +1661,8 @@ int run_transcode(const TranscodeParams &params)
                 mem_io_free_input(&audio_ic, &audio_in_ctx, &audio_in_pb, &audio_in_buf);
             }
         }
-        // 首帧已解(拿尺寸用的那次解码),别让 worker 再从 seq=0 白解一遍:
-        // rgb48le 结果搬进 seed 帧,pool.start() 前 seed() 进队列 slot0,
-        // worker 从 seq=1 开始派。dng_buf/dng_rgb 之后不再用,顺手转移所有权
-        // 避免高层级拷贝(72MB rgb 尤其)。
-        seed_frame.rgb.swap(dng_rgb);
-        seed_frame.raw.swap(dng_buf);
+        // 首帧已直接解进 seed_frame.avf(拿尺寸用的那次解码),pool.start() 前
+        // seed() 进槽位 0,worker 从 seq=1 开始派,省掉首帧重复解码与拷贝。
         seed_frame.w = zip_w;
         seed_frame.h = zip_h;
         have_seed = true;
@@ -2040,6 +1790,113 @@ int run_transcode(const TranscodeParams &params)
         int expect_h = (rotation == 90 || rotation == 270) ? src_w : src_h;
         bool need_scale = (out_w != expect_w || out_h != expect_h);
 
+        // M3.4 零拷贝 Vulkan + HwSurfaceEncoder 预检与回退接缝（默认 PRF_ENABLE_GPU_ZERO_COPY=0）：
+        //   * 未开启 opt-in 时不触碰 libvulkan.so / vkCreateInstance，保持现有稳定管线零开销；
+        //   * 开启 opt-in 时按序校验 SPV、编码家族、.cube 3D LUT、偶数尺寸、GPU 能力与
+        //     API 33+ 10-bit 约束，任一预检失败均在写出任何容器字节前安全回退 FFmpeg/CPU 管线。
+        {
+#if PRF_ENABLE_GPU_ZERO_COPY
+            const GpuCaps &gcaps = probe_gpu_caps();
+            const std::string lut_path = spec.get(SpecKeys::kLut);
+            const bool is_hw_fam = fam && fam->name &&
+                                   (std::strcmp(fam->name, "h264") == 0 ||
+                                    std::strcmp(fam->name, "hevc") == 0);
+            const bool ten_bit_req = (want_fmt == AV_PIX_FMT_YUV420P10LE ||
+                                      want_fmt == AV_PIX_FMT_YUV422P10LE);
+            GpuPathRequest greq;
+            greq.opt_in = true;
+            greq.has_spv = has_compiled_color_fused_spv();
+            greq.is_h264_or_hevc = is_hw_fam;
+            greq.ten_bit = ten_bit_req;
+            greq.has_lut = !lut_path.empty();
+            greq.lut_is_cube_3d = lut_path.empty() || hw_is_cube_lut_path(lut_path);
+            greq.width = out_w;
+            greq.height = out_h;
+
+            const GpuPathDecision gd = decide_gpu_hw_path(gcaps, greq);
+            if (!gd.enabled) {
+                av_log(nullptr, AV_LOG_INFO,
+                       "transcode: M3.4 gpu/hw fallback (%s; %s)\n",
+                       gd.reason, gcaps.summary().c_str());
+            } else {
+                CubeLut3D cube_lut;
+                const CubeLut3D *cube_ptr = nullptr;
+                std::string gerr;
+                bool lut_parse_ok = true;
+                if (!lut_path.empty()) {
+                    constexpr size_t kMaxGpuLutBytes = 16u * 1024u * 1024u;
+                    FILE *lf = std::fopen(lut_path.c_str(), "rb");
+                    if (!lf) {
+                        gerr = "无法打开 LUT 文件";
+                        lut_parse_ok = false;
+                    } else {
+                        std::string text;
+                        char chunk[4096];
+                        size_t n = 0;
+                        bool size_exceeded = false;
+                        while ((n = std::fread(chunk, 1, sizeof(chunk), lf)) > 0) {
+                            if (n > kMaxGpuLutBytes - text.size()) {
+                                size_exceeded = true;
+                                break;
+                            }
+                            text.append(chunk, n);
+                        }
+                        const bool read_err = std::ferror(lf) != 0;
+                        std::fclose(lf);
+                        if (size_exceeded) {
+                            gerr = "LUT 文件超过 16 MiB 上限";
+                            lut_parse_ok = false;
+                        } else if (read_err) {
+                            gerr = "读取 LUT 文件失败";
+                            lut_parse_ok = false;
+                        } else if (!parse_cube_lut_text(text, cube_lut, gerr)) {
+                            lut_parse_ok = false;
+                        } else {
+                            cube_ptr = &cube_lut;
+                        }
+                    }
+                }
+                if (!lut_parse_ok) {
+                    av_log(nullptr, AV_LOG_WARNING,
+                           "transcode: M3.4 LUT 解析拒绝 (%s), falling back to FFmpeg/CPU\n",
+                           gerr.c_str());
+                } else if (!try_init_vulkan_color_backend(gcaps, greq, cube_ptr, gerr)) {
+                    av_log(nullptr, AV_LOG_WARNING,
+                           "transcode: M3.4 Vulkan backend unavailable (%s), falling back to FFmpeg/CPU\n",
+                           gerr.c_str());
+                } else {
+                    const HwVideoCodec hw_codec =
+                        (std::strcmp(fam->name, "hevc") == 0) ? HwVideoCodec::kHevc : HwVideoCodec::kAvc;
+                    int64_t src_bps = (v_ist && v_ist->codecpar) ? v_ist->codecpar->bit_rate : 0;
+                    if (src_bps <= 0 && ic) src_bps = ic->bit_rate;
+                    const HwColorSpace hw_cs = hw_resolve_color_space(
+                        zip_src && dngmap == DngMap::APPLE_LOG,
+                        spec.get(SpecKeys::kColorSpace),
+                        spec.get(SpecKeys::kColorTrc));
+                    const HwEncoderConfig hw_cfg = hw_build_encoder_config(
+                        hw_codec, out_w, out_h, fps_num, fps_den, src_bps,
+                        rc, crf, bitrate, gop_seconds, ten_bit_req, hw_cs);
+                    HwSurfaceEncoder hw_enc;
+                    EglWindowBridge egl_bridge;
+                    std::string hw_err;
+                    if (!hw_enc.start(hw_cfg, HwEncoderCallbacks{}, hw_err) ||
+                        !egl_bridge.attach(hw_enc.input_window(), ten_bit_req, hw_err)) {
+                        egl_bridge.release();
+                        std::string ignored;
+                        hw_enc.finish(/*cancel=*/true, ignored);
+                        av_log(nullptr, AV_LOG_WARNING,
+                               "transcode: M3.4 HwSurfaceEncoder/EGL preflight failed (%s), falling back to FFmpeg/CPU\n",
+                               hw_err.c_str());
+                    }
+                    // M3.5 在 Vulkan Dispatch 接入后，在此处挂载 HwMuxBridge 驱动主循环。
+                }
+            }
+#else
+            av_log(nullptr, AV_LOG_DEBUG,
+                   "transcode: M3.4 gpu/hw zero-copy opt-in disabled (PRF_ENABLE_GPU_ZERO_COPY=0)\n");
+#endif
+        }
+
         // 编码器(fallback chain)。候选顺序保持契约语义：先满足请求像素格式，
         // 再允许降级到各编码器的首选格式；每个候选都必须完成 open2 才算可用。
         // MediaCodec 在部分设备上会在 open2 阶段以 EINVAL 拒绝分辨率/码率/位深，
@@ -2098,9 +1955,15 @@ int run_transcode(const TranscodeParams &params)
             ctx->sample_aspect_ratio = (AVRational){1, 1};
             ctx->framerate = (AVRational){fps_num, fps_den};
             ctx->time_base = (AVRational){fps_den, fps_num}; // 统一 1/fps
+            // 分数帧率(如 30000/1001)必须先除以 fps_den,否则 gop_size 与码率估算会放大 ~1001 倍
+            const double eff_fps = (fps_den > 0)
+                                       ? (static_cast<double>(fps_num) / static_cast<double>(fps_den))
+                                       : static_cast<double>(fps_num);
+            const int gop_fps = std::max(1, static_cast<int>(std::llround(eff_fps)));
             // mediacodec 没有默认关键帧间隔(gop_size/fps == 0 会变成每帧关键帧),故给 2 秒
             ctx->gop_size = (gop_seconds > 0 || mc)
-                                ? fps_num * (gop_seconds > 0 ? gop_seconds : 2)
+                                ? std::max(1, static_cast<int>(std::llround(
+                                      eff_fps * static_cast<double>(gop_seconds > 0 ? gop_seconds : 2))))
                                 : 0;
             ctx->max_b_frames = (x264 || x265) ? 2 : 0;
 
@@ -2143,7 +2006,7 @@ int run_transcode(const TranscodeParams &params)
                 if (src_bps <= 0 && ic) src_bps = ic->bit_rate;
                 const int64_t bps = (rc == "bitrate" && bitrate > 0)
                                         ? bitrate
-                                        : estimate_mc_bitrate(src_bps, crf, out_w, out_h, fps_num);
+                                        : estimate_mc_bitrate(src_bps, crf, out_w, out_h, gop_fps);
                 ctx->bit_rate = bps;
                 if (av_opt_set_int(ctx->priv_data, "bitrate_mode", 1, 0) < 0) {
                     av_log(nullptr, AV_LOG_WARNING,
@@ -2471,30 +2334,44 @@ int run_transcode(const TranscodeParams &params)
                         aenc->time_base = (AVRational){1, 48000};
                         aenc->bit_rate = 160000;
                         if (avcodec_open2(aenc, ac, nullptr) == 0) {
-                            a_ost = avformat_new_stream(oc, nullptr);
-                            if (a_ost &&
-                                avcodec_parameters_from_context(a_ost->codecpar, aenc) == 0) {
-                                a_ost->time_base = aenc->time_base;
-                                swr = swr_alloc();
-                                if (swr) {
-                                    ret = av_opt_set_chlayout(swr, "in_chlayout", &adec->ch_layout, 0);
-                                    ret |= av_opt_set_int(swr, "in_sample_rate", adec->sample_rate, 0);
-                                    ret |= av_opt_set_sample_fmt(swr, "in_sample_fmt", adec->sample_fmt, 0);
-                                    ret |= av_opt_set_chlayout(swr, "out_chlayout", &aenc->ch_layout, 0);
-                                    ret |= av_opt_set_int(swr, "out_sample_rate", aenc->sample_rate, 0);
-                                    ret |= av_opt_set_sample_fmt(swr, "out_sample_fmt", aenc->sample_fmt, 0);
-                                    ret = swr_init(swr);
-                                    if (ret < 0) {
-                                        swr_free(&swr);
-                                        audio_mode = "drop";
-                                    }
+                            // 先完成 swr 初始化再向 oc 注册输出音轨:避免 swr_alloc/swr_init
+                            // 失败后在 oc->streams 留下无配置的孤立空音轨,并杜绝 swr==nullptr
+                            // 却置 audio_aac=true 导致后续空指针解引用崩溃。
+                            swr = swr_alloc();
+                            bool swr_ok = false;
+                            if (swr) {
+                                ret = av_opt_set_chlayout(swr, "in_chlayout", &adec->ch_layout, 0);
+                                ret |= av_opt_set_int(swr, "in_sample_rate", adec->sample_rate, 0);
+                                ret |= av_opt_set_sample_fmt(swr, "in_sample_fmt", adec->sample_fmt, 0);
+                                ret |= av_opt_set_chlayout(swr, "out_chlayout", &aenc->ch_layout, 0);
+                                ret |= av_opt_set_int(swr, "out_sample_rate", aenc->sample_rate, 0);
+                                ret |= av_opt_set_sample_fmt(swr, "out_sample_fmt", aenc->sample_fmt, 0);
+                                if (ret == 0 && swr_init(swr) >= 0) {
+                                    swr_ok = true;
+                                } else {
+                                    swr_free(&swr);
+                                }
+                            }
+                            if (swr_ok) {
+                                a_ost = avformat_new_stream(oc, nullptr);
+                                if (a_ost &&
+                                    avcodec_parameters_from_context(a_ost->codecpar, aenc) == 0) {
+                                    a_ost->time_base = aenc->time_base;
+                                    audio_aac = true;
+                                } else {
+                                    swr_free(&swr);
+                                    avcodec_free_context(&aenc);
+                                    avcodec_free_context(&adec);
+                                    audio_mode = "drop";
                                 }
                             } else {
+                                avcodec_free_context(&aenc);
+                                avcodec_free_context(&adec);
                                 audio_mode = "drop";
                             }
-                            if (audio_mode != "drop") audio_aac = true;
                         } else {
                             avcodec_free_context(&aenc);
+                            avcodec_free_context(&adec);
                             audio_mode = "drop";
                         }
                     } else {
@@ -2541,10 +2418,10 @@ int run_transcode(const TranscodeParams &params)
             }
             char bargs[512];
             if (zip_src) {
-                // 契约 §10.3:LibRaw 输出 rgb48le,time_base=1/fps,sar=1(无 autorotate)
+                // LibRaw 直写 gbrp16le(applelog 已在解包时查表烘焙),time_base=1/fps,sar=1
                 std::snprintf(bargs, sizeof(bargs),
                               "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
-                              zip_w, zip_h, (int)AV_PIX_FMT_RGB48LE, fps_den, fps_num, 1, 1);
+                              zip_w, zip_h, (int)AV_PIX_FMT_GBRP16LE, fps_den, fps_num, 1, 1);
             } else {
                 std::snprintf(bargs, sizeof(bargs),
                               "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
@@ -2649,8 +2526,29 @@ int run_transcode(const TranscodeParams &params)
         // FFmpeg 6.1 只有 write_colr 才会在 transfer=unknown 时仍写出 nclc。
         av_dict_set(&mux_opts, "movflags", "+write_colr", 0);
     }
+    // 单遍 moov_size 预留仅在帧数/时长确定且音频包率可控时启用(DNG zip 恒为定帧率 + 已知 WAV,
+    // 普通容器则需 nb_frames>0 && duration_us>0 且非 audio_copy);若估算超出 64 MiB 上限或元信息不可靠,
+    // estimate_reserved_moov_size 返回 0,安全回退到 faststart_move_moov,避免 av_write_trailer 报
+    // reserved_moov_size is too small 导致已完成编码的任务在收尾失败。
+    reserved_moov = 0;
+    if (faststart > 0 &&
+        (zip_src || (v_ist && v_ist->nb_frames > 0 && vp.duration_us > 0 && !audio_copy)) &&
+        fam && is_faststart_container(fam->container)) {
+        reserved_moov = estimate_reserved_moov_size(
+            vp.rep.total, vp.duration_us, fps_num, fps_den, a_ost != nullptr);
+        if (reserved_moov > 0) {
+            av_dict_set_int(&mux_opts, "moov_size", reserved_moov, 0);
+            av_log(nullptr, AV_LOG_INFO,
+                   "transcode: faststart 预留 moov_size=%lld 字节(单遍写入,免平移 mdat)\n",
+                   (long long)reserved_moov);
+        }
+    }
     ret = mux_opts ? avformat_write_header(oc, &mux_opts)
                    : avformat_write_header(oc, nullptr);
+    if (ret >= 0 && reserved_moov > 0) {
+        // 仅当 muxer 真正消费了 moov_size(字典里已被移除)才跳过事后平移兜底
+        used_reserved_moov = (av_dict_get(mux_opts, "moov_size", nullptr, 0) == nullptr);
+    }
     av_dict_free(&mux_opts);
     if (ret < 0) {
         result = ret;
@@ -2670,19 +2568,7 @@ int run_transcode(const TranscodeParams &params)
                 av_packet_rescale_ts(packet, a_ist->time_base, a_ost->time_base);
                 packet->stream_index = a_ost->index;
                 if (bsf) {
-                    int r = av_bsf_send_packet(bsf, packet);
-                    while (r == AVERROR(EAGAIN)) {
-                        const int dr = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                        if (dr == AVERROR(EAGAIN)) {
-                            r = av_bsf_send_packet(bsf, packet);
-                            continue;
-                        }
-                        if (dr == AVERROR_EOF) return AVERROR_EOF;
-                        return dr;
-                    }
-                    if (r < 0) return r;
-                    r = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                    return (r == AVERROR(EAGAIN) || r == AVERROR_EOF) ? 0 : r;
+                    return pf_bsf_send_drain(bsf, oc, a_ost, packet, apkt, &g_cancel);
                 }
                 return av_interleaved_write_frame(oc, packet);
             };
@@ -2718,6 +2604,11 @@ int run_transcode(const TranscodeParams &params)
                     if (audio_copy) {
                         r = write_copy_packet(read_pkt);
                         av_packet_unref(read_pkt);
+                        if (r == 1) return 1;
+                        if (r == AVERROR_EOF) {
+                            audio_eof = true;
+                            break;
+                        }
                         if (r < 0) return r;
                     } else if (audio_aac && adec) {
                         while (true) {
@@ -2752,20 +2643,28 @@ int run_transcode(const TranscodeParams &params)
             const DngParallel par =
                 dng_parallel_params(spec_dng_threads, spec_dng_depth, zip_w, zip_h);
             av_log(nullptr, AV_LOG_INFO,
-                   "transcode: dngzip 并行解码 %zu 帧:%d 线程 / 预取深度 %d(源 %dx%d)",
-                   total_frames, par.nthreads, par.depth, zip_w, zip_h);
+                   "transcode: dngzip 并行解码 %zu 帧:%d 线程 / 预取深度 %d(源 %dx%d, MemAvailable=%lldMiB, 预算=%lldMiB, specThreads=%d)",
+                   total_frames, par.nthreads, par.depth, zip_w, zip_h,
+                   (long long)(par.mem_avail_bytes / (1024LL * 1024LL)),
+                   (long long)(par.budget_bytes / (1024LL * 1024LL)),
+                   spec_dng_threads);
 
-            // 工作线程里的单帧解码:read_frame + LibRaw。
-            // LibRaw 实例在 dng_decode_to_rgb48 内部 new 出来后又 recycle,各实例
-            // 互相独立,所以整条链是线程安全的;队列只是「派帧号 + 收结果」。
-            // raw/rgb 两个 vector 都用槽位里的(容量跨轮复用,不每帧新建)。
-            // 尺寸不一致在这一步就拦掉(prores 需要恒定分辨率),错误经队列扩散到主线程。
-            auto decode_fn = [&](size_t i, proresforge::DngFrame &out, std::string &e) -> int {
+            // 工作线程里的单帧解码:read_frame + LibRaw 直写槽位自带 gbrp16le AVFrame。
+            // LibRaw 实例为 worker-local 复用并帧间 recycle;AVFrame 由 av_frame_is_writable()
+            // 保护后原地复用,消除 DngFrame::rgb + 二次 memcpy + 每帧 mmap/memset。
+            auto decode_fn = [&](size_t i, DngAvFrame &out, std::string &e) -> int {
+                if (!out.avf) {
+                    out.avf = av_frame_alloc();
+                    if (!out.avf) {
+                        e = "DNG: av_frame_alloc 失败";
+                        return -1;
+                    }
+                }
                 if (dngzip.read_frame(i, out.raw, e) != 0) return -1;
                 int fw = 0, fh = 0;
-                if (dng_decode_to_rgb48(out.raw.data(), out.raw.size(), dngq, dngcm,
-                                        out.rgb, fw, fh, e, nullptr, nullptr, dngmap,
-                                        false) != 0) {
+                if (dng_decode_to_gbrp16_frame(out.raw.data(), out.raw.size(), dngq, dngcm,
+                                               out.avf, fw, fh, e, nullptr, nullptr, dngmap,
+                                               false, &dng_pool_hits, &dng_pool_misses) != 0) {
                     return -1;
                 }
                 if (fw != zip_w || fh != zip_h) {
@@ -2779,7 +2678,7 @@ int run_transcode(const TranscodeParams &params)
                 return 0;
             };
 
-            proresforge::DngFrameQueue pool;
+            proresforge::FrameQueue<DngAvFrame> pool;
             // init 段已解的 seq=0 首帧喂进队列(seed),worker 从 seq=1 起派,
             // 省掉整任务最贵一帧的重复解码(~0.4s/帧 @4096x3072 BALANCED)。
             // total_frames==1 时 next() 第一轮即可消费 seed 帧、worker 空转
@@ -2800,23 +2699,7 @@ int run_transcode(const TranscodeParams &params)
                 goto done;
             }
 
-            proresforge::DngFrame df;
-#if PRF_AVFRAME_POOL
-            // P1-3 第一步:AVFrame 小池(壳 + buffer 跨帧复用,所有权与安全判据
-            // 见文件上方 AvFramePool 注释)。N = depth+2,4096x3072 下按预算封顶 3;
-            // 帧数比 N 还少时按帧数收(与 DngFrameQueue 把 depth 钳到 total 同道理,
-            // 别为 2 帧的片段常驻 3 份 72MB)。
-            int frpool_n = avframe_pool_count(par.depth, zip_w, zip_h);
-            if (frpool_n > (int)total_frames) frpool_n = (int)total_frames;
-            if (frpool_n < 1) frpool_n = 1;
-            proresforge::AvFramePool frpool;
-            if (!frpool.start(frpool_n)) {
-                pool.cancel();
-                pool.stop();
-                result = AVERROR(ENOMEM);
-                goto done;
-            }
-#endif
+            DngAvFrame df;
             for (size_t i = 0; i < total_frames; i++) {
                 if (g_cancel.load(std::memory_order_relaxed)) {
                     pool.cancel();
@@ -2826,11 +2709,11 @@ int run_transcode(const TranscodeParams &params)
                 }
                 std::string e;
                 int rc = pool.next(df, e);
-                if (rc != proresforge::DngFrameQueue::kNextOk) {
+                if (rc != proresforge::FrameQueue<DngAvFrame>::kNextOk) {
                     // L-5:区分「取消」/「队列空(正常收尾)」/失败。队列在上面的
                     // 固定 i < total_frames 循环里不可能提前取空;万一出现,那是
                     // 派帧侧的 bug,不能当取消显给用户,按失败报。
-                    if (rc == proresforge::DngFrameQueue::kNextCancelled) {
+                    if (rc == proresforge::FrameQueue<DngAvFrame>::kNextCancelled) {
                         av_log(nullptr, AV_LOG_ERROR,
                                "transcode: DNG 序列解码被取消(第 %zu 帧): %s\n", i + 1, e.c_str());
                         pool.cancel();
@@ -2838,7 +2721,7 @@ int run_transcode(const TranscodeParams &params)
                         result = 1;
                         goto done;
                     }
-                    if (rc == proresforge::DngFrameQueue::kNextDrained) {
+                    if (rc == proresforge::FrameQueue<DngAvFrame>::kNextDrained) {
                         av_log(nullptr, AV_LOG_ERROR,
                                "transcode: DNG 序列帧数不足(第 %zu 帧时队列已空): %s\n",
                                i + 1, e.c_str());
@@ -2854,43 +2737,18 @@ int run_transcode(const TranscodeParams &params)
                     result = kTranscodeInvalidInput;   // 不静默跳帧(契约 §10.3)
                     goto loop_error;
                 }
-#if PRF_AVFRAME_POOL
-                // P1-3:从池里取壳。命中(count==1)时 data/linesize 直接沿用,
-                // memcpy 写的是常驻页;未命中才 av_frame_get_buffer 重新分配。
-                AVFrame *pf = nullptr;
-                if (!frpool.acquire(zip_w, zip_h, (int64_t)i, &pf)) {
+                if (!df.avf) {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: DNG 第 %zu 帧 AVFrame 为空\n", i + 1);
                     pool.cancel();
                     pool.stop();
-                    result = AVERROR(ENOMEM);
+                    result = kTranscodeInvalidInput;
                     goto loop_error;
                 }
-                for (int y = 0; y < zip_h; y++) {
-                    uint8_t *dst = pf->data[0] + (size_t)y * (size_t)pf->linesize[0];
-                    const uint16_t *src = df.rgb.data() + (size_t)y * (size_t)zip_w * 3;
-                    memcpy(dst, (const void *)src, (size_t)zip_w * 3 * sizeof(uint16_t));
-                }
-                // keep=true: buffersrc 只 clone 引用,壳与 buffer 留在池里下一轮复用
-                ret = push_frame(&vp, pf, true);
-#else
-                av_frame_unref(dframe);
-                dframe->format = AV_PIX_FMT_RGB48LE;
-                dframe->width = zip_w;
-                dframe->height = zip_h;
-                dframe->pts = (int64_t)i; // buffer args: time_base=1/fps
-                ret = av_frame_get_buffer(dframe, 32);
-                if (ret < 0) {
-                    pool.cancel();
-                    pool.stop();
-                    result = ret;
-                    goto loop_error;
-                }
-                for (int y = 0; y < zip_h; y++) {
-                    uint8_t *dst = dframe->data[0] + (size_t)y * (size_t)dframe->linesize[0];
-                    const uint16_t *src = df.rgb.data() + (size_t)y * (size_t)zip_w * 3;
-                    memcpy(dst, (const void *)src, (size_t)zip_w * 3 * sizeof(uint16_t));
-                }
-                ret = push_decoded(&vp);
-#endif
+                // pts 始终由消费端赋(worker 不碰时间轴);keep=true 让 buffersrc 只 clone
+                // 引用,帧缓冲随 df 下一轮 swap 回环复用。
+                df.avf->pts = (int64_t)i;
+                ret = push_frame(&vp, df.avf, true);
                 if (ret < 0) {
                     pool.cancel();
                     pool.stop();
@@ -2898,6 +2756,12 @@ int run_transcode(const TranscodeParams &params)
                 }
                 if (audio_ic && astream >= 0 && audio_mode != "drop") {
                     const int audio_ret = pump_zip_audio((int64_t)i, false);
+                    if (audio_ret == 1) {
+                        pool.cancel();
+                        pool.stop();
+                        result = 1;
+                        goto done;
+                    }
                     if (audio_ret < 0) {
                         ret = audio_ret;
                         pool.cancel();
@@ -2908,25 +2772,25 @@ int run_transcode(const TranscodeParams &params)
             }
             if (!audio_eof && audio_ic && astream >= 0 && audio_mode != "drop") {
                 ret = pump_zip_audio((int64_t)total_frames, true);
-                if (ret < 0) goto loop_error;
+                if (ret == 1) {
+                    pool.cancel();
+                    pool.stop();
+                    result = 1;
+                    goto done;
+                }
+                if (ret < 0) {
+                    pool.cancel();
+                    pool.stop();
+                    goto loop_error;
+                }
                 if (audio_packet_pending) {
                     audio_packet_pending = false;
                 }
             }
             if (audio_copy && bsf) {
-                while (true) {
-                    ret = av_bsf_send_packet(bsf, nullptr);
-                    if (ret != AVERROR(EAGAIN)) break;
-                    const int dr = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                    if (dr == AVERROR(EAGAIN)) continue;
-                    if (dr == AVERROR_EOF) { ret = AVERROR_EOF; break; }
-                    ret = dr;
-                    goto loop_error;
-                }
+                ret = pf_bsf_send_drain(bsf, oc, a_ost, nullptr, apkt, &g_cancel);
+                if (ret == 1) { result = 1; goto done; }
                 if (ret < 0 && ret != AVERROR_EOF) goto loop_error;
-                ret = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-                    goto loop_error;
             }
             if (audio_aac && adec) {
 
@@ -2941,13 +2805,10 @@ int run_transcode(const TranscodeParams &params)
                 if (ret < 0) goto loop_error;
             }
             pool.stop();   // 正常收尾:join 掉还在收尾的工作线程(此时队列应已空)
-#if PRF_AVFRAME_POOL
             av_log(nullptr, AV_LOG_INFO,
-                   "transcode: AVFrame 池 N=%zu(深度 %d):原地复用 %lld 帧 / 重新分配 %lld 帧",
-                   frpool.size(), par.depth, (long long)frpool.hits,
-                   (long long)frpool.misses);
-            frpool.stop();
-#endif
+                   "transcode: DNG 零拷贝 AVFrame(depth=%d):原地复用 %lld 帧 / 分配 %lld 帧",
+                   par.depth, (long long)dng_pool_hits.load(),
+                   (long long)dng_pool_misses.load());
         } else {
 
         bool eof_seen = false;
@@ -2995,22 +2856,9 @@ int run_transcode(const TranscodeParams &params)
                     if (ret < 0) goto loop_error;
                 }
                 if (bsf) {
-                    while (true) {
-                        ret = av_bsf_send_packet(bsf, nullptr);
-                        if (ret != AVERROR(EAGAIN)) break;
-                        const int dr = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                        if (dr == AVERROR(EAGAIN)) continue;
-                        if (dr == AVERROR_EOF) {
-                            ret = AVERROR_EOF;
-                            break;
-                        }
-                        ret = dr;
-                        goto loop_error;
-                    }
+                    ret = pf_bsf_send_drain(bsf, oc, a_ost, nullptr, apkt, &g_cancel);
+                    if (ret == 1) { result = 1; goto done; }
                     if (ret < 0 && ret != AVERROR_EOF) goto loop_error;
-                    ret = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                    if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-                        goto loop_error;
                 }
                 continue;
             }
@@ -3038,27 +2886,11 @@ int run_transcode(const TranscodeParams &params)
                 av_packet_rescale_ts(pkt, a_ist->time_base, a_ost->time_base);
                 pkt->stream_index = a_ost->index;
                 if (bsf) {
-                    ret = av_bsf_send_packet(bsf, pkt);
-                    while (ret == AVERROR(EAGAIN)) {
-                        const int dr = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                        if (dr == AVERROR(EAGAIN)) {
-                            ret = av_bsf_send_packet(bsf, pkt);
-                            continue;
-                        }
-                        if (dr == AVERROR_EOF) {
-                            ret = AVERROR_EOF;
-                            break;
-                        }
-                        av_packet_unref(pkt);
-                        ret = dr;
-                        goto loop_error;
-                    }
+                    ret = pf_bsf_send_drain(bsf, oc, a_ost, pkt, apkt, &g_cancel);
                     av_packet_unref(pkt);
+                    if (ret == 1) { result = 1; goto done; }
                     if (ret == AVERROR_EOF) continue;
                     if (ret < 0) goto loop_error;
-                    ret = drain_audio_bsf(bsf, oc, a_ost, apkt);
-                    if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-                        goto loop_error;
                 } else {
                     ret = av_interleaved_write_frame(oc, pkt);
                     av_packet_unref(pkt);
@@ -3121,7 +2953,7 @@ int run_transcode(const TranscodeParams &params)
             // receive/写盘失败与零进展触顶置 result 后直接 done —— 绝不把截断的
             // 音/视频流报成「成功」。
             int ferr = 0;
-            switch (flush_encoder(enc, oc, v_ost, pkt, &ferr)) {
+            switch (flush_encoder(enc, oc, v_ost, pkt, &g_cancel, &ferr)) {
             case kFlushOk: break;
             case kFlushCancel: result = 1; goto done; // 与主循环取消点同一返回码
             case kFlushStall:
@@ -3132,7 +2964,7 @@ int run_transcode(const TranscodeParams &params)
         if (audio_aac && aenc) {
             // 收尾 flush(AAC):与视频共用 flush_encoder,差异只在编码器/流/包。
             int ferr = 0;
-            switch (flush_encoder(aenc, oc, a_ost, apkt, &ferr)) {
+            switch (flush_encoder(aenc, oc, a_ost, apkt, &g_cancel, &ferr)) {
             case kFlushOk: break;
             case kFlushCancel: result = 1; goto done;
             case kFlushStall:
@@ -3163,10 +2995,9 @@ int run_transcode(const TranscodeParams &params)
     oc = nullptr;
     fd_io_free_avio(&out_pb, &out_buf);
 
-    if (faststart > 0 && fam && trailer_written) {
+    if (faststart > 0 && !used_reserved_moov && fam && trailer_written) {
         const char *cn = fam->container;
-        if (cn && (std::strcmp(cn, "mp4") == 0 || std::strcmp(cn, "mov") == 0 ||
-                   std::strcmp(cn, "ipod") == 0 || std::strcmp(cn, "m4v") == 0)) {
+        if (is_faststart_container(cn)) {
             // P1-03:faststart 失败必须可观测、可判定,不能伪装成已完成。
             // faststart_move_moov 内部已在「搬移后重新扫描顶层 box」自检
             // ([ftyp][moov]、偏移/尺寸/总长度),这里的职责是把任何失败升级为
@@ -3240,10 +3071,9 @@ loop_error:
         //   * 只写 AV_LOG_WARNING(同样带 errno/输出长度/阶段),不改 result
         //     —— 原始错误是任务结果,绝不被 faststart 覆盖;
         //   * 不产生二次异常(纯日志 + 局部栈变量,无分配无抛出)。
-        if (faststart > 0 && fam && trailer_written) {
+        if (faststart > 0 && !used_reserved_moov && fam && trailer_written) {
             const char *cn = fam->container;
-            if (cn && (std::strcmp(cn, "mp4") == 0 || std::strcmp(cn, "mov") == 0 ||
-                       std::strcmp(cn, "ipod") == 0 || std::strcmp(cn, "m4v") == 0)) {
+            if (is_faststart_container(cn)) {
                 FaststartFail fsf;
                 if (!faststart_move_moov(&out_ctx, &fsf)) {
                     char ebuf[80];

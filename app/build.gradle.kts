@@ -148,34 +148,49 @@ fun prfForbiddenCmakeArgs(args: List<String>): List<String> =
 fun prfOverride(prop: String?, env: String?): String? =
     prop?.trim()?.takeIf { it.isNotEmpty() } ?: env?.trim()?.takeIf { it.isNotEmpty() }
 
-val prfTranscodeCpp: File = layout.projectDirectory.file("src/main/cpp/transcode.cpp").asFile
+/** 将 0/1/false/true 规范化为 C 宏字面量 "0"/"1"，非法值直接拒绝构建。 */
+fun prfNormalizeBoolFlag(raw: String, name: String): String =
+    when (raw.lowercase()) {
+        "0", "false" -> "0"
+        "1", "true" -> "1"
+        else -> throw GradleException("Invalid $name='$raw': expected 0, 1, false, or true.")
+    }
 
-// -PprfProresThreads / -PprfAvframePool(或同名环境变量)优先;
+val prfTranscodeCpp: File = layout.projectDirectory.file("src/main/cpp/transcode.cpp").asFile
+val prfGpuPipelineH: File = layout.projectDirectory.file("src/main/cpp/gpu_pipeline.h").asFile
+
+// -PprfProresThreads(或同名环境变量 PRF_PRORES_THREADS)优先;
 // 否则直接解析 transcode.cpp 里的 #define,保证 manifest 记的就是真正编进 .so 的值。
 val prfProresThreadsProp: String? = prfOverride(
     project.findProperty("prfProresThreads") as String?,
-    System.getenv("PRF_PROTOTYPE_THREADS"),
-)
-val prfAvframePoolProp: String? = prfOverride(
-    project.findProperty("prfAvframePool") as String?,
-    System.getenv("PRF_AVFRAME_POOL"),
+    System.getenv("PRF_PRORES_THREADS"),
 )
 
 val prfProresThreads: Pair<String?, String> =
-    prfProresThreadsProp?.let { it to "-PprfProresThreads/env PRF_PROTOTYPE_THREADS" }
+    prfProresThreadsProp?.let { it to "-PprfProresThreads/env PRF_PRORES_THREADS" }
         ?: prfParseMacro(prfTranscodeCpp, "PRF_PRORES_THREADS")?.let { it to "transcode.cpp #define" }
         ?: (null to "未解析到(交给源码默认值,manifest 记为 source-default)")
 
-val prfAvframePool: Pair<String?, String> =
-    prfAvframePoolProp?.let { it to "-PprfAvframePool/env PRF_AVFRAME_POOL" }
-        ?: prfParseMacro(prfTranscodeCpp, "PRF_AVFRAME_POOL")?.let { it to "transcode.cpp #define" }
+// -PprfEnableGpuZeroCopy(或环境变量 PRF_ENABLE_GPU_ZERO_COPY)优先;仅影响 release 变体,
+// 与 prfProresThreads 同口径(M3.5 真机 A/B: 0=稳定 FFmpeg/CPU, 1=开启 Vulkan 预检/联调)。
+val prfEnableGpuZeroCopyProp: String? = prfOverride(
+    project.findProperty("prfEnableGpuZeroCopy") as String?,
+    System.getenv("PRF_ENABLE_GPU_ZERO_COPY"),
+)
+
+val prfEnableGpuZeroCopy: Pair<String?, String> =
+    prfEnableGpuZeroCopyProp?.let {
+        prfNormalizeBoolFlag(it, "-PprfEnableGpuZeroCopy/PRF_ENABLE_GPU_ZERO_COPY") to
+            "-PprfEnableGpuZeroCopy/env PRF_ENABLE_GPU_ZERO_COPY"
+    }
+        ?: prfParseMacro(prfGpuPipelineH, "PRF_ENABLE_GPU_ZERO_COPY")?.let { it to "gpu_pipeline.h #define" }
         ?: (null to "未解析到(交给源码默认值,manifest 记为 source-default)")
 
 // release 变体传给 CMake 的完整参数清单(android{} 的 release 块按这个追加)
 val prfReleaseCmakeArgs: List<String> = buildList {
     add("-DCMAKE_BUILD_TYPE=Release")
     prfProresThreads.first?.let { add("-DPRF_PRORES_THREADS=$it") }
-    prfAvframePool.first?.let { add("-DPRF_AVFRAME_POOL=$it") }
+    prfEnableGpuZeroCopy.first?.let { add("-DPRF_ENABLE_GPU_ZERO_COPY=$it") }
 }
 
 // --- 门禁任务 1:清理会污染 Release flags 的旧 .cxx 配置 ---
@@ -316,6 +331,11 @@ val prfWriteNativeFlagsManifest = tasks.register("prfWriteNativeFlagsManifest") 
     group = "verification"
     description = "写 app/build/native-flags-manifest.txt(buildType/ABI/PRF_* 宏/优化级别)"
     val outFile = layout.buildDirectory.file("native-flags-manifest.txt")
+    inputs.property("cmakeArguments", prfReleaseCmakeArgs.joinToString(" "))
+    inputs.property("prfProresThreads", prfProresThreads.first ?: "source-default")
+    inputs.property("prfProresThreadsSource", prfProresThreads.second)
+    inputs.property("prfEnableGpuZeroCopy", prfEnableGpuZeroCopy.first ?: "source-default")
+    inputs.property("prfEnableGpuZeroCopySource", prfEnableGpuZeroCopy.second)
     outputs.file(outFile)
     doLast {
         val target = outFile.get().asFile
@@ -339,8 +359,8 @@ val prfWriteNativeFlagsManifest = tasks.register("prfWriteNativeFlagsManifest") 
                 appendLine("release_cxx_flags=-O3 -DNDEBUG")
                 appendLine("prf_prores_threads=${prfProresThreads.first ?: "source-default"}")
                 appendLine("prf_prores_threads_source=${prfProresThreads.second}")
-                appendLine("prf_avframe_pool=${prfAvframePool.first ?: "source-default"}")
-                appendLine("prf_avframe_pool_source=${prfAvframePool.second}")
+                appendLine("prf_enable_gpu_zero_copy=${prfEnableGpuZeroCopy.first ?: "source-default"}")
+                appendLine("prf_enable_gpu_zero_copy_source=${prfEnableGpuZeroCopy.second}")
                 appendLine(
                     "generated_utc=" + stamp.format(
                         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")

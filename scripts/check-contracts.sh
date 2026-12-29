@@ -55,7 +55,7 @@ done
 # 2) native 源文件:CMakeLists 的 .cpp 清单 vs INTERFACES §1
 # ---------------------------------------------------------------------------
 cmake_srcs=$(awk '/set\(NATIVE_SOURCES/,/\)/' "$cmake" | grep -o '[a-z0-9_-]*\.cpp' | sort -u | tr '\n' ' ')
-for s in native-lib.cpp preview.cpp transcode.cpp dngzip.cpp; do
+for s in native-lib.cpp preview.cpp transcode.cpp dngzip.cpp hw_encoder.cpp; do
     grep -q "$s" "$cmake" || bad "CMakeLists.txt 源清单缺 $s"
 done
 iface_srcs=$(grep -o '[a-z0-9_-]*\.cpp' "$iface" | sort -u)
@@ -65,8 +65,14 @@ for s in $cmake_srcs; do
 done
 [[ -z "$missing" ]] && ok "CMake 源清单与 INTERFACES §1 一致:$cmake_srcs" \
                    || bad "INTERFACES.md 未提到 CMake 源文件:$missing"
-grep -q '4 个' "$iface" && ok "INTERFACES.md 声明 4 个 .cpp" \
-                       || bad "INTERFACES.md 的 .cpp 计数不是 4(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+grep -q '5 个' "$iface" && ok "INTERFACES.md 声明 5 个 .cpp" \
+                       || bad "INTERFACES.md 的 .cpp 计数不是 5(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+# minSdk=24 保护: 禁止在 target_link_libraries 行静态链接 API 26+ 媒体/图形库
+if grep -v '^[[:space:]]*#' "$cmake" | grep 'target_link_libraries' | grep -qE '\b(mediandk|vulkan|EGL|GLESv[23])\b'; then
+    bad "CMakeLists.txt 静态链接了 mediandk/vulkan/EGL/GLES（必须走 dlopen 以兼容 minSdk=24）"
+else
+    ok "CMakeLists.txt 未静态链接 mediandk/vulkan/EGL/GLES（兼容 minSdk=24）"
+fi
 
 # ---------------------------------------------------------------------------
 # 3) FFmpeg runtime 库:CMakeLists(7)≡ build.gradle(7)≡ INTERFACES 提 postproc。
