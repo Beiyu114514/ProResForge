@@ -852,9 +852,15 @@ EOF
     verify_pin "${raw_cmake_dir}" "${LIBRAW_CMAKE_SHA}"
 
     # NDK sysroot 的 zlib:llvm 布局为 <sysroot>/usr/lib/<triplet>/libz.{a,so}
-    local zlib_a="${SYSROOT}/usr/lib/${triplet}/libz.a"
-    local zlib_so="${SYSROOT}/usr/lib/${triplet}/libz.so"
-    if [[ ! -f "${zlib_a}" && ! -f "${zlib_so}" ]]; then
+    # (armeabi-v7a 在 NDK sysroot 下的 lib 目录名是旧式 arm-linux-androideabi)
+    local sysroot_triplet="${triplet}"
+    if [[ "${abi}" == "armeabi-v7a" && -d "${SYSROOT}/usr/lib/arm-linux-androideabi" ]]; then
+        sysroot_triplet="arm-linux-androideabi"
+    fi
+    local zlib_a="${SYSROOT}/usr/lib/${sysroot_triplet}/libz.a"
+    local zlib_so="${SYSROOT}/usr/lib/${sysroot_triplet}/libz.so"
+    local zlib_api_so="${SYSROOT}/usr/lib/${sysroot_triplet}/${API_LEVEL}/libz.so"
+    if [[ ! -f "${zlib_a}" && ! -f "${zlib_so}" && ! -f "${zlib_api_so}" ]]; then
         die "NDK sysroot 里找不到 libz(${zlib_a});DNG zip 解压需要 zlib"
     fi
 
