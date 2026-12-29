@@ -206,4 +206,72 @@
     <string name="licenses_close">关闭</string>
     <string name="licenses_load_failed">许可文件读取失败</string>
 
+    <!-- Darkroom 重设计新增文案(与 values-en/strings.xml 严格同步) -->
+    <string name="monitor_empty_title">选择 ProRes 或 MotionCam DNG zip</string>
+    <string name="lut_switch_action">切换 LUT</string>
+    <string name="btn_clear_lut_short">清除</string>
+    <string name="lut_hold_original">按住看原图</string>
+    <string name="preview_expand">放大预览</string>
+    <string name="spec_expand">完整参数 ▾</string>
+    <string name="spec_collapse">收起 ▴</string>
+    <string name="btn_remove_bad">移除坏文件</string>
+
+    <string name="presets_title">快捷配方</string>
+    <string name="preset_custom">自定义</string>
+    <string name="preset_dng_log">DNG → Apple Log</string>
+    <string name="preset_archive">高画质归档</string>
+    <string name="preset_social">社交直出</string>
+    <string name="preset_master">剪辑母版</string>
+    <string name="preset_proxy">轻量代理</string>
+
+    <string name="codec_quality_title">输出格式与画质</string>
+    <string name="fmt_hint_h264">硬件优先 · 通用兼容</string>
+    <string name="fmt_hint_h265">硬件优先 · 支持 10bit</string>
+    <string name="fmt_hint_vp9">软件编码 · 高压缩率</string>
+    <string name="fmt_hint_prores">422 HQ 10bit 母版</string>
+    <string name="tenbit_sub">色彩过渡更平滑，硬件不支持时自动回退 libx265</string>
+    <string name="dng_pipeline_title">DNG RAW 解码管线</string>
+    <string name="frame_timing_title">画面规格</string>
+    <string name="audio_output_title">音频与输出目录</string>
+    <string name="dock_files_count">%1$d 个文件</string>
+
+    <string name="btn_cancel_all">全部取消</string>
+    <string name="btn_clear_finished_short">清理终态</string>
+    <string name="btn_clear_history_short">清空</string>
+    <string name="cancel_all_title">取消全部活跃任务?</string>
+    <string name="cancel_all_message">将停止当前正在转码的任务并取消所有排队任务，未完成文件会自动清理。</string>
+    <string name="jobs_empty_title">队列空闲</string>
+    <string name="jobs_empty_desc">在转码工作台选择素材并点击「开始转码」，后台前台服务将自动处理。</string>
+    <string name="btn_go_studio">去选择素材</string>
+    <string name="jobs_finished_section">本次已结束</string>
+    <string name="telemetry_frames">帧进度</string>
+    <string name="telemetry_speed">实时速率</string>
+    <string name="telemetry_elapsed">已耗时</string>
+
+    <string name="history_filter_all">全部</string>
+    <string name="history_filter_done">已完成</string>
+    <string name="history_filter_failed">失败/取消</string>
+    <string name="history_empty_desc">完成的转码记录会保存在这里，支持随时打开、分享或一键复用参数。</string>
+    <string name="btn_reuse_recipe">复用参数</string>
+    <string name="btn_retry_recipe">一键重试</string>
+    <string name="msg_recipe_reused">已复用参数配方：%1$s</string>
+    <string name="msg_recipe_reused_lut_hint">已复用参数配方，如需原 LUT 请重新选择：%1$s</string>
+    <string name="saved_size_pct">体积 -%1$d%%</string>
+
+    <string name="time_just_now">刚刚</string>
+    <string name="time_minutes_ago">%1$d 分钟前</string>
+    <string name="time_hours_ago">%1$d 小时前</string>
+    <string name="time_days_ago">%1$d 天前</string>
+
+    <string name="settings_title">外观与工具</string>
+    <string name="settings_theme_label">界面主题</string>
+    <string name="theme_dark">暗房深色</string>
+    <string name="theme_light">高对比浅色</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="settings_logs_title">运行日志 (app.log)</string>
+    <string name="settings_logs_sub">查看或分享最近 FFmpeg / Native 排障日志</string>
+    <string name="btn_share_logs">分享日志文件</string>
+    <string name="settings_licenses_sub">MIT 源码 · GPL-3.0 APK · FFmpeg 6.1 · LibRaw</string>
+    <string name="settings_privacy_footer">零网络权限 · 100% 离线本地处理 · SAF 零拷贝读写</string>
+
 </resources>

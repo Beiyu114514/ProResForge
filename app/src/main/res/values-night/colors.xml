@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- U-01:深色模式只需覆盖窗口背景,其余颜色沿用 values/colors.xml。 -->
+<!-- U-01:深色模式窗口背景对齐 Darkroom 中性暗房黑(#0A0B0E),消除冷启动闪屏。 -->
 <resources>
-    <color name="window_background">#0E1116</color>
+    <color name="window_background">#0A0B0E</color>
 </resources>

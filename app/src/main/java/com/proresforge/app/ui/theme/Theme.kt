@@ -1,112 +1,232 @@
-// Theme.kt — 应用 Compose 主题:ProResForgeTheme 跟随系统深色模式,
-// 深色为主:深蓝黑底 + 橙色点缀;typography 用 Material3 默认;系统栏由 MainActivity
-// 的 enableEdgeToEdge() 处理(U-01),这里同时补全 M3 色角色(U-02/U-03/U-13)。
+// Theme.kt — Darkroom 专业暗房主题系统:
+// - 深色(默认):零色偏中性暗房灰黑(#0A0B0E / #13151A / #1B1E25) + 电影琥珀橙(#FF7A1A),
+//   对齐启动图标底色(#0E1116),消除深蓝背景对 LUT 调色审片的视觉色偏;
+// - 浅色:高对比 Studio Daylight(主强调 #B84F0A 白字 ≥5.0:1 达 WCAG AA,描边 ≥3:1);
+// - 扩展语义色(Done / Warn / Info / Hairline Border / Dock Surface)通过 LocalDarkroomColors 提供。
 package com.proresforge.app.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import com.proresforge.app.data.AppThemeMode
 
-// 品牌色:深蓝黑(底)+ 橙(点缀),与 values/colors.xml 的 XML 主题同源
-private val BrandOrange = Color(0xFFFF8A3D)
-private val BrandOrangePressed = Color(0xFFE0742A)
-private val BrandOnOrange = Color(0xFF24150A)
-private val BrandInk = Color(0xFF0B1220) // 深蓝黑背景
-private val BrandSurface = Color(0xFF121B2E)
-private val BrandSurfaceVariant = Color(0xFF1C2942)
-private val BrandOnSurface = Color(0xFFE7ECF5)
-private val BrandOnSurfaceVariant = Color(0xFFB7C1D6)
-private val BrandAccentBlue = Color(0xFF7FA6FF)
-private val BrandInkLight = Color(0xFFF5F7FC)
-private val BrandSurfaceLight = Color(0xFFFFFFFF)
-private val BrandSurfaceVariantLight = Color(0xFFE7EAF3)
-// U-02/U-13:浅色强调色加深到白字 ≥4.5:1(原 #E0742A 仅 3.13:1);
-// 描边色两态都提到 ≥3:1(原浅 #C6CBD8=1.62:1、深 #33425F=1.71:1)。
-private val BrandOrangeDeep = Color(0xFFB4531A)
-private val BrandOutlineLight = Color(0xFF7C879C)
-private val BrandOutlineDark = Color(0xFF5F7092)
-// U-03:补齐 M3 基线里没被覆盖的角色(inverse* 供 Snackbar 等组件使用)
-private val DarkInverseSurface = Color(0xFFE7ECF5)
-private val DarkInverseOnSurface = Color(0xFF1A2233)
-private val DarkInversePrimary = Color(0xFF8A4A16)
-private val LightInverseSurface = Color(0xFF2B3140)
-private val LightInverseOnSurface = Color(0xFFF1F3F8)
-private val LightInversePrimary = Color(0xFFFFB68A)
+// Darkroom 中性暗房色阶
+private val DarkCanvas = Color(0xFF0A0B0E)
+private val DarkSurface = Color(0xFF13151A)
+private val DarkSurfaceElevated = Color(0xFF1B1E25)
+private val DarkSurfaceHighest = Color(0xFF242832)
+private val DarkNavBar = Color(0xFF0F1116)
+private val DarkDockSurface = Color(0xEB101217)
+private val DarkTextPrimary = Color(0xFFF2F4F8)
+private val DarkTextSecondary = Color(0xFF9CA3B2)
+private val DarkTextMuted = Color(0xFF6B7385)
+private val DarkOutline = Color(0xFF565F73) // U-13: 控件描边 ≥3:1
+private val DarkHairline = Color(0x18FFFFFF)
+private val DarkBorderStrong = Color(0x2EFFFFFF)
+
+private val ForgeOrange = Color(0xFFFF7A1A)
+private val ForgeOrangePressed = Color(0xFFE5670B)
+private val ForgeOnOrange = Color(0xFF1B0C00)
+private val ForgeOrangeSoftDark = Color(0x24FF7A1A)
+private val ForgeOrangeBorderDark = Color(0x7AFF7A1A)
+
+// Daylight 高对比浅色色阶(U-02/U-13 WCAG AA)
+private val LightCanvas = Color(0xFFF3F4F6)
+private val LightSurface = Color(0xFFFFFFFF)
+private val LightSurfaceElevated = Color(0xFFECEDF1)
+private val LightSurfaceHighest = Color(0xFFE0E3EA)
+private val LightDockSurface = Color(0xF0FFFFFF)
+private val LightTextPrimary = Color(0xFF11141A)
+private val LightTextSecondary = Color(0xFF4B5565)
+private val LightTextMuted = Color(0xFF6B7280)
+private val LightOutline = Color(0xFF767F91)
+private val LightHairline = Color(0x170F172A)
+private val LightBorderStrong = Color(0x2E0F172A)
+
+private val ForgeOrangeLight = Color(0xFFB84F0A) // 白字对比度 ≈5.0:1,达 AA
+private val ForgeOrangeSoftLight = Color(0x1CB84F0A)
+private val ForgeOrangeBorderLight = Color(0x6BB84F0A)
+
+@Immutable
+data class DarkroomExtendedColors(
+    val isDark: Boolean,
+    val primarySoft: Color,
+    val primaryBorder: Color,
+    val done: Color,
+    val doneSoft: Color,
+    val warn: Color,
+    val warnSoft: Color,
+    val warnBorder: Color,
+    val errorSoft: Color,
+    val errorBorder: Color,
+    val info: Color,
+    val infoSoft: Color,
+    val infoBorder: Color,
+    val hairline: Color,
+    val borderStrong: Color,
+    val textMuted: Color,
+    val dockSurface: Color,
+    val navBarSurface: Color,
+    val monitorCanvas: Color,
+)
+
+private val DarkExtended = DarkroomExtendedColors(
+    isDark = true,
+    primarySoft = ForgeOrangeSoftDark,
+    primaryBorder = ForgeOrangeBorderDark,
+    done = Color(0xFF34D399),
+    doneSoft = Color(0x2434D399),
+    warn = Color(0xFFFBBF24),
+    warnSoft = Color(0x24FBBF24),
+    warnBorder = Color(0x45FBBF24),
+    errorSoft = Color(0x24F87171),
+    errorBorder = Color(0x4AF87171),
+    info = Color(0xFF60A5FA),
+    infoSoft = Color(0x2460A5FA),
+    infoBorder = Color(0x5260A5FA),
+    hairline = DarkHairline,
+    borderStrong = DarkBorderStrong,
+    textMuted = DarkTextMuted,
+    dockSurface = DarkDockSurface,
+    navBarSurface = DarkNavBar,
+    monitorCanvas = Color(0xFF07080A),
+)
+
+private val LightExtended = DarkroomExtendedColors(
+    isDark = false,
+    primarySoft = ForgeOrangeSoftLight,
+    primaryBorder = ForgeOrangeBorderLight,
+    done = Color(0xFF0F766E),
+    doneSoft = Color(0x1C0F766E),
+    warn = Color(0xFFB45309),
+    warnSoft = Color(0x1CB45309),
+    warnBorder = Color(0x45B45309),
+    errorSoft = Color(0x1AB91C1C),
+    errorBorder = Color(0x45B91C1C),
+    info = Color(0xFF1D4ED8),
+    infoSoft = Color(0x1A1D4ED8),
+    infoBorder = Color(0x451D4ED8),
+    hairline = LightHairline,
+    borderStrong = LightBorderStrong,
+    textMuted = LightTextMuted,
+    dockSurface = LightDockSurface,
+    navBarSurface = LightSurface,
+    monitorCanvas = Color(0xFF0A0B0E),
+)
+
+val LocalDarkroomColors = staticCompositionLocalOf { DarkExtended }
+
+object DarkroomTheme {
+    val colors: DarkroomExtendedColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalDarkroomColors.current
+}
 
 private val DarkColors = darkColorScheme(
-    primary = BrandOrange,
-    onPrimary = BrandOnOrange,
-    primaryContainer = BrandOrangePressed,
+    primary = ForgeOrange,
+    onPrimary = ForgeOnOrange,
+    primaryContainer = ForgeOrangePressed,
     onPrimaryContainer = Color.White,
-    secondary = BrandAccentBlue,
-    onSecondary = BrandOnOrange,
-    background = BrandInk,
-    onBackground = BrandOnSurface,
-    surface = BrandSurface,
-    onSurface = BrandOnSurface,
-    surfaceVariant = BrandSurfaceVariant,
-    onSurfaceVariant = BrandOnSurfaceVariant,
-    error = Color(0xFFFF6B6B),
-    onError = Color(0xFF3B0A0A),
-    outline = BrandOutlineDark,
-    // U-03:未覆盖的 M3 角色会落回基线配色(选中 FilterChip 的淡紫 #E8DEF8 即由此来)
-    secondaryContainer = Color(0xFF24365C),
-    onSecondaryContainer = Color(0xFFD9E4FF),
-    inverseSurface = DarkInverseSurface,
-    inverseOnSurface = DarkInverseOnSurface,
-    inversePrimary = DarkInversePrimary,
-    surfaceContainerLowest = Color(0xFF0B1220),
-    surfaceContainerLow = Color(0xFF101828),
-    surfaceContainer = Color(0xFF162034),
-    surfaceContainerHigh = BrandSurfaceVariant,
-    surfaceContainerHighest = Color(0xFF22304D),
+    secondary = Color(0xFF60A5FA),
+    onSecondary = Color(0xFF091B36),
+    secondaryContainer = Color(0xFF282019),
+    onSecondaryContainer = Color(0xFFFFB784),
+    background = DarkCanvas,
+    onBackground = DarkTextPrimary,
+    surface = DarkSurface,
+    onSurface = DarkTextPrimary,
+    surfaceVariant = DarkSurfaceElevated,
+    onSurfaceVariant = DarkTextSecondary,
+    error = Color(0xFFF87171),
+    onError = Color(0xFF3B0909),
+    outline = DarkOutline,
+    outlineVariant = DarkHairline,
+    inverseSurface = Color(0xFFE7ECF5),
+    inverseOnSurface = Color(0xFF171A21),
+    inversePrimary = Color(0xFF9A4407),
+    surfaceContainerLowest = DarkCanvas,
+    surfaceContainerLow = DarkNavBar,
+    surfaceContainer = DarkSurface,
+    surfaceContainerHigh = DarkSurfaceElevated,
+    surfaceContainerHighest = DarkSurfaceHighest,
 )
 
 private val LightColors = lightColorScheme(
-    // U-02:#E0742A 作白字背景只有 3.13:1,加深到 #B4531A(白字 ≈4.9:1,达 AA)
-    primary = BrandOrangeDeep,
+    primary = ForgeOrangeLight,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFDCC6),
-    onPrimaryContainer = Color(0xFF3A1E04),
-    secondary = Color(0xFF2C5FD1),
+    primaryContainer = Color(0xFFFFDFC8),
+    onPrimaryContainer = Color(0xFF3A1800),
+    secondary = Color(0xFF1D4ED8),
     onSecondary = Color.White,
-    background = BrandInkLight,
-    onBackground = Color(0xFF151A26),
-    surface = BrandSurfaceLight,
-    onSurface = Color(0xFF151A26),
-    surfaceVariant = BrandSurfaceVariantLight,
-    onSurfaceVariant = Color(0xFF474F63),
-    error = Color(0xFFB3261E),
+    secondaryContainer = Color(0xFFFFDFC8),
+    onSecondaryContainer = Color(0xFF3A1800),
+    background = LightCanvas,
+    onBackground = LightTextPrimary,
+    surface = LightSurface,
+    onSurface = LightTextPrimary,
+    surfaceVariant = LightSurfaceElevated,
+    onSurfaceVariant = LightTextSecondary,
+    error = Color(0xFFB91C1C),
     onError = Color.White,
-    outline = BrandOutlineLight,
-    // U-03:同深色,补齐会被基线配色顶替的角色(否则选中态落回淡紫)
-    secondaryContainer = Color(0xFFFFDCC6),
-    onSecondaryContainer = Color(0xFF3A1E04),
-    inverseSurface = LightInverseSurface,
-    inverseOnSurface = LightInverseOnSurface,
-    inversePrimary = LightInversePrimary,
-    surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFFAFBFE),
-    surfaceContainer = Color(0xFFF4F6FB),
-    surfaceContainerHigh = Color(0xFFEEF1F8),
-    surfaceContainerHighest = BrandSurfaceVariantLight,
+    outline = LightOutline,
+    outlineVariant = LightHairline,
+    inverseSurface = Color(0xFF1E222B),
+    inverseOnSurface = Color(0xFFF2F4F8),
+    inversePrimary = Color(0xFFFFB074),
+    surfaceContainerLowest = LightSurface,
+    surfaceContainerLow = Color(0xFFFAFBFD),
+    surfaceContainer = LightCanvas,
+    surfaceContainerHigh = LightSurfaceElevated,
+    surfaceContainerHighest = LightSurfaceHighest,
 )
 
-/**
- * 应用主题。darkTheme 默认跟随系统;系统栏交给 edge-to-edge(MainActivity 的
- * enableEdgeToEdge(),见 U-01),Compose 侧不再自行绘制系统栏背景。
- */
 @Composable
 fun ProResForgeTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.DARK,
     content: @Composable () -> Unit,
 ) {
-    MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
-        typography = MaterialTheme.typography,
-        content = content,
-    )
+    val darkTheme = when (themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    ProResForgeTheme(darkTheme = darkTheme, content = content)
+}
+
+@Composable
+fun ProResForgeTheme(
+    darkTheme: Boolean,
+    content: @Composable () -> Unit,
+) {
+    // 同步状态栏/导航栏图标明暗(应用内手动切换暗房/浅色时也能立刻保证图标可读,延续 U-01)
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+
+    val extended = if (darkTheme) DarkExtended else LightExtended
+    CompositionLocalProvider(LocalDarkroomColors provides extended) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) DarkColors else LightColors,
+            typography = DarkroomTypography,
+            content = content,
+        )
+    }
 }
