@@ -1,0 +1,460 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. v1.1.0-beta.1; defaults to current ref)'
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: 'Publish GitHub Release as draft'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark GitHub Release as pre-release (auto-enabled when tag contains "-")'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: "27.0.12077973"
+  CMAKE_VERSION: "3.22.1"
+  BUILD_TOOLS_VERSION: "35.0.0"
+
+jobs:
+  preflight:
+    name: Preflight & Source Snapshot
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      source_zip_name: ${{ steps.archive.outputs.source_zip_name }}
+      source_zip_sha256: ${{ steps.archive.outputs.source_zip_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || '' }}
+          fetch-depth: 0
+
+      - name: Resolve release metadata and validate versionName
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected vX.Y.Z or vX.Y.Z-suffix)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          GRADLE_VER="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' app/build.gradle.kts | head -n 1)"
+          if [[ "$GRADLE_VER" != "$VERSION" ]]; then
+            echo "::error::Tag version ($VERSION) does not match app/build.gradle.kts versionName ($GRADLE_VER)"
+            exit 1
+          fi
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* || "$INPUT_PRERELEASE" == "true" ]]; then
+            IS_PRERELEASE="true"
+          fi
+          IS_DRAFT="false"
+          if [[ "$INPUT_DRAFT" == "true" ]]; then
+            IS_DRAFT="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "is_draft=${IS_DRAFT}" >> "$GITHUB_OUTPUT"
+          echo "[ok] Release tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE} draft=${IS_DRAFT}"
+
+      - name: Run contract, shader, string parity & host C++ gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-contracts.sh
+          bash scripts/compile-shaders.sh --check
+          bash scripts/test-host-cpp.sh
+          bash scripts/test-gpu-parity.sh
+          bash scripts/test-hw-encoder.sh
+          bash scripts/test-m34-bridge.sh
+          python3 - <<'PY'
+          import re, xml.etree.ElementTree as ET
+          zh = {e.attrib['name']: (e.text or '') for e in ET.parse('app/src/main/res/values/strings.xml').getroot().findall('string')}
+          en = {e.attrib['name']: (e.text or '') for e in ET.parse('app/src/main/res/values-en/strings.xml').getroot().findall('string')}
+          missing_en = sorted(set(zh) - set(en))
+          missing_zh = sorted(set(en) - set(zh))
+          fmt_re = re.compile(r'%\d*\$?[sdifx%]')
+          mismatched = [
+              k for k in sorted(set(zh) & set(en))
+              if sorted(fmt_re.findall(zh[k])) != sorted(fmt_re.findall(en[k]))
+          ]
+          if missing_en or missing_zh or mismatched:
+              raise SystemExit(f"strings mismatch: missing_en={missing_en} missing_zh={missing_zh} fmt={mismatched}")
+          print(f"[ok] strings parity verified ({len(zh)} keys)")
+          PY
+
+      - name: Build GPL-3.0 corresponding source zip from git tag
+        id: archive
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="ProResForge-source-${TAG}.zip"
+          OUT_ZIP="${RUNNER_TEMP}/${ZIP_NAME}"
+          git archive --format=zip --prefix="ProResForge-${TAG}/" -o "$OUT_ZIP" HEAD
+          python3 - "$OUT_ZIP" <<'PY'
+          import sys, zipfile
+          zpath = sys.argv[1]
+          with zipfile.ZipFile(zpath) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.endswith(('.keystore', '.jks', 'keystore.properties'))]
+              if bad:
+                  raise SystemExit(f"Forbidden secret files in source zip: {bad}")
+              req = [
+                  'scripts/build-ffmpeg-android.sh',
+                  'app/src/main/cpp/prebuilt/BUILDINFO',
+                  'app/src/main/cpp/shaders/color_fused_spv.h',
+                  'LICENSE',
+                  'PRIVACY.md',
+              ]
+              for r in req:
+                  if not any(n.endswith('/' + r) for n in names):
+                      raise SystemExit(f"Missing required file in source zip: {r}")
+              # Ensure build-ffmpeg-android.sh uses LF line endings inside archive
+              script_entry = next(n for n in names if n.endswith('/scripts/build-ffmpeg-android.sh'))
+              if b'\r\n' in zf.read(script_entry):
+                  raise SystemExit("CRLF detected in archived scripts/build-ffmpeg-android.sh")
+          print(f"[ok] Verified {zpath} ({len(names)} entries)")
+          PY
+          SHA="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
+          echo "source_zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "source_zip_sha256=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "[ok] ${ZIP_NAME} sha256=${SHA}"
+
+      - name: Upload source zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-source-zip
+          path: ${{ runner.temp }}/${{ steps.archive.outputs.source_zip_name }}
+          retention-days: 7
+          if-no-files-found: error
+
+  build-prebuilt:
+    name: Build FFmpeg & LibRaw (${{ matrix.abi_dir }})
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arg: arm64
+            abi_dir: arm64-v8a
+          - arg: arm
+            abi_dir: armeabi-v7a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || '' }}
+
+      - name: Install host cross-compile tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config yasm nasm ninja-build
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }} is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [[ ! -d "$NDK_DIR" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || echo "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;${NDK_VERSION}"
+          fi
+          [[ -d "$NDK_DIR" ]] || { echo "::error::NDK not found at $NDK_DIR"; exit 1; }
+          echo "NDK=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "[ok] Using NDK=${NDK_DIR}"
+
+      - name: Restore cached prebuilt (${{ matrix.abi_dir }})
+        id: cache-prebuilt
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
+          key: prebuilt-v1-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh') }}
+
+      - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx + LibRaw (${{ matrix.abi_dir }})
+        shell: bash
+        env:
+          ABI_ARG: ${{ matrix.arg }}
+          ABI_DIR: ${{ matrix.abi_dir }}
+        run: |
+          set -euo pipefail
+          # Preserve clean workspace by keeping upstream clones under RUNNER_TEMP
+          export PRF_BUILD_DIR="${RUNNER_TEMP}/prf-ffmpeg-build"
+          bash scripts/build-ffmpeg-android.sh "${ABI_ARG}"
+          bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${ABI_DIR}" \
+            --abi "${ABI_DIR}" --ndk-bin "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+      - name: Archive prebuilt directory (${{ matrix.abi_dir }})
+        shell: bash
+        env:
+          ABI_DIR: ${{ matrix.abi_dir }}
+        run: |
+          set -euo pipefail
+          tar -cf "${RUNNER_TEMP}/prebuilt-${ABI_DIR}.tar" -C app/src/main/cpp/prebuilt "${ABI_DIR}"
+          ls -lh "${RUNNER_TEMP}/prebuilt-${ABI_DIR}.tar"
+
+      - name: Upload prebuilt artifact (${{ matrix.abi_dir }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.abi_dir }}
+          path: ${{ runner.temp }}/prebuilt-${{ matrix.abi_dir }}.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  build-and-release:
+    name: Assemble Release APK & Publish
+    needs: [preflight, build-prebuilt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || '' }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android NDK, CMake & Build-Tools are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || echo "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}" \
+            "build-tools;${BUILD_TOOLS_VERSION}"
+          echo "NDK=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "APKSIGNER=${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" >> "$GITHUB_ENV"
+
+      - name: Download prebuilt & source zip artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release-inputs
+
+      - name: Extract and verify both ABI prebuilts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a armeabi-v7a; do
+            rm -rf "app/src/main/cpp/prebuilt/${abi}"
+            tar -xf "${RUNNER_TEMP}/release-inputs/prebuilt-${abi}/prebuilt-${abi}.tar" \
+              -C app/src/main/cpp/prebuilt
+            bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${abi}" \
+              --abi "${abi}" --ndk-bin "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          done
+
+      - name: Run JVM unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Configure release signing (optional via repository secrets)
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
+            KS_FILE="${RUNNER_TEMP}/proresforge-release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$KS_FILE" "$STORE_PASSWORD" "${KEY_ALIAS:-proresforge}" "$KEY_PASSWORD" > keystore.properties
+            chmod 600 keystore.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "[ok] Release signing configured from repository secrets"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets (KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD) not configured; assembling unsigned release APK."
+          fi
+
+      - name: Assemble Release APK
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify Release native flags (-O3 -DNDEBUG)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat app/build/native-flags-manifest.txt
+          mapfile -t CC_FILES < <(find app/.cxx -type f -name 'compile_commands.json' | sort)
+          if [[ "${#CC_FILES[@]}" -lt 2 ]]; then
+            echo "::error::Expected compile_commands.json for both ABIs under app/.cxx, found ${#CC_FILES[@]}"
+            find app/.cxx -maxdepth 4 2>/dev/null || true
+            exit 1
+          fi
+          for cc in "${CC_FILES[@]}"; do
+            bash scripts/check-native-flags.sh "$cc" --expect-release
+          done
+
+      - name: Package release assets, checksums & release notes
+        id: pkg
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          SRC_ZIP_NAME: ${{ needs.preflight.outputs.source_zip_name }}
+          SRC_ZIP_SHA: ${{ needs.preflight.outputs.source_zip_sha256 }}
+        run: |
+          set -euo pipefail
+          DIST="${RUNNER_TEMP}/dist"
+          mkdir -p "$DIST"
+
+          SIGN_FP="未签名（未配置 GitHub Secrets 签名密钥）"
+          if [[ "$SIGNED" == "true" ]]; then
+            RAW_APK="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="ProResForge-${VERSION}.apk"
+            [[ -f "$RAW_APK" ]] || { echo "::error::Missing signed APK at $RAW_APK"; exit 1; }
+            "$APKSIGNER" verify --verbose --print-certs "$RAW_APK" | tee "${RUNNER_TEMP}/apksigner.txt"
+            SIGN_FP="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/apksigner.txt" | head -n 1)"
+          else
+            RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            APK_NAME="ProResForge-${VERSION}-unsigned.apk"
+            [[ -f "$RAW_APK" ]] || { echo "::error::Missing unsigned APK at $RAW_APK"; exit 1; }
+          fi
+
+          cp "$RAW_APK" "${DIST}/${APK_NAME}"
+          cp "${RUNNER_TEMP}/release-inputs/release-source-zip/${SRC_ZIP_NAME}" "${DIST}/${SRC_ZIP_NAME}"
+
+          APK_SHA="$(sha256sum "${DIST}/${APK_NAME}" | awk '{print $1}')"
+          APK_BYTES="$(stat -c%s "${DIST}/${APK_NAME}")"
+          APK_MIB="$(awk -v b="$APK_BYTES" 'BEGIN { printf "%.1f MiB", b / 1048576.0 }')"
+
+          (
+            cd "$DIST"
+            sha256sum "$APK_NAME" "$SRC_ZIP_NAME" > SHA256SUMS.txt
+          )
+          cat "${DIST}/SHA256SUMS.txt"
+
+          PREV_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+          COMMIT_RANGE="${PREV_TAG:+${PREV_TAG}..HEAD}"
+          COMMIT_RANGE="${COMMIT_RANGE:-HEAD}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          TODAY="$(date -u '+%Y-%m-%d')"
+          FLAGS_SUMMARY="$(grep -E '^(abi|cmake_arguments|release_cxx_flags|prf_prores_threads|prf_enable_gpu_zero_copy)=' app/build/native-flags-manifest.txt | tr '\n' ' ' | sed 's/ $//')"
+
+          {
+            echo "ProResForge ${VERSION}（${TODAY}）"
+            echo ""
+            if [[ "$SIGNED" != "true" ]]; then
+              echo "> ⚠️ **未签名预发布包**：本次云端构建尚未配置仓库签名 Secrets（\`KEYSTORE_BASE64\` / \`STORE_PASSWORD\` / \`KEY_PASSWORD\`），产物为未签名 release APK（\`${APK_NAME}\`）。Android 系统要求安装前先用 \`v1.0.0\` 同源密钥签名（见 \`docs/RELEASE-SIGNING.md\`），或在配置 Secrets 后重跑 Release 工作流产出同签名直装包。"
+              echo ""
+            fi
+            echo "## 下载与校验"
+            echo ""
+            echo "| 产物 | 大小 / 说明 | SHA-256 |"
+            echo "|---|---|---|"
+            if [[ "$SIGNED" == "true" ]]; then
+              echo "| \`${APK_NAME}\` | ${APK_MIB}（release 签名，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
+            else
+              echo "| \`${APK_NAME}\` | ${APK_MIB}（未签名 release 包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
+            fi
+            echo "| \`${SRC_ZIP_NAME}\` | GPL-3.0 对应源码快照（tag \`${TAG}\`） | \`${SRC_ZIP_SHA}\` |"
+            echo "| \`SHA256SUMS.txt\` | 校验和清单 | — |"
+            echo ""
+            echo "## 主要变更（自 ${PREV_TAG:-初始版本}）"
+            echo ""
+            git log --no-merges --reverse --format='- `%h` %s' "${COMMIT_RANGE}"
+            echo ""
+            echo "## 构建与合规信息"
+            echo ""
+            echo "- 目标环境：Android 7.0+（minSdk 24 / targetSdk 35 / compileSdk 35），双 ABI（\`arm64-v8a\` + \`armeabi-v7a\`）"
+            echo "- Native Release 门禁：\`${FLAGS_SUMMARY}\`（\`check-native-flags.sh\` 与 \`verify-prebuilt.sh\` 全绿）"
+            echo "- APK 签名指纹：\`${SIGN_FP}\`"
+            echo "- 开源合规：App 源码 MIT；本 APK 二进制因含 GPL 编码器（x264/x265）整体按 GPL-3.0 分发，对应完整源码即同条目附带的 \`${SRC_ZIP_NAME}\`（详见 APK 内 \`NOTICE.md\`）。"
+          } > "$NOTES"
+
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f keystore.properties "${RUNNER_TEMP}/proresforge-release.keystore"
+
+      - name: Upload release dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-${{ needs.preflight.outputs.tag }}
+          path: ${{ runner.temp }}/dist
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.preflight.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          DIST="${RUNNER_TEMP}/dist"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          FLAGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            FLAGS+=(--draft)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${DIST}/"* --clobber
+            gh release edit "$TAG" \
+              --title "ProResForge ${TAG}" \
+              --notes-file "$NOTES" \
+              --prerelease="$IS_PRERELEASE" \
+              --draft="$IS_DRAFT"
+          else
+            gh release create "$TAG" "${DIST}/"* \
+              --title "ProResForge ${TAG}" \
+              --notes-file "$NOTES" \
+              "${FLAGS[@]}"
+          fi
