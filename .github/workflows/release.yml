@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v1.1.0-beta.1; defaults to current ref)'
+        description: 'Release tag to build (e.g. v1.1.0-beta.2; defaults to current ref)'
         required: false
         type: string
         default: ''
@@ -134,6 +134,7 @@ jobs:
                   raise SystemExit(f"Forbidden secret files in source zip: {bad}")
               req = [
                   'scripts/build-ffmpeg-android.sh',
+                  'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch',
                   'app/src/main/cpp/prebuilt/BUILDINFO',
                   'app/src/main/cpp/shaders/color_fused_spv.h',
                   'LICENSE',
@@ -186,7 +187,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
-          key: prebuilt-v1-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh') }}
+          key: prebuilt-v2-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh', 'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch') }}
 
       - name: Install host cross-compile tools
         if: steps.cache-prebuilt.outputs.cache-hit != 'true'

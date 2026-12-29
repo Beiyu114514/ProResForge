@@ -858,6 +858,38 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 4 帧 / 单帧功能 + 取消矩阵 + A/B 全部 rc=0/秒退,未见卡死;`probe_faststart stats|dump`
 解 moov→trak→mdia→minf→stbl 的 stts/stsz/stco 做帧数与 pts 取证。
 
+#### 10.7.4 DNG→ProRes 编码侧加速:`prores_ks` 快速帧级码控补丁(2026-12-29)
+
+**背景**:§10.7.3 B 的端到端时间线已指出「编码阶段占 ~86%」;进一步对 FFmpeg 6.1.6
+`libavcodec/proresenc_kostya.c` 取证:默认 `prores_ks` 对**每个 slice** 跑 trellis 码控
+——先把 `min_quant..max_quant` 每档各做一遍 DCT/熵估算,噪声帧还要从 `max_quant+1`
+起逐档线性扫到能塞进 `bits_per_mb` 为止(4K 噪声帧常见 20~40 档),最后才做一次真正
+的 `encode_slice`。所以编码耗时远高于实际编码本身,且 DNG 原始帧噪声越大越慢。
+
+**做法(构建期补丁,不改 JNI/spec 契约)**:`scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch`
+由 `scripts/build-ffmpeg-android.sh` 在 FFmpeg clone+pin 校验后幂等 `git apply`:
+- 从画面均匀抽 16 个满宽 slice 做探测;**先测 `min_quant`**(干净/简单帧 1 轮即命中),
+  否则在 `[min_quant+1, 128]` 上二分最小 q 使抽样平均 bits/MB ≤ profile 的 `bits_per_mb`;
+- 整帧统一用该 q 编码,跳过逐 slice trellis / overquant 线性扫描;码率预算口径仍是
+  prores_ks 自己的 `bits_per_mb`(hq 4K 950 bits/MB),按帧内容自适应;
+- `global_quality`(用户/上层强制固定码化)路径保持原语义(`force_quant` 优先,不受影响);
+- 旧 prebuilt 缓存没有 `${prefix}/prf-prores-fast-rc` 标记会强制重编;BUILDINFO 记录补丁 sha256。
+
+**宿主实测**(x86_64 4 vCPU,自编 FFmpeg 6.1.6 minimal,`-c:v prores_ks -profile:v hq
+-thread_type frame -threads 3`,原始 yuv422p10le 喂入,不是 DNG 端到端):
+
+| 素材 | 默认耗时 | 补丁耗时 | 加速 | 输出大小(默认→补丁) |
+|---|---|---|---|---|
+| 4096×3072 4 帧 testsrc2 | 5.23 s | 0.62–0.92 s | ~6–8× | 6.80 MB → 6.85 MB(+0.8%) |
+| 4096×3072 2 帧 testsrc2+noise40 | 18.0 s | 0.93–1.01 s | ~18–19× | 11.63 MB → 11.53 MB(−0.8%) |
+| 1920×1080 30 帧 testsrc2 | 5.36 s | 0.58 s | ~9× | 9.65 MB → 12.07 MB(仍远低于档位预算) |
+| 1920×1080 30 帧 testsrc2+noise30 | 24.4 s | 1.17 s | ~21× | 28.82 MB → 27.20 MB(−5.6%) |
+
+解码后与未打补丁输出逐样本对比(合成片):PSNR 4K clean 105.0 dB / 4K noise 78.6 dB /
+1080p clean 89.0 dB / 1080p noise 77.9 dB;噪声片相对源码 PSNR 与默认档基本持平
+(73.43 vs 73.73 dB)。**未验证/待真机**:arm64 真机 DNG 端到端耗时与 VmHWM 未测;补丁
+只改 FFmpeg 源码,需按 §10.7 既有协议做真机 A/B(若异常,删补丁/标记重编即回退)。
+
 ### 10.8 验收补充(§9 之外)
 - md5 数输出帧数 == zip 帧数;`duration == nb_frames/fps`;容器 `.mov`,
   `prores_ks` profile=`hq`,`pixfmt=yuv422p10le`(按名取,不按数字)。

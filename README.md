@@ -107,7 +107,7 @@ zlib;`LIBRAW_JPEG=1` 才另编 libjpeg-turbo,默认关),按 ABI 装到
                                          # 产物 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Release 需自行配签名;当前 `versionName 1.1.0-beta.1`,未开混淆(proguard-rules.pro 只保 JNI 类)。
+Release 需自行配签名;当前 `versionName 1.1.0-beta.2`,未开混淆(proguard-rules.pro 只保 JNI 类)。
 ABI 同时打进 `arm64-v8a + armeabi-v7a`;单 ABI 瘦身见 `app/build.gradle.kts` 中的
 `defaultConfig.ndk.abiFilters`。
 
@@ -197,9 +197,12 @@ ProResForge/
 - `hevc_mediacodec` 10bit 仅部分 SoC 支持;不支持的设备回退 `libx265`(慢,但正确)
 - 队列只存在于内存(JobBus):进程被杀后未完成任务不恢复,但已完成的记录已写入历史;
   通知栏/任务页可单个或整队取消
-- **DNG 序列 zip 是后台慢活,不是实时**:LibRaw 单线程解 raw + prores_ks,AHD(精细档)
-  4K 每帧 1–4s,900 帧约 15–60 分钟;1080p 均衡档约 3–8fps,900 帧 < 20 分钟。
-  相机侧导出的 zip 建议直接选「快速/均衡 + 1080p」,界面上有时长预估
+- **DNG 序列 zip 是后台慢活,不是实时**:LibRaw 解 raw + prores_ks;ProRes 编码侧已通过
+  构建期补丁把 `prores_ks` 逐 slice trellis 码控搜索改为抽样二分帧级码控(宿主实测编码
+  快 6–21×,输出体积/质量基本持平,详见 `docs/INTERFACES.md` §10.7.4),剩余大头主要是
+  LibRaw 解马赛克(AHD 精细档 4K 每帧 1–4s,900 帧约 15–60 分钟;1080p 均衡档约
+  3–8fps,900 帧 < 20 分钟)。相机侧导出的 zip 建议直接选「快速/均衡 + 1080p」,
+  界面上有时长预估
 - 计划:**TODO** 波形/直方图监看、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听;
   M6 之后再做多线程解马赛克与 MotionCam `.mcraw` 直读(契约 §10)
 

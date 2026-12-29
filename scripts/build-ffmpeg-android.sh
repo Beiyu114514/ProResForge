@@ -534,7 +534,8 @@ build_abi() {
     # FFmpeg 产物已存在则跳过它的编译 —— 但不整体 return:DNG zip 支持引入后,
     # 老产物目录里没有 libraw.a,必须让下面的 LibRaw 段继续跑(它有各自的 skip)。
     local ff_skip=0
-    if [[ -f "${prefix}/lib/libavcodec.so" && -f "${prefix}/include/libavcodec/avcodec.h" ]]; then
+    if [[ -f "${prefix}/lib/libavcodec.so" && -f "${prefix}/include/libavcodec/avcodec.h" \
+          && -f "${prefix}/prf-prores-fast-rc" ]]; then
         ff_skip=1
         log "[skip] ${abi} FFmpeg 产物已存在: ${prefix}(想重建请先删除该目录)"
     fi
@@ -708,6 +709,20 @@ EOF
     clone_once "${ff_dir}" "${FFMPEG_REPO}" "${FFMPEG_TAG}" "${FFMPEG_MIRROR}"
     verify_pin "${ff_dir}" "--ref:${FFMPEG_TAG}"
 
+    # ProRes 422 HQ 的 prores_ks 默认逐 slice 做 trellis 码控搜索:每个 slice 把
+    # min..max 档位与 overquant 逐个做 DCT/熵估算,4K 噪声帧动辄几十遍才真正编码
+    # (宿主实测默认 17~18s/2帧,固定码控约 1s/2帧),是 DNG→ProRes 管线的绝对瓶颈。
+    # 补丁改为「均匀抽样若干 slice + 二分量化参数,整帧统一 q」,码率预算口径不变。
+    # 幂等:按补丁标记判断是否已应用,源码 pin 不匹配时 git apply 会显式失败。
+    local prores_fast_patch="${SCRIPT_DIR}/patches/ffmpeg-6.1.6-prores-fast-rc.patch"
+    [[ -f "${prores_fast_patch}" ]] \
+        || die "缺少 FFmpeg ProRes 快速码控补丁: ${prores_fast_patch}"
+    if ! grep -qF "PRORESFORGE_FAST_RC_PATCH" "${ff_dir}/libavcodec/proresenc_kostya.c"; then
+        git -C "${ff_dir}" apply --whitespace=nowarn "${prores_fast_patch}" \
+            || die "FFmpeg ProRes 快速码控补丁应用失败(源码与 ${FFMPEG_TAG} 不匹配?)"
+        log "[patch] 已应用 FFmpeg prores_ks 快速帧级码控补丁"
+    fi
+
     if [[ ${ff_skip} -eq 1 ]]; then
         log "[skip] ${abi} 不重复编译 FFmpeg(保留已安装产物)"
     else
@@ -774,6 +789,10 @@ EOF
         # 不用,直接删(L-N1)。
         rm -rf "${prefix}/share"
     )
+    # 标记 FFmpeg 产物已带 prores 快速码控补丁;旧缓存/手工拷贝的产物没有该标记,
+    # 下次构建会强制重编,避免 ff_skip 把未打补丁的旧库当成最新产物复用。
+    printf '%s\n' "FFmpeg ${FFMPEG_TAG} + scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch" \
+        > "${prefix}/prf-prores-fast-rc"
     fi
 
     # -----------------------------------------------------------------------
@@ -1050,6 +1069,7 @@ write_buildinfo() {
         echo "  libvpx        tag ${VPX_TAG} @ $(git -C "${SRC}/libvpx" rev-parse HEAD 2>/dev/null || echo '-')"
         echo "  LibRaw        tag ${LIBRAW_TAG} @ $(git -C "${SRC}/libraw" rev-parse HEAD 2>/dev/null || echo '-')"
         echo "  LibRaw-cmake  SHA ${LIBRAW_CMAKE_SHA} @ $(git -C "${SRC}/libraw-cmake" rev-parse HEAD 2>/dev/null || echo '-')"
+        echo "  FFmpeg 补丁   scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch @ $(sha256_file "${SCRIPT_DIR}/patches/ffmpeg-6.1.6-prores-fast-rc.patch" 2>/dev/null || echo '-')"
         echo "产物实际版本头(自 include/ 读出,非 pin 期望值):"
         local a inc v1 v2 v3 x264b x265b mf mabi mtag mndk mtls mraw
         for a in "${ABIS[@]}"; do

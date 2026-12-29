@@ -1,0 +1,186 @@
+--- a/libavcodec/proresenc_kostya.c
++++ b/libavcodec/proresenc_kostya.c
+@@ -980,7 +980,7 @@
+     return pq;
+ }
+ 
+-static int find_quant_thread(AVCodecContext *avctx, void *arg,
++static int __attribute__((unused)) find_quant_thread(AVCodecContext *avctx, void *arg,
+                              int jobnr, int threadnr)
+ {
+     ProresContext *ctx = avctx->priv_data;
+@@ -1004,6 +1004,160 @@
+     return 0;
+ }
+ 
++/* PRORESFORGE_FAST_RC_PATCH: fast frame-level rate control.
++ *
++ * Stock prores_ks runs a per-slice trellis search that estimates the encoded
++ * size at every quantiser (min..max) and then linearly scans q = max+1..127
++ * until a slice fits bits_per_mb.  On large/noisy frames (e.g. 4K DNG) that
++ * means dozens of full DCT/entropy-estimate passes per slice before the real
++ * encode pass, making the encoder 5-10x slower than the actual encode.
++ *
++ * We instead probe a small, evenly distributed set of full-width slices to
++ * pick one frame quantiser with the same bits_per_mb budget, then encode all
++ * slices at that q (quantiser still chosen per frame, so rate control remains
++ * content adaptive).  Output size stays close to the profile budget while
++ * skipping ~90% of the estimation passes. */
++static int prf_probe_slice_bits(AVCodecContext *avctx, const AVFrame *pic,
++                                int x, int y, int mbs_per_slice, int q,
++                                ProresThreadData *td)
++{
++    ProresContext *ctx = avctx->priv_data;
++    int i, xp, yp, error = 0, bits = 0;
++    int slice_width_factor = av_log2(mbs_per_slice);
++    int num_cblocks[MAX_PLANES], pwidth;
++    int plane_factor[MAX_PLANES], is_chroma[MAX_PLANES];
++    int linesize[4], line_add;
++    const uint16_t *src;
++    int16_t custom_q[64], custom_q_chroma[64];
++    const int16_t *lq, *cq;
++
++    if (q < MAX_STORED_Q) {
++        lq = ctx->quants[q];
++        cq = ctx->quants_chroma[q];
++    } else {
++        for (i = 0; i < 64; i++) {
++            custom_q[i]        = ctx->quant_mat[i] * q;
++            custom_q_chroma[i] = ctx->quant_chroma_mat[i] * q;
++        }
++        lq = custom_q;
++        cq = custom_q_chroma;
++    }
++
++    if (ctx->pictures_per_frame == 1)
++        line_add = 0;
++    else
++        line_add = ctx->cur_picture_idx ^ !(pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
++
++    for (i = 0; i < ctx->num_planes && i < 3; i++) {
++        is_chroma[i]    = (i == 1 || i == 2);
++        plane_factor[i] = slice_width_factor + 2;
++        if (is_chroma[i])
++            plane_factor[i] += ctx->chroma_factor - 3;
++        if (!is_chroma[i] || ctx->chroma_factor == CFACTOR_Y444) {
++            xp          = x << 4;
++            yp          = y << 4;
++            num_cblocks[i] = 4;
++            pwidth      = avctx->width;
++        } else {
++            xp          = x << 3;
++            yp          = y << 4;
++            num_cblocks[i] = 2;
++            pwidth      = avctx->width >> 1;
++        }
++
++        linesize[i] = pic->linesize[i] * ctx->pictures_per_frame;
++        src = (const uint16_t *)(pic->data[i] + yp * linesize[i] +
++                                 line_add * pic->linesize[i]) + xp;
++
++        get_slice_data(ctx, src, linesize[i], xp, yp,
++                       pwidth, avctx->height / ctx->pictures_per_frame,
++                       td->blocks[i], td->emu_buf,
++                       mbs_per_slice, num_cblocks[i], is_chroma[i]);
++        bits += estimate_slice_plane(ctx, &error, i, src, linesize[i],
++                                     mbs_per_slice, num_cblocks[i],
++                                     plane_factor[i],
++                                     is_chroma[i] ? cq : lq, td);
++    }
++    if (ctx->alpha_bits) {
++        is_chroma[3] = 0;
++        xp = x << 4;
++        yp = y << 4;
++        if (ctx->pictures_per_frame == 1)
++            line_add = 0;
++        else
++            line_add = ctx->cur_picture_idx ^ !(pic->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST);
++        linesize[3] = pic->linesize[3] * ctx->pictures_per_frame;
++        src = (const uint16_t *)(pic->data[3] + yp * linesize[3] +
++                                 line_add * pic->linesize[3]) + xp;
++        get_alpha_data(ctx, src, linesize[3], xp, yp,
++                       avctx->width, avctx->height / ctx->pictures_per_frame,
++                       td->blocks[3], mbs_per_slice, ctx->alpha_bits);
++        bits += FFALIGN(estimate_alpha_plane(ctx, src, linesize[3],
++                                             mbs_per_slice, td->blocks[3]), 8);
++    }
++    return bits;
++}
++
++static int prf_find_frame_quant(AVCodecContext *avctx, const AVFrame *pic,
++                                ProresThreadData *td)
++{
++    ProresContext *ctx = avctx->priv_data;
++    const int min_quant = ctx->profile_info->min_quant;
++    const int mps = ctx->mbs_per_slice;
++    const int full_cols = ctx->mb_width / mps;
++    int total, nsamples, s, lo, hi, q;
++    int64_t sample_mbs = 0;
++
++    if (full_cols <= 0)
++        return min_quant;
++    total = full_cols * ctx->mb_height;
++    if (total <= 0)
++        return min_quant;
++    nsamples = total < 16 ? total : 16;
++
++    /* Fast path: most clean/simple frames fit at the profile minimum q. */
++    {
++        int64_t sum_bits = 0;
++        sample_mbs = 0;
++        for (s = 0; s < nsamples; s++) {
++            int idx = (int)(((int64_t)s * total) / nsamples);
++            int y   = idx / full_cols;
++            int col = idx % full_cols;
++            sum_bits += prf_probe_slice_bits(avctx, pic, col * mps, y,
++                                             mps, min_quant, td);
++            sample_mbs += mps;
++        }
++        if (sum_bits <= sample_mbs * ctx->bits_per_mb)
++            return min_quant;
++    }
++
++    /* Binary search the smallest quantiser whose sampled average fits the
++     * profile bits_per_mb budget.  hi=128 matches stock's overquant bound. */
++    lo = min_quant + 1;
++    hi = 128;
++    q = 128;
++    while (lo <= hi) {
++        int mid = (lo + hi) >> 1;
++        int64_t sum_bits = 0;
++        sample_mbs = 0;
++        for (s = 0; s < nsamples; s++) {
++            int idx = (int)(((int64_t)s * total) / nsamples);
++            int y   = idx / full_cols;
++            int col = idx % full_cols;
++            sum_bits += prf_probe_slice_bits(avctx, pic, col * mps, y,
++                                             mps, mid, td);
++            sample_mbs += mps;
++        }
++        if (sum_bits <= sample_mbs * ctx->bits_per_mb) {
++            q  = mid;
++            hi = mid - 1;
++        } else {
++            lo = mid + 1;
++        }
++    }
++    return q;
++}
++
+ static int encode_frame(AVCodecContext *avctx, AVPacket *pkt,
+                         const AVFrame *pic, int *got_packet)
+ {
+@@ -1080,10 +1234,9 @@
+ 
+         // slices
+         if (!ctx->force_quant) {
+-            ret = avctx->execute2(avctx, find_quant_thread, (void*)pic, NULL,
+-                                  ctx->mb_height);
+-            if (ret)
+-                return ret;
++            int frame_q = prf_find_frame_quant(avctx, pic, ctx->tdata);
++            for (i = 0; i < ctx->slices_per_picture; i++)
++                ctx->slice_q[i] = frame_q;
+         }
+ 
+         for (y = 0; y < ctx->mb_height; y++) {
