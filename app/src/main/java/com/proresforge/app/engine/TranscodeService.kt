@@ -797,7 +797,7 @@ class TranscodeService : Service() {
 
     private fun unregisterThermalMonitor() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val listener = thermalListener as? android.os.PowerManager.OnThermalStatusListener ?: return
+        val listener = thermalListener as? android.os.PowerManager.OnThermalStatusChangedListener ?: return
         thermalListener = null
         runCatching {
             val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
