@@ -21,6 +21,7 @@ ProResForge 转码炉(包名 `com.proresforge.app`)以 **MIT 许可证**发布,�
 | x265 | tag 4.2(X265_BUILD 216) | **GPL-2.0-or-later** | GPL-2.0.txt |
 | libvpx(VP9) | tag v1.17.0(vpx.pc 1.17.0) | BSD-3-Clause(另含部分 BSD 类许可文件,见其源码树) | BSD-3-Clause.txt |
 | LibRaw(DNG 解码) | tag 0.21.4 | **LGPL-2.1-or-later 或 CDDL-1.0** 双许可(本分发选用 LGPL-2.1) | LGPL-2.1.txt、CDDL-1.0.txt |
+| prf-dng-engine + rayon(Rust 条带融合 DNG→ProRes 引擎) | 0.1.0 / rayon 1.12.0(含 crossbeam) | **MIT / Apache-2.0** 双许可 | Apache-2.0.txt |
 | zlib(NDK sysroot,LNG zip Deflate) | NDK r27 附带 | Zlib | Zlib.txt |
 
 ### 源码获取方式
@@ -36,7 +37,7 @@ ProResForge 转码炉(包名 `com.proresforge.app`)以 **MIT 许可证**发布,�
 - LibRaw:`https://www.libraw.org`,tag `0.21.4`(构建经 LibRaw-cmake,`https://github.com/LibRaw/LibRaw-cmake`,
   commit `eb98e4325aef2ce85d2eb031c2ff18640ca616d3`,线程安全 target `raw_r`);
 - 本应用与上述全部组件的构建脚本、pin 表与产物对账记录见 app 源码仓库
-  (`scripts/build-ffmpeg-android.sh`、`scripts/verify-prebuilt.sh`、`prebuilt/BUILDINFO`)。
+  (`scripts/build-ffmpeg-android.sh`、`scripts/build-rust-android.sh`、`crates/prf-dng-engine/`、`scripts/verify-prebuilt.sh`、`prebuilt/BUILDINFO`)。
 
 ### GPL-3.0 §6 书面源码 offer
 
@@ -45,9 +46,9 @@ FFmpeg、x264、x265 的二进制。据此,你可以在遵守 GPLv3 的前提下
 源码**(Corresponding Source,含全部构建脚本、版本 pin 表与 provenance 记录),
 方式为以下之一:
 
-1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-v1.1.0-beta.2.zip`,
+1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-v1.1.0-beta.3.zip`,
    与本 APK 在**同一发布条目**中一并分发(即:你下载本 APK 的页面/渠道同时
-   提供该源码包,二者一一对应,均由 tag `v1.1.0-beta.2` 产出);
+   提供该源码包,二者一一对应,均由 tag `v1.1.0-beta.3` 产出);
 2. **书面索取**:上述发布条目未附带源码包时,可自本 NOTICE 随附的发布页面
    载明的联系方式向分发者书面索取,分发者收取不超过物理传输成本的费用提供之。
 
