@@ -1,6 +1,6 @@
 # ProResForge 第三方组件与开源许可声明(THIRD-PARTY NOTICES)
 
-最后更新:2026-12-30。本文件与各许可证全文随 APK 分发(`assets/licenses/`),在
+最后更新:2026-12-31。本文件与各许可证全文随 APK 分发(`assets/licenses/`),在
 应用内「设置 → 开源许可」可直接查看。
 
 ## 1. 本应用
@@ -41,8 +41,9 @@ ProResForge 转码炉(包名 `com.proresforge.app`)以 **MIT 许可证**发布,�
 FFmpeg、x264、x265 的二进制。据此,你可以在遵守 GPLv3 的前提下获得**对应完整
 源码**(Corresponding Source,含全部构建脚本与版本 pin 表),方式为以下之一:
 
-1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-<tag>.zip`,
-   与本 APK 在**同一发布条目**中一并分发;
+1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-v1.2.0-beta.2.zip`,
+   与本 APK 在**同一发布条目**中一并分发(即:你下载本 APK 的页面/渠道同时
+   提供该源码包,二者一一对应,均由 tag `v1.2.0-beta.2` 产出);
 2. **书面索取**:上述发布条目未附带源码包时,可自本 NOTICE 随附的发布页面
    载明的联系方式向分发者书面索取,分发者收取不超过物理传输成本的费用提供之。
 
