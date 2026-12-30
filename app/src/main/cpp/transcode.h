@@ -99,10 +99,15 @@ struct FdIoCtx {
     int64_t size = 0;  // 输入:总长度;输出:已写字节数
 };
 
-// 三个 AVIO 回调(n6.1 的 avio_alloc_context write_packet 参数是 uint8_t*,非 const;
-// const 化是 n7.0 的事,别提前改,否则 avio_alloc_context 匹配不上)
+// 三个 AVIO 回调(n6.1 的 avio_alloc_context write_packet 参数是 uint8_t*,
+// n7.0+ (libavformat >= 61) 改为 const uint8_t*,按主版本号条件适配)
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+using PrfAvioWriteBuf = const uint8_t *;
+#else
+using PrfAvioWriteBuf = uint8_t *;
+#endif
 int fd_io_read(void *opaque, uint8_t *buf, int buf_size);
-int fd_io_write(void *opaque, uint8_t *buf, int buf_size);
+int fd_io_write(void *opaque, PrfAvioWriteBuf buf, int buf_size);
 int64_t fd_io_seek(void *opaque, int64_t offset, int whence);
 
 // 用 FdIoCtx 创建一个 AVIOContext;buffer 由调用者释放(见 fd_io_free)。

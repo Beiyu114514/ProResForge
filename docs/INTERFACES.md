@@ -948,3 +948,40 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   FFmpeg/CPU 管线,并按 Apple Log / PQ / HLG / BT.709 正确映射 MediaCodec 色彩空间。
 - `hw_mux_bridge.h`: 串行化后台 drain 线程与主线程音频写入对 `AVFormatContext` 的并发访问,
   并在收到 `on_config_data` 并完成 `write_header` 前以有界队列缓存首段音视频包。
+
+## 12. Rust 条带融合 CinemaDNG → ProRes 422 引擎契约
+
+### 12.1 定位与边界
+- 独立 Rust 静态库 crate `crates/prf-dng-engine`(编译产物 `libprf_dng_engine.a`,由
+  `scripts/build-rust-android.sh` 交叉编译至 `app/src/main/cpp/prebuilt/<abi>/lib/`),
+  经纯 C ABI 头文件 `app/src/main/cpp/prf_dng_rs.h` 接入 `transcode.cpp`。
+- **零契约破坏**:保持 `CMakeLists.txt` 的 5 个 `.cpp` 源文件清单、7 个 FFmpeg 运行时 `.so`、
+  6 个 JNI 函数(§2)与 27 个 `spec` 键(§3)完全不变,不触碰 `scripts/build-ffmpeg-android.sh`
+  与 LibRaw provenance manifest。
+- 当 `prebuilt/<abi>/lib/libprf_dng_engine.a` 存在时,CMake 自动定义 `PRF_HAS_RUST_DNG_ENGINE=1`
+  并静态链接 `prf-dng-engine`;缺失时默认定义 `0`(保留现有 LibRaw + FFmpeg 回退链路,
+  `-DPRF_REQUIRE_RUST_DNG_ENGINE=ON` 可用于强制门禁)。
+
+### 12.2 条带融合架构与零大帧缓冲
+- 单帧 DNG 经 TIFF/DNG IFD 解析 → 多线程并行 Lossless JPEG(`Compression=7`) / 未压缩打包
+  (`Compression=1`) Bayer 解包进复用的 `~24 MiB` 单通道缓冲 → rayon 按 16 行宏块条带在
+  L2 缓存内融合执行:
+  1. AArch64 NEON 8 像素并行 Bayer 归一化 + 5×5 Malvar-He-Cutler 去马赛克(`vld2q`/`vfmaq`/`vst3q`,
+     或 `FAST` 档 2×2 半尺寸 NEON 合并)与可选双线性缩放;
+  2. Camera / Auto / D65 白平衡与 3×3 `ColorMatrix`(按 LibRaw `cam_xyz_coeff()` 先行归一化再求逆,
+     实测矩阵误差 `< 0.0001`)→ sRGB / Rec.2020;
+  3. AArch64 NEON 无分支全精度 float32 Apple Log OETF(`max_err = 5.27e-8`,零 128 KiB LUT 缓存未命中,
+     与 §10.4 四锚点精确一致)与可选 `.cube` 3D LUT 四面体插值;
+  4. AArch64 NEON `vpaddq` 成对色度下采样 BT.709 / BT.2020nc limited-range 10-bit YUV422 转换;
+  5. AArch64 NEON / 便携 8×8 FDCT + SMPTE RDD 36 Apple ProRes 422
+     (`proxy` / `lt` / `standard` / `hq`,FourCC `apco`/`apcs`/`apcn`/`apch`) 码流封装。
+- 全程消除 72 MiB 16-bit RGB / 48 MiB YUV422p10 中间帧分配与 `prores_ks` Trellis 搜索,
+  4K 峰值工作集约 40–50 MiB,由 `transcode.cpp` 直接把 `icpf` 帧写入既有 FFmpeg MOV muxer
+  (完整复用 `audio.wav`、`+write_colr` 与单遍 `moov_size` faststart)。
+
+### 12.3 无损回退语义
+- 仅在 `src=dngzip` 且目标为 ProRes 422(`proxy`/`lt`/`standard`/`hq`,非 4444)时尝试启用。
+- `transcode.cpp` 在 `avformat_write_header` 之前对首帧执行完整 `prf_rs_encode_dng` 预检并
+  缓存首帧 `icpf` 包(`seed_rs_pkt`,主循环零重复编码):遇 LinearRaw、有损 JPEG、非 2×2 CFA、
+  非标准 Orientation、不支持的 LUT 格式或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退
+  既有 LibRaw + FFmpeg `prores_ks` 管线。

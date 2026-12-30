@@ -296,6 +296,31 @@ set_target_properties(ffmpeg-raw PROPERTIES IMPORTED_LOCATION "${RAW_A}")
 target_link_libraries(ffmpeg-transcode PRIVATE ffmpeg-raw z)
 
 # ---------------------------------------------------------------------------
+# Rust 条带融合 CinemaDNG -> Apple ProRes 422 静态引擎(libprf_dng_engine.a):
+#   由 scripts/build-rust-android.sh 交叉编译并安装到 prebuilt/<abi>/lib/。
+#   存在时自动链接并置 PRF_HAS_RUST_DNG_ENGINE=1(支持 DNG->ProRes 422 快速路径,
+#   不支持的 DNG 仍在运行时无损回退 LibRaw+FFmpeg);
+#   缺失时默认置 0 保持现有 LibRaw+FFmpeg 构建可用,传 -DPRF_REQUIRE_RUST_DNG_ENGINE=ON
+#   (Release CI)则硬报错防止漏打。
+# ---------------------------------------------------------------------------
+option(PRF_REQUIRE_RUST_DNG_ENGINE "Require prebuilt libprf_dng_engine.a for Android build" OFF)
+set(PRF_RUST_A "${FFMPEG_PREBUILT}/lib/libprf_dng_engine.a")
+if(EXISTS "${PRF_RUST_A}")
+    add_library(prf-dng-engine STATIC IMPORTED)
+    set_target_properties(prf-dng-engine PROPERTIES IMPORTED_LOCATION "${PRF_RUST_A}")
+    target_link_libraries(ffmpeg-transcode PRIVATE prf-dng-engine)
+    target_compile_definitions(ffmpeg-transcode PRIVATE PRF_HAS_RUST_DNG_ENGINE=1)
+    message(STATUS "[prf] Rust strip-fused DNG->ProRes engine enabled: ${PRF_RUST_A}")
+elseif(PRF_REQUIRE_RUST_DNG_ENGINE)
+    message(FATAL_ERROR
+        "缺少 Rust 条带融合引擎静态库: ${PRF_RUST_A}\n"
+        "请先执行: NDK=/path/to/android-ndk ./scripts/build-rust-android.sh")
+else()
+    target_compile_definitions(ffmpeg-transcode PRIVATE PRF_HAS_RUST_DNG_ENGINE=0)
+    message(STATUS "[prf] Rust strip-fused DNG->ProRes engine not found (${PRF_RUST_A}); using LibRaw+FFmpeg fallback")
+endif()
+
+# ---------------------------------------------------------------------------
 # 打包说明:FFmpeg 运行时 .so 的 APK 打包完全由上面的 IMPORTED 链接图驱动,
 # 这里不再做任何 file(COPY) —— AGP 不打包拷进输出目录的散文件(此前
 # libpostproc.so 因此漏打,导致设备上整条 native 链 dlopen 失败)。

@@ -730,17 +730,53 @@ int DngZip::read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) {
     // 校验压缩方法与尺寸上限后再分配缓冲，防止恶意/损坏 zip 触发巨额内存申请
     out.resize(ent.usize);
 
-    // ---- deflate:raw inflate,1MB 一块喂,复用一次 z_stream ----------------------
-    z_stream zs;
-    memset(&zs, 0, sizeof(zs));
-    if (inflateInit2(&zs, -15) != Z_OK) {          // -15 = 裸 deflate,无 zlib/gzip 头
+    // ---- deflate:raw inflate,1MB 一块喂,thread_local 复用 z_stream 与 1MB 缓冲 ----
+    // 消除每帧 inflateInit2/inflateEnd(~72 KiB 窗口分配)及 1 MiB vector 零初始化抖动。
+    struct InflateScratch {
+        z_stream zs{};
+        bool initialized = false;
+        std::vector<uint8_t> inbuf;
+
+        ~InflateScratch() {
+            if (initialized) {
+                inflateEnd(&zs);
+                initialized = false;
+            }
+        }
+
+        bool reset() {
+            if (!initialized) {
+                std::memset(&zs, 0, sizeof(zs));
+                if (inflateInit2(&zs, -15) != Z_OK) return false; // -15 = 裸 deflate,无 zlib/gzip 头
+                initialized = true;
+            } else if (inflateReset(&zs) != Z_OK) {
+                inflateEnd(&zs);
+                std::memset(&zs, 0, sizeof(zs));
+                if (inflateInit2(&zs, -15) != Z_OK) {
+                    initialized = false;
+                    return false;
+                }
+            }
+            zs.next_in = Z_NULL;
+            zs.avail_in = 0;
+            zs.next_out = Z_NULL;
+            zs.avail_out = 0;
+            if (inbuf.size() < kInflateChunk) {
+                inbuf.resize(kInflateChunk);
+            }
+            return true;
+        }
+    };
+    thread_local InflateScratch scratch;
+    if (!scratch.reset()) {
         err = "zip 第 " + std::to_string(ordinal) + " 帧(" + ent.name +
               ")解压失败: inflateInit2";
         out.clear();
         return -1;
     }
 
-    std::vector<uint8_t> inbuf(kInflateChunk);
+    z_stream &zs = scratch.zs;
+    std::vector<uint8_t> &inbuf = scratch.inbuf;
     uint64_t src_done = 0;
     uint64_t crc_done = 0;
     uLong crc = crc32(0L, Z_NULL, 0);
@@ -812,7 +848,7 @@ int DngZip::read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) {
     }
 
     const uint64_t consumed_csize = src_done - (uint64_t)zs.avail_in;
-    inflateEnd(&zs);
+    const uint64_t produced_usize = zs.total_out;
     if (failed) {
         out.clear();
         av_log(nullptr, AV_LOG_ERROR, "dngzip: %s\n", err.c_str());
@@ -824,10 +860,10 @@ int DngZip::read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) {
         out.clear();
         return -1;
     }
-    if (zs.total_out != ent.usize) {
+    if (produced_usize != ent.usize) {
         err = "zip 第 " + std::to_string(ordinal) + " 帧(" + ent.name +
               ")解压失败: 解出长度不符(usize=" + std::to_string((unsigned long long)ent.usize) +
-              ", 实际=" + std::to_string((unsigned long long)zs.total_out) + ")";
+              ", 实际=" + std::to_string((unsigned long long)produced_usize) + ")";
         out.clear();
         return -1;
     }
