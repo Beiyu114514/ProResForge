@@ -1715,4 +1715,68 @@ mod tests {
         let mm4 = parse_dng(&dng_mono4).expect("parse mono 4-entry LinearRaw BlackLevel");
         assert_eq!(mm4.black_level, [64.0, 64.0, 64.0, 0.0]);
     }
+
+    #[test]
+    fn gbrp16_preview_downscales_before_lut_and_reuses_shared_pool() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sample-luts");
+        let lut = crate::color::CubeLut3D::from_file_cached(
+            root.join("golden_hour_17.cube").to_str().unwrap(),
+        )
+        .expect("golden_hour_17.cube");
+
+        // Build a 128x96 LinearRaw gradient and decode via shared pool (threads=0) directly to 32x24.
+        let (w, h) = (128usize, 96usize);
+        let mut raw16 = Vec::with_capacity(w * h * 3 * 2);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (200 + x * 450) as u16;
+                let g = (200 + y * 550) as u16;
+                let b = (200 + (x + y) * 240) as u16;
+                raw16.extend_from_slice(&r.to_le_bytes());
+                raw16.extend_from_slice(&g.to_le_bytes());
+                raw16.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        let dng = build_synthetic_linear_raw_dng(w as u32, h as u32, 3, 16, 1, &raw16);
+
+        let (tw, th) = (32usize, 24usize);
+        let mut sess = StripFusedSession::new(PipelineConfig {
+            out_w: tw as u32,
+            out_h: th as u32,
+            prores_profile: ProresProfile::Hq,
+            dng_quality: DngQuality::Fast,
+            dng_color: DngColorMode::Camera,
+            dng_map: DngMap::AppleLog,
+            lut: Some(lut),
+            lut_intensity: 0.75,
+            threads: 0, // exercises shared_default_pool()
+            apply_lens_shading: false,
+        })
+        .unwrap();
+        assert_eq!(
+            sess.gbrp16_dims(w as u32, h as u32, true),
+            (tw as u32, th as u32)
+        );
+
+        let stride = tw * 2;
+        let (mut g, mut b, mut r) = (
+            vec![0u8; th * stride],
+            vec![0u8; th * stride],
+            vec![0u8; th * stride],
+        );
+        let meta = sess
+            .decode_dng_to_gbrp16(&dng, true, &mut g, stride, &mut b, stride, &mut r, stride)
+            .expect("downscaled preview gbrp16");
+        assert_eq!((meta.out_w, meta.out_h), (tw as u32, th as u32));
+        // Verify smooth non-zero monotonic gradient across left->right & top->bottom.
+        let r_tl = u16::from_le_bytes([r[0], r[1]]);
+        let r_br = u16::from_le_bytes([
+            r[(th - 1) * stride + (tw - 1) * 2],
+            r[(th - 1) * stride + (tw - 1) * 2 + 1],
+        ]);
+        assert!(
+            r_br > r_tl + 5000,
+            "expected strong gradient, got tl={r_tl} br={r_br}"
+        );
+    }
 }

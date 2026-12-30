@@ -2620,11 +2620,19 @@ int run_transcode(const TranscodeParams &params)
                     ctx->bit_rate = bitrate;
                     av_dict_set_int(opts, "b", bitrate, 0);
                 } else {
-                    av_dict_set_int(opts, "cq-level", cq, 0);
+                    // FFmpeg libvpxenc.c constant-quality mode requires bit_rate=0 + crf=<0..63>
+                    // ("cq-level" is not a libvpx-vp9 AVOption and was silently ignored).
+                    ctx->bit_rate = 0;
+                    av_dict_set_int(opts, "crf", cq, 0);
                 }
                 av_dict_set(opts, "deadline", "good", 0);
-                av_dict_set(opts, "cpu-used", "4", 0);
+                av_dict_set(opts, "cpu-used", "5", 0);
                 av_dict_set(opts, "row-mt", "1", 0);
+                // Tile columns are required so row-mt=1 scales across threads on 2K/4K.
+                const int tile_cols = (out_w >= 2048) ? 2 : (out_w >= 1024 ? 1 : 0);
+                av_dict_set_int(opts, "tile-columns", tile_cols, 0);
+                const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                ctx->thread_count = (int)std::clamp<long>(ncpu > 0 ? ncpu : 4, 2, 6);
             } else if (prores) {
                 const char *p = "hq"; // 422 HQ
                 if (!profile.empty()) p = profile.c_str();

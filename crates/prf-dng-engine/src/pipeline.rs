@@ -30,7 +30,24 @@ use crate::prores::{
 };
 use crate::tiff_dng::{parse_dng, validate_dng_payload, DngMetadata};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Process-wide shared default Rayon thread pool used whenever `threads == 0`.
+/// Avoids spawning & tearing down 8 OS threads on every single `nativePreview` frame.
+pub(crate) fn shared_default_pool() -> Result<Arc<rayon::ThreadPool>> {
+    static DEFAULT_POOL: OnceLock<std::result::Result<Arc<rayon::ThreadPool>, String>> =
+        OnceLock::new();
+    let res = DEFAULT_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .build()
+            .map(Arc::new)
+            .map_err(|e| format!("Failed to build shared rayon pool: {e}"))
+    });
+    match res {
+        Ok(pool) => Ok(Arc::clone(pool)),
+        Err(msg) => Err(EngineError::nomem(msg.clone())),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YuvPixFmt {
@@ -84,10 +101,10 @@ pub struct FrameMeta {
     pub color: ProresColorTags,
 }
 
-/// Reusable strip-fused engine session owning its dedicated rayon pool and frame buffers.
+/// Reusable strip-fused engine session owning its rayon pool handle and frame buffers.
 pub struct StripFusedSession {
     cfg: PipelineConfig,
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
     bayer_buf: Vec<u16>,
     raw_scratch: Vec<u16>,
     /// Reusable per-MB-row encoded slice buffers (eliminates ~192 Vec alloc/free per frame!).
@@ -134,13 +151,16 @@ impl WorkerStripScratch {
 
 impl StripFusedSession {
     pub fn new(cfg: PipelineConfig) -> Result<Self> {
-        let mut builder = rayon::ThreadPoolBuilder::new();
-        if cfg.threads > 0 {
-            builder = builder.num_threads(cfg.threads.min(32));
-        }
-        let pool = builder
-            .build()
-            .map_err(|e| EngineError::nomem(format!("Failed to build rayon pool: {e}")))?;
+        let pool = if cfg.threads == 0 {
+            shared_default_pool()?
+        } else {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(cfg.threads.min(32))
+                    .build()
+                    .map_err(|e| EngineError::nomem(format!("Failed to build rayon pool: {e}")))?,
+            )
+        };
 
         Ok(Self {
             cfg,
@@ -210,9 +230,17 @@ impl StripFusedSession {
         self.probe_meta(&meta, false)
     }
 
-    /// Exact decoded `(width, height)` written by `decode_*_to_gbrp16` (preserving odd
-    /// half-resolution heights such as `4000x2250 -> 2000x1125` without even truncation).
+    /// Exact decoded `(width, height)` written by `decode_*_to_gbrp16`.
+    /// When `cfg.out_w > 0 && cfg.out_h > 0`, returns the clamped even target preview dimensions
+    /// (allowing `preview.cpp` to downscale linear RGB *before* running a 65³ 3D LUT);
+    /// otherwise preserves natural/half-size dimensions (including odd heights like `2000x1125`).
     pub fn gbrp16_dims(&self, raw_w: u32, raw_h: u32, force_half_size: bool) -> (u32, u32) {
+        if self.cfg.out_w > 0 && self.cfg.out_h > 0 {
+            return (
+                (self.cfg.out_w & !1).clamp(2, 8192),
+                (self.cfg.out_h & !1).clamp(2, 8192),
+            );
+        }
         let half = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
         if half {
             ((raw_w / 2).max(2), (raw_h / 2).max(2))
@@ -949,22 +977,31 @@ impl StripFusedSession {
         dst_r: &mut [u8],
         stride_r: usize,
     ) -> Result<FrameMeta> {
-        let (dec_w_u32, dec_h_u32) = self.gbrp16_dims(meta.crop_w, meta.crop_h, force_half_size);
-        let dec_w = dec_w_u32 as usize;
-        let dec_h = dec_h_u32 as usize;
-        let min_stride = dec_w * 2;
+        let half_size = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
+        let (dec_w, dec_h) = if half_size {
+            (
+                (meta.crop_w / 2).max(2) as usize,
+                (meta.crop_h / 2).max(2) as usize,
+            )
+        } else {
+            (meta.crop_w as usize, meta.crop_h as usize)
+        };
+        let (out_w_u32, out_h_u32) = self.gbrp16_dims(meta.crop_w, meta.crop_h, force_half_size);
+        let out_w = out_w_u32 as usize;
+        let out_h = out_h_u32 as usize;
+        let min_stride = out_w * 2;
         if stride_g < min_stride || stride_b < min_stride || stride_r < min_stride {
             return Err(EngineError::invalid(
                 "Destination GBRP16LE stride smaller than row width",
             ));
         }
-        let need_g = dec_h
+        let need_g = out_h
             .checked_mul(stride_g)
             .ok_or_else(|| EngineError::invalid("G plane size overflow"))?;
-        let need_b = dec_h
+        let need_b = out_h
             .checked_mul(stride_b)
             .ok_or_else(|| EngineError::invalid("B plane size overflow"))?;
-        let need_r = dec_h
+        let need_r = out_h
             .checked_mul(stride_r)
             .ok_or_else(|| EngineError::invalid("R plane size overflow"))?;
         if dst_g.len() < need_g || dst_b.len() < need_b || dst_r.len() < need_r {
@@ -984,7 +1021,6 @@ impl StripFusedSession {
 
         let src_w = meta.crop_w as usize;
         let src_h = meta.crop_h as usize;
-        let half_size = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
         let bayer = self.bayer_buf.as_slice();
         let linear_raw = meta.is_linear_raw();
         let cfa = meta.crop_cfa;
@@ -1000,58 +1036,184 @@ impl StripFusedSession {
         let b_slice = &mut dst_b[..need_b];
         let r_slice = &mut dst_r[..need_r];
 
-        self.pool.install(|| {
-            g_slice
-                .par_chunks_mut(stride_g)
-                .zip(b_slice.par_chunks_mut(stride_b))
-                .zip(r_slice.par_chunks_mut(stride_r))
-                .enumerate()
-                .for_each_init(
-                    || {
-                        let padded = src_w + 4;
-                        (
-                            [
-                                vec![0.0f32; padded],
-                                vec![0.0f32; padded],
-                                vec![0.0f32; padded],
-                                vec![0.0f32; padded],
-                                vec![0.0f32; padded],
-                            ],
-                            vec![[0.0f32; 3]; dec_w],
-                        )
-                    },
-                    |(bayer_rows, rgb_row), (row_y, ((g_row, b_row), r_row))| {
-                        decode_any_row(
-                            bayer,
-                            linear_raw,
-                            src_w,
-                            src_h,
-                            row_y,
-                            half_size,
-                            cfa,
-                            &color_params,
-                            shading,
-                            bayer_rows,
-                            rgb_row,
-                        );
-                        color_params.grade_and_pack_gbrp16_row(
-                            &rgb_row[..dec_w],
-                            apple_lut,
-                            cube_lut,
-                            lut_int,
-                            &mut g_row[..min_stride],
-                            &mut b_row[..min_stride],
-                            &mut r_row[..min_stride],
-                        );
-                    },
-                );
-        });
+        if out_w == dec_w && out_h == dec_h {
+            self.pool.install(|| {
+                g_slice
+                    .par_chunks_mut(stride_g)
+                    .zip(b_slice.par_chunks_mut(stride_b))
+                    .zip(r_slice.par_chunks_mut(stride_r))
+                    .enumerate()
+                    .for_each_init(
+                        || {
+                            let padded = src_w + 4;
+                            (
+                                [
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                ],
+                                vec![[0.0f32; 3]; dec_w],
+                            )
+                        },
+                        |(bayer_rows, rgb_row), (row_y, ((g_row, b_row), r_row))| {
+                            decode_any_row(
+                                bayer,
+                                linear_raw,
+                                src_w,
+                                src_h,
+                                row_y,
+                                half_size,
+                                cfa,
+                                &color_params,
+                                shading,
+                                bayer_rows,
+                                rgb_row,
+                            );
+                            color_params.grade_and_pack_gbrp16_row(
+                                &rgb_row[..dec_w],
+                                apple_lut,
+                                cube_lut,
+                                lut_int,
+                                &mut g_row[..min_stride],
+                                &mut b_row[..min_stride],
+                                &mut r_row[..min_stride],
+                            );
+                        },
+                    );
+            });
+        } else {
+            // Strip-fused bilinear downscale in linear camera RGB space *before* 3x3 matrix,
+            // Apple Log, and 65³ 3D LUT (cuts preview LUT evaluations by ~4.5x at 12MP -> 960px!).
+            let scale_x = dec_w as f32 / out_w as f32;
+            let scale_y = dec_h as f32 / out_h as f32;
+            let strip_rows = 16usize;
+            self.pool.install(|| {
+                g_slice
+                    .par_chunks_mut(strip_rows * stride_g)
+                    .zip(b_slice.par_chunks_mut(strip_rows * stride_b))
+                    .zip(r_slice.par_chunks_mut(strip_rows * stride_r))
+                    .enumerate()
+                    .for_each_init(
+                        || {
+                            let padded = src_w + 4;
+                            (
+                                [
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                ],
+                                vec![[0.0f32; 3]; dec_w],
+                                vec![[0.0f32; 3]; dec_w],
+                                vec![[0.0f32; 3]; out_w],
+                            )
+                        },
+                        |(bayer_rows, rgb_row0, rgb_row1, rgb_scaled),
+                         (band_idx, ((g_band, b_band), r_band))| {
+                            let y_start = band_idx * strip_rows;
+                            let bh = (out_h - y_start).min(strip_rows);
+                            let mut cached_y0 = usize::MAX;
+                            let mut cached_y1 = usize::MAX;
+                            for r in 0..bh {
+                                let oy = y_start + r;
+                                let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5)
+                                    .clamp(0.0, (dec_h - 1) as f32);
+                                let sy0 = sy_f.floor() as usize;
+                                let sy1 = (sy0 + 1).min(dec_h - 1);
+                                let wy = sy_f - sy0 as f32;
+
+                                if sy0 != cached_y0 {
+                                    if sy0 == cached_y1 {
+                                        std::mem::swap(rgb_row0, rgb_row1);
+                                        cached_y0 = sy0;
+                                        cached_y1 = usize::MAX;
+                                    } else {
+                                        decode_any_row(
+                                            bayer,
+                                            linear_raw,
+                                            src_w,
+                                            src_h,
+                                            sy0,
+                                            half_size,
+                                            cfa,
+                                            &color_params,
+                                            shading,
+                                            bayer_rows,
+                                            rgb_row0,
+                                        );
+                                        cached_y0 = sy0;
+                                    }
+                                }
+                                if sy1 != cached_y1 {
+                                    if sy1 == sy0 {
+                                        rgb_row1.copy_from_slice(rgb_row0);
+                                    } else {
+                                        decode_any_row(
+                                            bayer,
+                                            linear_raw,
+                                            src_w,
+                                            src_h,
+                                            sy1,
+                                            half_size,
+                                            cfa,
+                                            &color_params,
+                                            shading,
+                                            bayer_rows,
+                                            rgb_row1,
+                                        );
+                                    }
+                                    cached_y1 = sy1;
+                                }
+
+                                let one_m_wy = 1.0 - wy;
+                                for (ox, dst_px) in rgb_scaled[..out_w].iter_mut().enumerate() {
+                                    let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5)
+                                        .clamp(0.0, (dec_w - 1) as f32);
+                                    let sx0 = sx_f.floor() as usize;
+                                    let sx1 = (sx0 + 1).min(dec_w - 1);
+                                    let wx = sx_f - sx0 as f32;
+                                    let one_m_wx = 1.0 - wx;
+                                    let p00 = rgb_row0[sx0];
+                                    let p10 = rgb_row0[sx1];
+                                    let p01 = rgb_row1[sx0];
+                                    let p11 = rgb_row1[sx1];
+                                    let w00 = one_m_wx * one_m_wy;
+                                    let w10 = wx * one_m_wy;
+                                    let w01 = one_m_wx * wy;
+                                    let w11 = wx * wy;
+                                    *dst_px = [
+                                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                                    ];
+                                }
+
+                                let g_row = &mut g_band[r * stride_g..r * stride_g + min_stride];
+                                let b_row = &mut b_band[r * stride_b..r * stride_b + min_stride];
+                                let r_row = &mut r_band[r * stride_r..r * stride_r + min_stride];
+                                color_params.grade_and_pack_gbrp16_row(
+                                    &rgb_scaled[..out_w],
+                                    apple_lut,
+                                    cube_lut,
+                                    lut_int,
+                                    g_row,
+                                    b_row,
+                                    r_row,
+                                );
+                            }
+                        },
+                    );
+            });
+        }
 
         Ok(FrameMeta {
             raw_w: meta.crop_w,
             raw_h: meta.crop_h,
-            out_w: dec_w_u32,
-            out_h: dec_h_u32,
+            out_w: out_w_u32,
+            out_h: out_h_u32,
             fourcc: self.cfg.prores_profile.fourcc(),
             color: self.color_tags(),
         })

@@ -93,7 +93,7 @@ struct PreviewMemIoCtx {
     std::vector<uint8_t> *sink = nullptr;
 };
 
-int mem_write(void *opaque, uint8_t *buf, int buf_size)
+int mem_write(void *opaque, PrfAvioWriteBuf buf, int buf_size)
 {
     PreviewMemIoCtx *c = static_cast<PreviewMemIoCtx *>(opaque);
     if (buf_size <= 0) return 0;
@@ -124,19 +124,48 @@ void buffersrc_args(char *dst, size_t n, const AVFrame *f, const AVRational &tb)
 }
 
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+// 按预览长边上限 max_w 计算 Rust 预缩放目标尺寸（不放大：仅当半尺寸仍大于 max_w 时才缩放）。
+// 将 12MP 半尺寸 2048x1536 直接在线性域降到 960x720 再过 65³ 3D LUT，LUT 查表量降为 1/4.5。
+void compute_preview_target_dims(uint32_t raw_w, uint32_t raw_h, int max_w,
+                                 uint32_t &out_w, uint32_t &out_h)
+{
+    out_w = 0;
+    out_h = 0;
+    if (max_w <= 0 || raw_w < 4 || raw_h < 4) return;
+    const int dec_w = (int)(raw_w / 2 > 2 ? raw_w / 2 : 2);
+    const int dec_h = (int)(raw_h / 2 > 2 ? raw_h / 2 : 2);
+    if (dec_w <= max_w && dec_h <= max_w) return;
+    int dw = dec_w;
+    int dh = dec_h;
+    if (dw >= dh) {
+        dw = max_w;
+        dh = (int)((int64_t)dec_h * max_w / dec_w);
+    } else {
+        dh = max_w;
+        dw = (int)((int64_t)dec_w * max_w / dec_h);
+    }
+    if (dw > 3) dw &= ~1;
+    if (dh > 3) dh &= ~1;
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+    out_w = (uint32_t)dw;
+    out_h = (uint32_t)dh;
+}
+
 // 创建单帧预览用 Rust NEON 会话：当用户启用 .cube 3D LUT 时直接在 Rust NEON
 // 内融合执行（与转码主路径同源、零色差、免去单线程 FFmpeg CPU lut3d）；
 // 若遇到非 .cube（如 .3dl）或特殊 LUT 则自动退回无 LUT 会话，交由 FFmpeg lut3d 兜底。
 PrfRsSession *create_preview_rust_session(int dng_quality, int dng_color,
                                           int clean_dng_map, bool disable_lens_shading,
+                                          uint32_t out_w, uint32_t out_h,
                                           bool use_lut, const char *lut_path, double intensity,
                                           bool &sess_has_lut,
                                           char *err_buf, size_t err_cap)
 {
     sess_has_lut = false;
     PrfRsConfig rcfg{};
-    rcfg.out_w = 0;
-    rcfg.out_h = 0;
+    rcfg.out_w = out_w;
+    rcfg.out_h = out_h;
     rcfg.prores_profile = PRF_RS_PRORES_HQ;
     rcfg.dng_quality = dng_quality;
     rcfg.dng_color = dng_color;
@@ -264,9 +293,12 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
             goto cleanup;
         }
 
+        uint32_t rs_out_w = 0, rs_out_h = 0;
+        compute_preview_target_dims(info.width, info.height, max_w, rs_out_w, rs_out_h);
         bool sess_has_lut = false;
         mg.sess = create_preview_rust_session(
             dng_quality, dng_color, clean_dng_map, disable_lens_shading,
+            rs_out_w, rs_out_h,
             use_lut, lut_path, intensity, sess_has_lut, merr, sizeof(merr));
         if (!mg.sess) {
             av_log(nullptr, AV_LOG_WARNING, "preview: mcraw session 创建失败:%s\n",
@@ -306,8 +338,12 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
                        i + 1, merr);
                 continue;
             }
-            const int pw = (int)(pmeta.raw_w / 2 > 2 ? pmeta.raw_w / 2 : 2);
-            const int ph = (int)(pmeta.raw_h / 2 > 2 ? pmeta.raw_h / 2 : 2);
+            const int pw = (rs_out_w > 0 && rs_out_h > 0)
+                               ? (int)rs_out_w
+                               : (int)(pmeta.raw_w / 2 > 2 ? pmeta.raw_w / 2 : 2);
+            const int ph = (rs_out_w > 0 && rs_out_h > 0)
+                               ? (int)rs_out_h
+                               : (int)(pmeta.raw_h / 2 > 2 ? pmeta.raw_h / 2 : 2);
             av_frame_unref(cand);
             cand->format = AV_PIX_FMT_GBRP16LE;
             cand->width = pw;
@@ -382,16 +418,8 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
             }
         } dng_rs;
         bool dng_rs_has_lut = false;
+        uint32_t rs_out_w = 0, rs_out_h = 0;
         char rerr[256] = {0};
-        dng_rs.sess = create_preview_rust_session(
-            dng_quality, dng_color, clean_dng_map, false /* disable_lens_shading */,
-            use_lut, lut_path, intensity, dng_rs_has_lut, rerr, sizeof(rerr));
-        if (!dng_rs.sess) {
-            av_log(nullptr, AV_LOG_ERROR,
-                   "preview: zip Rust session 创建失败:%s\n",
-                   rerr[0] ? rerr : "init failed");
-            goto cleanup;
-        }
 
         int w = 0, h = 0;
         bool got = false;
@@ -402,18 +430,35 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
                        derr.c_str());
                 continue;
             }
-            PrfRsFrameMeta pmeta{};
+            uint32_t hdr_w = 0, hdr_h = 0;
             rerr[0] = '\0';
-            const int32_t prc = prf_rs_probe_dng(
-                dng_rs.sess, buf.data(), buf.size(), &pmeta, rerr, sizeof(rerr));
-            if (prc != PRF_RS_OK) {
+            const int32_t hrc = prf_rs_probe_dng_header(
+                buf.data(), buf.size(), &hdr_w, &hdr_h, rerr, sizeof(rerr));
+            if (hrc != PRF_RS_OK) {
                 av_log(nullptr, AV_LOG_WARNING,
                        "preview: zip 第 %zu 帧 Rust 探测失败(rc=%d: %s)\n",
-                       i + 1, prc, rerr[0] ? rerr : "unsupported/invalid");
+                       i + 1, hrc, rerr[0] ? rerr : "unsupported/invalid");
                 continue;
             }
-            const int pw = (int)(pmeta.raw_w / 2 > 2 ? pmeta.raw_w / 2 : 2);
-            const int ph = (int)(pmeta.raw_h / 2 > 2 ? pmeta.raw_h / 2 : 2);
+            if (!dng_rs.sess) {
+                compute_preview_target_dims(hdr_w, hdr_h, max_w, rs_out_w, rs_out_h);
+                dng_rs.sess = create_preview_rust_session(
+                    dng_quality, dng_color, clean_dng_map, false /* disable_lens_shading */,
+                    rs_out_w, rs_out_h,
+                    use_lut, lut_path, intensity, dng_rs_has_lut, rerr, sizeof(rerr));
+                if (!dng_rs.sess) {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "preview: zip Rust session 创建失败:%s\n",
+                           rerr[0] ? rerr : "init failed");
+                    goto cleanup;
+                }
+            }
+            const int pw = (rs_out_w > 0 && rs_out_h > 0)
+                               ? (int)rs_out_w
+                               : (int)(hdr_w / 2 > 2 ? hdr_w / 2 : 2);
+            const int ph = (rs_out_w > 0 && rs_out_h > 0)
+                               ? (int)rs_out_h
+                               : (int)(hdr_h / 2 > 2 ? hdr_h / 2 : 2);
             av_frame_unref(cand);
             cand->format = AV_PIX_FMT_GBRP16LE;
             cand->width = pw;
@@ -472,9 +517,14 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         dec = avcodec_alloc_context3(codec);
         if (!dec) goto cleanup;
         if (avcodec_parameters_to_context(dec, vst->codecpar) < 0) goto cleanup;
-        // 预览只解一两帧,单线程即可(帧线程反而多一帧延迟)。
-        // 注意 FFmpeg 语义:thread_count == 0 是「自动(可能多线程)」,1 才是真正的单线程。
-        dec->thread_count = 1;
+        // 预览只解一两帧:帧级线程(FF_THREAD_FRAME)会引入额外帧延迟,但对支持帧内 slice
+        // 并行的解码器(如 ProRes 4K)开启 FF_THREAD_SLICE 是零延迟的,可显著压缩首帧解码耗时。
+        if ((codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) != 0) {
+            dec->thread_type = FF_THREAD_SLICE;
+            dec->thread_count = 4;
+        } else {
+            dec->thread_count = 1;
+        }
         if (avcodec_open2(dec, codec, nullptr) < 0) goto cleanup;
 
         recv = av_frame_alloc();
@@ -659,9 +709,14 @@ zip_ready:
         }
 
         {
-            char tail[128];
+            // 显式要求 BT.601 full-range + yuv420p:
+            //  1) 修正 BT.2020nc (如 Apple Log ProRes MOV) 预览时 swscale 默认保留 bt2020nc
+            //     矩阵导致后续 Rust LUT (BT.601) 与 Android BitmapFactory (BT.601 JFIF) 偏色；
+            //  2) 消除 deprecated pixel format (yuvj420p) 的 swscaler 刷屏告警。
+            char tail[160];
             std::snprintf(tail, sizeof(tail),
-                          "scale=%d:%d:flags=lanczos,format=yuvj420p", dw, dh);
+                          "scale=%d:%d:flags=lanczos:out_color_matrix=bt601:out_range=full,format=yuv420p",
+                          dw, dh);
             descr += tail;
         }
         descr += "[out]";
@@ -743,7 +798,9 @@ zip_ready:
         if (!enc) goto cleanup;
         enc->width = filt->width;
         enc->height = filt->height;
-        enc->pix_fmt = AV_PIX_FMT_YUVJ420P;         // 8 位 full-range,JPEG 语义正确
+        enc->pix_fmt = AV_PIX_FMT_YUV420P;           // 配合 color_range=JPEG + UNOFFICIAL,无弃用告警
+        enc->color_range = AVCOL_RANGE_JPEG;
+        enc->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
         enc->time_base = AVRational{ 1, 25 };
         enc->framerate = AVRational{ 25, 1 };
         enc->gop_size = 12;                          // 已 intra only,仅避免 init 改写 gop
@@ -763,6 +820,7 @@ zip_ready:
         if (!out_pb) { av_freep(&out_buf); out_buf = nullptr; goto cleanup; }
 
         filt->pts = 0;                               // mjpeg 不参与 GOP 时间,给个合法值
+        filt->color_range = AVCOL_RANGE_JPEG;
         filt->quality = enc->global_quality;
         const int sfr = avcodec_send_frame(enc, filt);
         if (sfr < 0 && sfr != AVERROR(EAGAIN)) goto cleanup;

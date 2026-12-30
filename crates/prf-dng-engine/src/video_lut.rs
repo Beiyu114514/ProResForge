@@ -162,7 +162,7 @@ impl YuvCoeffs {
 pub struct VideoLutSession {
     lut: Arc<CubeLut3D>,
     intensity: f32,
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 impl VideoLutSession {
@@ -172,13 +172,18 @@ impl VideoLutSession {
     }
 
     pub fn new(lut: Arc<CubeLut3D>, intensity: f32, threads: usize) -> Result<Self> {
-        let mut builder = rayon::ThreadPoolBuilder::new();
-        if threads > 0 {
-            builder = builder.num_threads(threads.min(32));
-        }
-        let pool = builder
-            .build()
-            .map_err(|e| EngineError::nomem(format!("Failed to build LUT rayon pool: {e}")))?;
+        let pool = if threads == 0 {
+            crate::pipeline::shared_default_pool()?
+        } else {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads.min(32))
+                    .build()
+                    .map_err(|e| {
+                        EngineError::nomem(format!("Failed to build LUT rayon pool: {e}"))
+                    })?,
+            )
+        };
         Ok(Self {
             lut,
             intensity: intensity.clamp(0.0, 1.0),
