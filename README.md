@@ -107,7 +107,7 @@ zlib;`LIBRAW_JPEG=1` 才另编 libjpeg-turbo,默认关),按 ABI 装到
                                          # 产物 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Release 需自行配签名;当前 `versionName 1.1.0-beta.5`,未开混淆(proguard-rules.pro 只保 JNI 类)。
+Release 需自行配签名;当前 `versionName 1.1.0-beta.6`,未开混淆(proguard-rules.pro 只保 JNI 类)。
 ABI 同时打进 `arm64-v8a + armeabi-v7a`;单 ABI 瘦身见 `app/build.gradle.kts` 中的
 `defaultConfig.ndk.abiFilters`。
 
