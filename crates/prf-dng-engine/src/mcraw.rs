@@ -437,7 +437,7 @@ impl McrawReader {
                         let table_end = pos
                             .checked_add(16)
                             .and_then(|v| v.checked_add(byte_len as u64));
-                        if table_end.map_or(false, |end| end <= self.file_len) {
+                        if table_end.is_some_and(|end| end <= self.file_len) {
                             let mut raw = vec![0u8; byte_len];
                             self.read_exact_at(pos + 16, &mut raw)?;
                             let mut aoffs = Vec::with_capacity(num_audio as usize);
@@ -608,7 +608,9 @@ impl McrawReader {
         }
         let raw_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
         if raw_len > MAX_FRAME_BYTES {
-            return Err(EngineError::invalid("mcraw frame blob payload exceeds limit"));
+            return Err(EngineError::invalid(
+                "mcraw frame blob payload exceeds limit",
+            ));
         }
         let raw_end = 4usize
             .checked_add(raw_len)
@@ -710,7 +712,10 @@ impl McrawReader {
             // Optional trailing AUDIO_DATA_METADATA item carrying exact nanosecond start timestamp.
             if i == 0 {
                 if let Some(meta_off) = audio_data_off.checked_add(asize as u64) {
-                    if meta_off.checked_add(16).map_or(false, |end| end <= self.file_len) {
+                    if meta_off
+                        .checked_add(16)
+                        .is_some_and(|end| end <= self.file_len)
+                    {
                         if let Ok((mtype, msize)) = self.read_item_header(meta_off) {
                             if mtype == TYPE_AUDIO_DATA_METADATA && msize >= 8 {
                                 let mut ts_buf = [0u8; 8];

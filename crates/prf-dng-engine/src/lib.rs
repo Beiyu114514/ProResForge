@@ -1792,7 +1792,8 @@ mod tests {
         assert!(CubeLut3D::parse(dup).is_err());
 
         // Extra rows beyond N^3 must be rejected.
-        let extra = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n0 0 0\n";
+        let extra =
+            "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n0 0 0\n";
         assert!(CubeLut3D::parse(extra).is_err());
     }
 
@@ -1837,16 +1838,16 @@ mod tests {
         buf.extend_from_slice(&42u16.to_le_bytes());
         buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
         let entries: &[(u16, u16, u32, u32)] = &[
-            (256, 4, 1, 16),          // ImageWidth
-            (257, 4, 1, 16),          // ImageLength
-            (258, 3, 1, 16),          // BitsPerSample
-            (259, 3, 1, 1),           // Compression = Uncompressed
-            (262, 3, 1, 32803),       // Photometric = CFA
-            (277, 3, 1, 1),           // SamplesPerPixel
-            (322, 4, 1, u32::MAX),    // TileWidth = 0xFFFF_FFFF (malicious!)
-            (323, 4, 1, 16),          // TileLength
-            (324, 4, 1, 200),         // TileOffsets
-            (325, 4, 1, 32),          // TileByteCounts
+            (256, 4, 1, 16),            // ImageWidth
+            (257, 4, 1, 16),            // ImageLength
+            (258, 3, 1, 16),            // BitsPerSample
+            (259, 3, 1, 1),             // Compression = Uncompressed
+            (262, 3, 1, 32803),         // Photometric = CFA
+            (277, 3, 1, 1),             // SamplesPerPixel
+            (322, 4, 1, u32::MAX),      // TileWidth = 0xFFFF_FFFF (malicious!)
+            (323, 4, 1, 16),            // TileLength
+            (324, 4, 1, 200),           // TileOffsets
+            (325, 4, 1, 32),            // TileByteCounts
             (33422, 1, 4, 0x0201_0100), // CFAPattern RGGB inline
         ];
         buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
@@ -1883,9 +1884,7 @@ mod tests {
     #[test]
     fn fine_demosaic_reduces_edge_zipper_and_differs_from_balanced_across_all_cfa() {
         use crate::color::FrameColorParams;
-        use crate::demosaic::{
-            demosaic_row_fine, demosaic_row_malvar, normalize_bayer_row_padded,
-        };
+        use crate::demosaic::{demosaic_row_fine, demosaic_row_malvar, normalize_bayer_row_padded};
         use crate::tiff_dng::CfaPattern;
 
         let w = 64usize;
@@ -1923,16 +1922,25 @@ mod tests {
             let mut out = vec![[0.0f32; 3]; w];
             for y in 4..h - 4 {
                 for (k, buf) in rows.iter_mut().enumerate() {
-                    normalize_bayer_row_padded(&bayer, w, h, y as isize + k as isize - 2, &color, buf);
+                    normalize_bayer_row_padded(
+                        &bayer,
+                        w,
+                        h,
+                        y as isize + k as isize - 2,
+                        &color,
+                        buf,
+                    );
                 }
-                demosaic_row_fine(&rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, cfa, &mut out);
-                for x in 4..w - 4 {
+                demosaic_row_fine(
+                    &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, cfa, &mut out,
+                );
+                for (x, px) in out.iter().enumerate().take(w - 4).skip(4) {
                     for ch in 0..3 {
                         assert!(
-                            (out[x][ch] - target[ch]).abs() < 1e-3,
+                            (px[ch] - target[ch]).abs() < 1e-3,
                             "CFA {:?} ({x},{y}) ch={ch}: got {} expect {}",
                             cfa,
-                            out[x][ch],
+                            px[ch],
                             target[ch]
                         );
                     }
@@ -1977,13 +1985,36 @@ mod tests {
                 continue;
             }
             for (k, buf) in rows.iter_mut().enumerate() {
-                normalize_bayer_row_padded(&edge_bayer, w, h, y as isize + k as isize - 2, &color, buf);
+                normalize_bayer_row_padded(
+                    &edge_bayer,
+                    w,
+                    h,
+                    y as isize + k as isize - 2,
+                    &color,
+                    buf,
+                );
             }
             demosaic_row_malvar(
-                &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, CfaPattern::RGGB, &mut out_bal,
+                &rows[0],
+                &rows[1],
+                &rows[2],
+                &rows[3],
+                &rows[4],
+                w,
+                y,
+                CfaPattern::RGGB,
+                &mut out_bal,
             );
             demosaic_row_fine(
-                &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, CfaPattern::RGGB, &mut out_fine,
+                &rows[0],
+                &rows[1],
+                &rows[2],
+                &rows[3],
+                &rows[4],
+                w,
+                y,
+                CfaPattern::RGGB,
+                &mut out_fine,
             );
             for x in 4..w - 4 {
                 let t = truth[y * w + x] as f64;
@@ -1995,9 +2026,11 @@ mod tests {
                 }
                 // False color on neutral edge = |R - G| + |B - G|
                 chroma_err_bal += ((out_bal[x][0] - out_bal[x][1]).abs()
-                    + (out_bal[x][2] - out_bal[x][1]).abs()) as f64;
+                    + (out_bal[x][2] - out_bal[x][1]).abs())
+                    as f64;
                 chroma_err_fine += ((out_fine[x][0] - out_fine[x][1]).abs()
-                    + (out_fine[x][2] - out_fine[x][1]).abs()) as f64;
+                    + (out_fine[x][2] - out_fine[x][1]).abs())
+                    as f64;
                 count += 1;
             }
         }
@@ -2036,7 +2069,10 @@ mod tests {
         };
         let pkt_bal = mk(DngQuality::Balanced);
         let pkt_fine = mk(DngQuality::Fine);
-        assert_ne!(pkt_bal, pkt_fine, "dngq=2 (Fine) must differ from dngq=1 (Balanced)");
+        assert_ne!(
+            pkt_bal, pkt_fine,
+            "dngq=2 (Fine) must differ from dngq=1 (Balanced)"
+        );
 
         // 4. prf_rs_version returns valid UTF-8 C string without c"" MSRV bump.
         let ver = unsafe { std::ffi::CStr::from_ptr(ffi::prf_rs_version()) }

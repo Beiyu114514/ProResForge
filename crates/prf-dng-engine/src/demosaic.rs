@@ -931,7 +931,12 @@ pub fn demosaic_row_fine(
 
             let grad_nwse = (diag_tl - diag_br).abs() + (g_tl - g_br).abs();
             let grad_nesw = (diag_tr - diag_bl).abs() + (g_tr - g_bl).abs();
-            let opp_diff = dir_blend(0.5 * (d_tl + d_br), 0.5 * (d_tr + d_bl), grad_nwse, grad_nesw);
+            let opp_diff = dir_blend(
+                0.5 * (d_tl + d_br),
+                0.5 * (d_tr + d_bl),
+                grad_nwse,
+                grad_nesw,
+            );
             let opp = (g + opp_diff).clamp(0.0, 1.0);
 
             *slot = if row_is_red { [c, g, opp] } else { [opp, g, c] };
