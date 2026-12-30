@@ -1037,3 +1037,142 @@ fn high_entropy_4k_textured_dng_decodes_cleanly_and_handles_slice_budget() {
         last_len as f64 / (1024.0 * 1024.0),
     );
 }
+
+#[test]
+fn ffi_decode_dng_yuv_all_four_formats_and_non_mb_aligned_dims() {
+    use prf_dng_engine::ffi::{
+        prf_rs_decode_dng_yuv, prf_rs_session_create, prf_rs_session_destroy, PrfRsConfig,
+        PrfRsFrameMeta,
+    };
+
+    // 132x98 non-MB-aligned DNG filled with 18% linear gray -> Apple Log anchor:
+    // 10-bit limited Y = 64 + 876 * (31999/65535) = 491.7; 8-bit limited Y = 123; neutral U/V = 512 / 128!
+    let (w, h) = (132usize, 98usize);
+    let gray18 = (64.0f64 + 0.18 * (16383.0 - 64.0)).round() as u16;
+    let mut bayer = vec![gray18; w * h];
+    // Put corner at 16383 so adjust_maximum does not alter the 18% gray anchor.
+    bayer[0] = 16383;
+    let dng = make_synthetic_ljpeg_dng(w, h, &bayer);
+
+    let cfg = PrfRsConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: 3,
+        dng_quality: 1,
+        dng_color: 0,
+        dng_map: 1, // Apple Log
+        lut_path: std::ptr::null(),
+        lut_intensity: 0.0,
+        threads: 4,
+    };
+    let mut err = [0 as std::os::raw::c_char; 256];
+    let sess = unsafe { prf_rs_session_create(&cfg, err.as_mut_ptr(), err.len()) };
+    assert!(!sess.is_null(), "session create failed");
+
+    // 1) YUV420P (with padded strides simulating 32-byte aligned AVFrame linesizes)
+    let (sy, su, sv) = (160usize, 96usize, 96usize);
+    let (mut y8, mut u8p, mut v8p) = (
+        vec![0u8; h * sy],
+        vec![0u8; (h / 2) * su],
+        vec![0u8; (h / 2) * sv],
+    );
+    let mut meta = PrfRsFrameMeta {
+        raw_w: 0,
+        raw_h: 0,
+        out_w: 0,
+        out_h: 0,
+        fourcc: [0; 4],
+        color_primaries: 0,
+        color_trc: 0,
+        color_space: 0,
+    };
+    let rc = unsafe {
+        prf_rs_decode_dng_yuv(
+            sess,
+            dng.as_ptr(),
+            dng.len(),
+            0, // YUV420P
+            y8.as_mut_ptr(),
+            sy,
+            u8p.as_mut_ptr(),
+            su,
+            v8p.as_mut_ptr(),
+            sv,
+            &mut meta,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(rc, 0, "YUV420P decode failed");
+    assert_eq!((meta.out_w as usize, meta.out_h as usize), (w, h));
+    let cy = y8[48 * sy + 64] as i32;
+    let cu = u8p[24 * su + 32] as i32;
+    let cv = v8p[24 * sv + 32] as i32;
+    assert!(
+        (cy - 123).abs() <= 1 && (cu - 128).abs() <= 1 && (cv - 128).abs() <= 1,
+        "YUV420P 18% Apple Log anchor mismatch: Y={cy} U={cu} V={cv}"
+    );
+
+    // 2) NV12 (dst_v = NULL, interleaved UV)
+    let mut nv_y = vec![0u8; h * sy];
+    let mut nv_uv = vec![0u8; (h / 2) * sy];
+    let rc_nv = unsafe {
+        prf_rs_decode_dng_yuv(
+            sess,
+            dng.as_ptr(),
+            dng.len(),
+            1, // NV12
+            nv_y.as_mut_ptr(),
+            sy,
+            nv_uv.as_mut_ptr(),
+            sy,
+            std::ptr::null_mut(),
+            0,
+            &mut meta,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(rc_nv, 0, "NV12 decode failed");
+    assert_eq!(nv_y[48 * sy + 64], y8[48 * sy + 64]);
+    assert_eq!(nv_uv[24 * sy + 64], u8p[24 * su + 32]);
+    assert_eq!(nv_uv[24 * sy + 65], v8p[24 * sv + 32]);
+
+    // 3) YUV420P10LE & 4) YUV422P10LE
+    let (sy10, sc10) = (288usize, 160usize);
+    for (fmt_code, ch) in [(2i32, h / 2), (3i32, h)] {
+        let mut y10 = vec![0u8; h * sy10];
+        let mut u10 = vec![0u8; ch * sc10];
+        let mut v10 = vec![0u8; ch * sc10];
+        let r = unsafe {
+            prf_rs_decode_dng_yuv(
+                sess,
+                dng.as_ptr(),
+                dng.len(),
+                fmt_code,
+                y10.as_mut_ptr(),
+                sy10,
+                u10.as_mut_ptr(),
+                sc10,
+                v10.as_mut_ptr(),
+                sc10,
+                &mut meta,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(r, 0, "10-bit fmt={fmt_code} decode failed");
+        let py = u16::from_le_bytes([y10[48 * sy10 + 64 * 2], y10[48 * sy10 + 64 * 2 + 1]]) as i32;
+        let cy_row = if fmt_code == 2 { 24 } else { 48 };
+        let pu = u16::from_le_bytes([u10[cy_row * sc10 + 32 * 2], u10[cy_row * sc10 + 32 * 2 + 1]])
+            as i32;
+        let pv = u16::from_le_bytes([v10[cy_row * sc10 + 32 * 2], v10[cy_row * sc10 + 32 * 2 + 1]])
+            as i32;
+        assert!(
+            (py - 492).abs() <= 2 && (pu - 512).abs() <= 2 && (pv - 512).abs() <= 2,
+            "10-bit fmt={fmt_code} anchor mismatch: Y={py} U={pu} V={pv}"
+        );
+    }
+
+    unsafe { prf_rs_session_destroy(sess) };
+}

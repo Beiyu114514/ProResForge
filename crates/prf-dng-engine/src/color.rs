@@ -67,7 +67,14 @@ pub struct CubeLut3D {
     pub size: usize,
     pub domain_min: [f32; 3],
     pub domain_max: [f32; 3],
+    /// Precomputed `(size - 1) / (domain_max[c] - domain_min[c])` (eliminates per-pixel divisions).
+    inv_span: [f32; 3],
     pub entries: Vec<[f32; 3]>,
+    /// Compact 8-byte-aligned `[R16, G16, B16, 0]` table (33% smaller than `[f32; 3]` for L2/L3
+    /// cache residency on 65^3 Resolve LUTs, plus single-instruction `vld1_u16` NEON loads).
+    /// Populated whenever all LUT entries lie in `[0.0, 1.0]`.
+    #[cfg(target_arch = "aarch64")]
+    entries_u16: Option<Vec<[u16; 4]>>,
 }
 
 impl CubeLut3D {
@@ -157,11 +164,49 @@ impl CubeLut3D {
                 entries.len()
             )));
         }
+        let nm1 = (size - 1) as f32;
+        let inv_span = [
+            nm1 / (domain_max[0] - domain_min[0]).max(1e-6),
+            nm1 / (domain_max[1] - domain_min[1]).max(1e-6),
+            nm1 / (domain_max[2] - domain_min[2]).max(1e-6),
+        ];
+        #[cfg(target_arch = "aarch64")]
+        let entries_u16 = {
+            let all_unit = entries.iter().all(|e| {
+                e[0] >= 0.0
+                    && e[0] <= 1.0
+                    && e[1] >= 0.0
+                    && e[1] <= 1.0
+                    && e[2] >= 0.0
+                    && e[2] <= 1.0
+            });
+            if all_unit {
+                Some(
+                    entries
+                        .iter()
+                        .map(|e| {
+                            [
+                                (e[0] * 65535.0 + 0.5) as u16,
+                                (e[1] * 65535.0 + 0.5) as u16,
+                                (e[2] * 65535.0 + 0.5) as u16,
+                                0u16,
+                            ]
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
             size,
             domain_min,
             domain_max,
+            inv_span,
             entries,
+            #[cfg(target_arch = "aarch64")]
+            entries_u16,
         })
     }
 
@@ -172,21 +217,13 @@ impl CubeLut3D {
         let nm1 = (n - 1) as f32;
         let nm2 = n - 2;
 
-        let sx = (self.domain_max[0] - self.domain_min[0]).max(1e-6);
-        let sy = (self.domain_max[1] - self.domain_min[1]).max(1e-6);
-        let sz = (self.domain_max[2] - self.domain_min[2]).max(1e-6);
+        let fx = ((rgb[0] - self.domain_min[0]) * self.inv_span[0]).clamp(0.0, nm1);
+        let fy = ((rgb[1] - self.domain_min[1]) * self.inv_span[1]).clamp(0.0, nm1);
+        let fz = ((rgb[2] - self.domain_min[2]) * self.inv_span[2]).clamp(0.0, nm1);
 
-        let nx = ((rgb[0] - self.domain_min[0]) / sx).clamp(0.0, 1.0);
-        let ny = ((rgb[1] - self.domain_min[1]) / sy).clamp(0.0, 1.0);
-        let nz = ((rgb[2] - self.domain_min[2]) / sz).clamp(0.0, 1.0);
-
-        let fx = nx * nm1;
-        let fy = ny * nm1;
-        let fz = nz * nm1;
-
-        let ix = (fx.floor() as usize).min(nm2);
-        let iy = (fy.floor() as usize).min(nm2);
-        let iz = (fz.floor() as usize).min(nm2);
+        let ix = (fx as usize).min(nm2);
+        let iy = (fy as usize).min(nm2);
+        let iz = (fz as usize).min(nm2);
 
         let fr = fx - (ix as f32);
         let fg = fy - (iy as f32);
@@ -221,6 +258,184 @@ impl CubeLut3D {
             c000[1] + w1 * (c1[1] - c000[1]) + w2 * (c2[1] - c1[1]) + w3 * (c111[1] - c2[1]),
             c000[2] + w1 * (c1[2] - c000[2]) + w2 * (c2[2] - c1[2]) + w3 * (c111[2] - c2[2]),
         ]
+    }
+
+    /// AArch64 NEON 4-pixel tetrahedral interpolation + intensity blend using compact `[u16; 4]`
+    /// entries (`vld1_u16` single-instruction vertex loads + 3-channel SIMD `vfmaq_f32` +
+    /// register-only 4x4 transpose, zero stack store-forwarding stalls).
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn eval_tetrahedral_4_neon(
+        &self,
+        r: std::arch::aarch64::float32x4_t,
+        g: std::arch::aarch64::float32x4_t,
+        b: std::arch::aarch64::float32x4_t,
+        lut_intensity: f32,
+    ) -> (
+        std::arch::aarch64::float32x4_t,
+        std::arch::aarch64::float32x4_t,
+        std::arch::aarch64::float32x4_t,
+    ) {
+        use std::arch::aarch64::*;
+
+        let Some(ref u16_tbl) = self.entries_u16 else {
+            // Fallback for out-of-[0, 1] exotic HDR LUTs.
+            let mut ra = [0.0f32; 4];
+            let mut ga = [0.0f32; 4];
+            let mut ba = [0.0f32; 4];
+            vst1q_f32(ra.as_mut_ptr(), r);
+            vst1q_f32(ga.as_mut_ptr(), g);
+            vst1q_f32(ba.as_mut_ptr(), b);
+            for i in 0..4 {
+                let graded = self.eval_tetrahedral([ra[i], ga[i], ba[i]]);
+                if lut_intensity >= 0.999 {
+                    ra[i] = graded[0].clamp(0.0, 1.0);
+                    ga[i] = graded[1].clamp(0.0, 1.0);
+                    ba[i] = graded[2].clamp(0.0, 1.0);
+                } else {
+                    ra[i] = (ra[i] + (graded[0] - ra[i]) * lut_intensity).clamp(0.0, 1.0);
+                    ga[i] = (ga[i] + (graded[1] - ga[i]) * lut_intensity).clamp(0.0, 1.0);
+                    ba[i] = (ba[i] + (graded[2] - ba[i]) * lut_intensity).clamp(0.0, 1.0);
+                }
+            }
+            return (
+                vld1q_f32(ra.as_ptr()),
+                vld1q_f32(ga.as_ptr()),
+                vld1q_f32(ba.as_ptr()),
+            );
+        };
+
+        let n = self.size;
+        let s1 = n;
+        let s2 = n * n;
+        let s_all = 1 + s1 + s2;
+        debug_assert_eq!(u16_tbl.len(), n * n * n);
+
+        let v_zero = vdupq_n_f32(0.0);
+        let v_one = vdupq_n_f32(1.0);
+        let v_nm1 = vdupq_n_f32((n - 1) as f32);
+        let v_nm2 = vdupq_n_u32((n - 2) as u32);
+        let v_inv65535 = vdupq_n_f32(1.0 / 65535.0);
+
+        // Compute normalized cube coordinates, integer lattice indices, and fractional weights for 4 pixels in parallel.
+        let fx = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(
+                    vsubq_f32(r, vdupq_n_f32(self.domain_min[0])),
+                    vdupq_n_f32(self.inv_span[0]),
+                ),
+                v_zero,
+            ),
+            v_nm1,
+        );
+        let fy = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(
+                    vsubq_f32(g, vdupq_n_f32(self.domain_min[1])),
+                    vdupq_n_f32(self.inv_span[1]),
+                ),
+                v_zero,
+            ),
+            v_nm1,
+        );
+        let fz = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(
+                    vsubq_f32(b, vdupq_n_f32(self.domain_min[2])),
+                    vdupq_n_f32(self.inv_span[2]),
+                ),
+                v_zero,
+            ),
+            v_nm1,
+        );
+
+        let ix = vminq_u32(vcvtq_u32_f32(fx), v_nm2);
+        let iy = vminq_u32(vcvtq_u32_f32(fy), v_nm2);
+        let iz = vminq_u32(vcvtq_u32_f32(fz), v_nm2);
+
+        let vfr = vsubq_f32(fx, vcvtq_f32_u32(ix));
+        let vfg = vsubq_f32(fy, vcvtq_f32_u32(iy));
+        let vfb = vsubq_f32(fz, vcvtq_f32_u32(iz));
+
+        let vbase = vmlaq_u32(
+            vmlaq_u32(ix, iy, vdupq_n_u32(s1 as u32)),
+            iz,
+            vdupq_n_u32(s2 as u32),
+        );
+
+        let mut base_a = [0u32; 4];
+        let mut fr_a = [0.0f32; 4];
+        let mut fg_a = [0.0f32; 4];
+        let mut fb_a = [0.0f32; 4];
+        vst1q_u32(base_a.as_mut_ptr(), vbase);
+        vst1q_f32(fr_a.as_mut_ptr(), vfr);
+        vst1q_f32(fg_a.as_mut_ptr(), vfg);
+        vst1q_f32(fb_a.as_mut_ptr(), vfb);
+
+        let ptr = u16_tbl.as_ptr() as *const u16;
+        let mut out_px = [v_zero; 4];
+
+        for k in 0..4 {
+            let base = base_a[k] as usize;
+            let fr = fr_a[k];
+            let fg = fg_a[k];
+            let fb = fb_a[k];
+
+            let (o1, o2, w1, w2, w3) = if fr >= fg {
+                if fg >= fb {
+                    (1, 1 + s1, fr, fg, fb)
+                } else if fr >= fb {
+                    (1, 1 + s2, fr, fb, fg)
+                } else {
+                    (s2, 1 + s2, fb, fr, fg)
+                }
+            } else if fb >= fg {
+                (s2, s1 + s2, fb, fg, fr)
+            } else if fb >= fr {
+                (s1, s1 + s2, fg, fb, fr)
+            } else {
+                (s1, 1 + s1, fg, fr, fb)
+            };
+
+            // SAFETY: ix, iy, iz <= n - 2 => base + 1 + s1 + s2 <= n^3 - 1 < u16_tbl.len().
+            let c000 = vcvtq_f32_u32(vmovl_u16(vld1_u16(ptr.add(base * 4))));
+            let c1 = vcvtq_f32_u32(vmovl_u16(vld1_u16(ptr.add((base + o1) * 4))));
+            let c2 = vcvtq_f32_u32(vmovl_u16(vld1_u16(ptr.add((base + o2) * 4))));
+            let c111 = vcvtq_f32_u32(vmovl_u16(vld1_u16(ptr.add((base + s_all) * 4))));
+
+            let interp = vfmaq_f32(
+                vfmaq_f32(
+                    vfmaq_f32(c000, vsubq_f32(c1, c000), vdupq_n_f32(w1)),
+                    vsubq_f32(c2, c1),
+                    vdupq_n_f32(w2),
+                ),
+                vsubq_f32(c111, c2),
+                vdupq_n_f32(w3),
+            );
+            out_px[k] = vmulq_f32(interp, v_inv65535);
+        }
+
+        // Register-only 4x4 transpose: AoS [r,g,b,0] x 4 -> SoA (r4, g4, b4).
+        let t0 = vtrn1q_f32(out_px[0], out_px[1]);
+        let t1 = vtrn2q_f32(out_px[0], out_px[1]);
+        let t2 = vtrn1q_f32(out_px[2], out_px[3]);
+        let t3 = vtrn2q_f32(out_px[2], out_px[3]);
+        let mut gr = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+        let mut gg = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+        let mut gb = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+
+        if lut_intensity < 0.999 {
+            let vi = vdupq_n_f32(lut_intensity);
+            gr = vfmaq_f32(r, vsubq_f32(gr, r), vi);
+            gg = vfmaq_f32(g, vsubq_f32(gg, g), vi);
+            gb = vfmaq_f32(b, vsubq_f32(gb, b), vi);
+        }
+        (
+            vminq_f32(vmaxq_f32(gr, v_zero), v_one),
+            vminq_f32(vmaxq_f32(gg, v_zero), v_one),
+            vminq_f32(vmaxq_f32(gb, v_zero), v_one),
+        )
     }
 }
 
@@ -656,35 +871,10 @@ impl FrameColorParams {
                 b1 = apple_log_4_neon(b1);
             }
 
-            // Optional .cube 3D LUT tetrahedral interpolation (blended back into NEON for YUV422).
+            // Optional .cube 3D LUT tetrahedral interpolation (compact u16x4 + register-only NEON!).
             if let Some(lut) = active_lut {
-                let mut ra = [0.0f32; 8];
-                let mut ga = [0.0f32; 8];
-                let mut ba = [0.0f32; 8];
-                vst1q_f32(ra.as_mut_ptr(), r0);
-                vst1q_f32(ra.as_mut_ptr().add(4), r1);
-                vst1q_f32(ga.as_mut_ptr(), g0);
-                vst1q_f32(ga.as_mut_ptr().add(4), g1);
-                vst1q_f32(ba.as_mut_ptr(), b0);
-                vst1q_f32(ba.as_mut_ptr().add(4), b1);
-                for i in 0..8 {
-                    let graded = lut.eval_tetrahedral([ra[i], ga[i], ba[i]]);
-                    if lut_intensity >= 0.999 {
-                        ra[i] = graded[0].clamp(0.0, 1.0);
-                        ga[i] = graded[1].clamp(0.0, 1.0);
-                        ba[i] = graded[2].clamp(0.0, 1.0);
-                    } else {
-                        ra[i] = (ra[i] + (graded[0] - ra[i]) * lut_intensity).clamp(0.0, 1.0);
-                        ga[i] = (ga[i] + (graded[1] - ga[i]) * lut_intensity).clamp(0.0, 1.0);
-                        ba[i] = (ba[i] + (graded[2] - ba[i]) * lut_intensity).clamp(0.0, 1.0);
-                    }
-                }
-                r0 = vld1q_f32(ra.as_ptr());
-                r1 = vld1q_f32(ra.as_ptr().add(4));
-                g0 = vld1q_f32(ga.as_ptr());
-                g1 = vld1q_f32(ga.as_ptr().add(4));
-                b0 = vld1q_f32(ba.as_ptr());
-                b1 = vld1q_f32(ba.as_ptr().add(4));
+                (r0, g0, b0) = lut.eval_tetrahedral_4_neon(r0, g0, b0, lut_intensity);
+                (r1, g1, b1) = lut.eval_tetrahedral_4_neon(r1, g1, b1, lut_intensity);
             }
 
             // 10-bit limited-range centered Y: clamp(64 + 876*yn, 64, 940) - 512 == clamp(876*yn - 448, -448, 428).

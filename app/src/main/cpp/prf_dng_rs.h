@@ -49,6 +49,13 @@ enum PrfRsDngMap {
     PRF_RS_DNGMAP_APPLE_LOG = 1,  // Rec.2020 线性 + Apple Log OETF + BT.2020nc
 };
 
+enum PrfRsPixFmt {
+    PRF_RS_PIXFMT_YUV420P     = 0,  // 8-bit 4:2:0 平面 (Y, U, V)
+    PRF_RS_PIXFMT_NV12        = 1,  // 8-bit 4:2:0 半平面 (Y, 交错 UV)
+    PRF_RS_PIXFMT_YUV420P10LE = 2,  // 10-bit LE 4:2:0 平面 (Y, U, V)
+    PRF_RS_PIXFMT_YUV422P10LE = 3,  // 10-bit LE 4:2:2 平面 (Y, U, V)
+};
+
 typedef struct PrfRsConfig {
     uint32_t out_w;           // 目标输出宽（偶数；0 = 按源尺寸）
     uint32_t out_h;           // 目标输出高（偶数；0 = 按源尺寸）
@@ -104,6 +111,21 @@ int32_t prf_rs_encode_dng(PrfRsSession *sess,
                           const uint8_t **out_ptr, size_t *out_len,
                           PrfRsFrameMeta *out_meta,
                           char *err_buf, size_t err_cap);
+
+/**
+ * 条带融合单帧解码直出 YUV：raw DNG 字节 → 调用方 AVFrame 平面缓冲
+ * （YUV420P / NV12 / YUV420P10LE / YUV422P10LE），直接喂给 H.265 / H.264 / VP9
+ * 硬编或软编，跳过 LibRaw、AVFilterGraph、CPU lut3d 与 libswscale。
+ * NV12 模式下 dst_v 可传 NULL、stride_v 可传 0。
+ */
+int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,
+                              const uint8_t *dng_bytes, size_t dng_len,
+                              int32_t pix_fmt,
+                              uint8_t *dst_y, size_t stride_y,
+                              uint8_t *dst_u, size_t stride_u,
+                              uint8_t *dst_v, size_t stride_v,
+                              PrfRsFrameMeta *out_meta,
+                              char *err_buf, size_t err_cap);
 
 /** 返回引擎版本与构建特性标识字符串（静态生命周期）。 */
 const char *prf_rs_version(void);

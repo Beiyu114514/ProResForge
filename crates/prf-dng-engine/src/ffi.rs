@@ -3,7 +3,7 @@
 use crate::color::{CubeLut3D, DngColorMode, DngMap};
 use crate::demosaic::DngQuality;
 use crate::error::EngineError;
-use crate::pipeline::{FrameMeta, PipelineConfig, StripFusedSession};
+use crate::pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
 use crate::prores::ProresProfile;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
@@ -276,6 +276,96 @@ pub unsafe extern "C" fn prf_rs_encode_dng(
         }
         Err(_) => {
             write_err(err_buf, err_cap, "panic in prf_rs_encode_dng");
+            2
+        }
+    }
+}
+
+/// Decode, demosaic, color-grade, resize, and pack one raw DNG frame directly into
+/// caller-owned YUV planes (`YUV420P` / `NV12` / `YUV420P10LE` / `YUV422P10LE`) for
+/// direct ingestion by MediaCodec / FFmpeg H.265, H.264, or VP9 encoders.
+///
+/// # Safety
+/// `sess` must be an exclusively borrowed live session pointer; `dng_bytes` must be valid
+/// for `dng_len` bytes; `dst_y`, `dst_u` (and `dst_v` for 3-plane formats) must point to
+/// writable plane buffers of at least `out_h * stride_y` and `chroma_h * stride_{u,v}` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
+    sess: *mut PrfRsSession,
+    dng_bytes: *const u8,
+    dng_len: usize,
+    pix_fmt: i32,
+    dst_y: *mut u8,
+    stride_y: usize,
+    dst_u: *mut u8,
+    stride_u: usize,
+    dst_v: *mut u8,
+    stride_v: usize,
+    out_meta: *mut PrfRsFrameMeta,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<FrameMeta> {
+        if sess.is_null()
+            || dng_bytes.is_null()
+            || dng_len == 0
+            || dst_y.is_null()
+            || dst_u.is_null()
+        {
+            return Err(EngineError::invalid(
+                "null/empty argument to prf_rs_decode_dng_yuv",
+            ));
+        }
+        let fmt = YuvPixFmt::from_i32(pix_fmt).ok_or_else(|| {
+            EngineError::unsupported(format!("Unsupported Rust YUV pix_fmt {pix_fmt}"))
+        })?;
+        let need_v = fmt != YuvPixFmt::Nv12;
+        if need_v && dst_v.is_null() {
+            return Err(EngineError::invalid("dst_v is null for 3-plane YUV format"));
+        }
+        let bytes = std::slice::from_raw_parts(dng_bytes, dng_len);
+        // Probe geometry first so we construct exact-sized safe slices for caller planes.
+        let probe = (*sess).inner.probe(bytes)?;
+        let out_h = probe.out_h as usize;
+        let ch = match fmt {
+            YuvPixFmt::Yuv422p10le => out_h,
+            _ => out_h / 2,
+        };
+        let y_len = out_h
+            .checked_mul(stride_y)
+            .ok_or_else(|| EngineError::invalid("Y plane byte size overflow"))?;
+        let u_len = ch
+            .checked_mul(stride_u)
+            .ok_or_else(|| EngineError::invalid("U plane byte size overflow"))?;
+        let y_slice = std::slice::from_raw_parts_mut(dst_y, y_len);
+        let u_slice = std::slice::from_raw_parts_mut(dst_u, u_len);
+        let mut empty_v: [u8; 0] = [];
+        let v_slice: &mut [u8] = if need_v {
+            let v_len = ch
+                .checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane byte size overflow"))?;
+            std::slice::from_raw_parts_mut(dst_v, v_len)
+        } else {
+            &mut empty_v
+        };
+        (*sess).inner.decode_dng_to_yuv(
+            bytes, fmt, y_slice, stride_y, u_slice, stride_u, v_slice, stride_v,
+        )
+    }));
+
+    match res {
+        Ok(Ok(meta)) => {
+            if !out_meta.is_null() {
+                *out_meta = meta.into();
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_decode_dng_yuv");
             2
         }
     }

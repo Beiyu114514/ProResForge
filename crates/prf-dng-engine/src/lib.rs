@@ -24,7 +24,7 @@ pub mod tiff_dng;
 pub use color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap};
 pub use demosaic::DngQuality;
 pub use error::{EngineError, Result};
-pub use pipeline::{FrameMeta, PipelineConfig, StripFusedSession};
+pub use pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
 pub use prores::ProresProfile;
 
 #[cfg(test)]
@@ -662,5 +662,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_65cube_lut_and_yuv_packers_match_scalar() {
+        use crate::color::{apple_log_lut16, CubeLut3D, FrameColorParams};
+        use crate::pipeline::{
+            pack_c420_f32_to_u8, pack_c420_f32_to_u8_scalar, pack_uv420_f32_to_nv12,
+            pack_uv420_f32_to_nv12_scalar, pack_y_f32_to_u8, pack_y_f32_to_u8_scalar,
+        };
+
+        // Synthetic non-linear 65^3 Resolve-sized .cube LUT exercising all 6 simplices & u16x4 NEON path.
+        let n = 65usize;
+        let mut text = format!("LUT_3D_SIZE {n}\n");
+        for b in 0..n {
+            let fb = b as f32 / (n - 1) as f32;
+            for g in 0..n {
+                let fg = g as f32 / (n - 1) as f32;
+                for r in 0..n {
+                    let fr = r as f32 / (n - 1) as f32;
+                    let or = (0.85 * fr + 0.10 * fg + 0.05 * fb * fb).clamp(0.0, 1.0);
+                    let og = (0.05 * fr + 0.88 * fg + 0.07 * fb).clamp(0.0, 1.0);
+                    let ob = (0.08 * fr * fr + 0.07 * fg + 0.85 * fb).clamp(0.0, 1.0);
+                    text.push_str(&format!("{or:.5} {og:.5} {ob:.5}\n"));
+                }
+            }
+        }
+        let lut65 = CubeLut3D::parse(&text).expect("parse 65^3 cube");
+
+        let color = FrameColorParams {
+            black: [0.0; 4],
+            scale: [1.0; 4],
+            cam_to_target: [
+                1.0879, 0.2093, -0.2972, -0.0145, 1.3030, -0.2885, 0.0840, -0.4731, 1.3891,
+            ],
+            yuv_kr_kg_kb: [0.2627, 0.6780, 0.0593],
+            apply_apple_log: true,
+        };
+
+        let w = 50usize; // 6x8 NEON chunks + 2-pixel scalar tail
+        let mut cam_rgb = vec![[0.0f32; 3]; w];
+        for (x, px) in cam_rgb.iter_mut().enumerate() {
+            px[0] = ((x * 37 + 5) % 101) as f32 / 100.0;
+            px[1] = ((x * 59 + 13) % 101) as f32 / 100.0;
+            px[2] = ((x * 83 + 29) % 101) as f32 / 100.0;
+        }
+
+        for &lint in &[0.65f32, 1.0f32] {
+            let (mut gy, mut gu, mut gv) = (vec![0.0f32; 64], vec![0.0f32; 32], vec![0.0f32; 32]);
+            let (mut ey, mut eu, mut ev) = (vec![0.0f32; 64], vec![0.0f32; 32], vec![0.0f32; 32]);
+            color.grade_and_pack_yuv_row(
+                &cam_rgb,
+                Some(apple_log_lut16()),
+                Some(&lut65),
+                lint,
+                &mut gy,
+                &mut gu,
+                &mut gv,
+            );
+            color.grade_and_pack_yuv_row_scalar(
+                &cam_rgb,
+                Some(apple_log_lut16()),
+                Some(&lut65),
+                lint,
+                &mut ey,
+                &mut eu,
+                &mut ev,
+            );
+            for x in 0..64 {
+                assert!(
+                    (gy[x] - ey[x]).abs() < 0.08,
+                    "65^3 LUT Y mismatch lint={lint} x={x}: {} vs {}",
+                    gy[x],
+                    ey[x]
+                );
+            }
+            for p in 0..32 {
+                assert!((gu[p] - eu[p]).abs() < 0.08);
+                assert!((gv[p] - ev[p]).abs() < 0.08);
+            }
+        }
+
+        let mut y_in = vec![0.0f32; 50];
+        let mut u0 = vec![0.0f32; 25];
+        let mut u1 = vec![0.0f32; 25];
+        let mut v0 = vec![0.0f32; 25];
+        let mut v1 = vec![0.0f32; 25];
+        for (i, s) in y_in.iter_mut().enumerate() {
+            *s = (i as f32 * 18.7) - 448.0;
+        }
+        for i in 0..25 {
+            u0[i] = (i as f32 * 31.3) - 400.0;
+            u1[i] = (i as f32 * 27.1) - 350.0;
+            v0[i] = 380.0 - (i as f32 * 29.5);
+            v1[i] = 320.0 - (i as f32 * 24.9);
+        }
+        let (mut gy8, mut ey8) = (vec![0u8; 50], vec![0u8; 50]);
+        pack_y_f32_to_u8(&y_in, &mut gy8, 50);
+        pack_y_f32_to_u8_scalar(&y_in, &mut ey8, 50);
+        assert_eq!(gy8, ey8, "pack_y_f32_to_u8 NEON mismatch");
+
+        let (mut gc8, mut ec8) = (vec![0u8; 25], vec![0u8; 25]);
+        pack_c420_f32_to_u8(&u0, &u1, &mut gc8, 25);
+        pack_c420_f32_to_u8_scalar(&u0, &u1, &mut ec8, 25);
+        assert_eq!(gc8, ec8, "pack_c420_f32_to_u8 NEON mismatch");
+
+        let (mut gnv, mut env) = (vec![0u8; 50], vec![0u8; 50]);
+        pack_uv420_f32_to_nv12(&u0, &u1, &v0, &v1, &mut gnv, 25);
+        pack_uv420_f32_to_nv12_scalar(&u0, &u1, &v0, &v1, &mut env, 25);
+        assert_eq!(gnv, env, "pack_uv420_f32_to_nv12 NEON mismatch");
     }
 }

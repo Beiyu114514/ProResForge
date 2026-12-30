@@ -979,10 +979,16 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   4K 峰值工作集约 40–50 MiB,由 `transcode.cpp` 直接把 `icpf` 帧写入既有 FFmpeg MOV muxer
   (完整复用 `audio.wav`、`+write_colr` 与单遍 `moov_size` faststart)。
 
-### 12.3 无损回退语义
-- 仅在 `src=dngzip` 且目标为 ProRes 422(`proxy`/`lt`/`standard`/`hq`,非 4444)时尝试启用。
-- `transcode.cpp` 在 `avformat_write_header` 之前对首帧执行完整 `prf_rs_encode_dng` 预检并
-  缓存首帧 `icpf` 包(`seed_rs_pkt`,主循环零重复编码):遇 LinearRaw、有损 JPEG、非 2×2 CFA、
-  不支持的 LUT 格式或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退既有 LibRaw + FFmpeg
-  `prores_ks` 管线(TIFF `Orientation` 对齐 `dngzip.cpp` 的 `LibRaw::imgdata.image` 原始方向语义,
+### 12.3 无损回退语义与 YUV 直出快路径
+- **ProRes 422 直出**(`use_rust_prores`):在 `src=dngzip` 且目标为 ProRes 422
+  (`proxy`/`lt`/`standard`/`hq`,非 4444)时,于 `avformat_write_header` 前对首帧执行完整
+  `prf_rs_encode_dng` 预检并缓存首帧 `icpf` 包(`seed_rs_pkt`,主循环零重复编码)。
+- **H.265 / H.264 / VP9 YUV 直出**(`use_rust_yuv`):在 `src=dngzip` 且编码器选定
+  `yuv420p` / `nv12` / `yuv420p10le` / `yuv422p10le` 时,经 `prf_rs_decode_dng_yuv` 将
+  同一套 Rust NEON 条带融合解包 + 去马赛克 + Apple Log + 紧凑 `u16x4` NEON `.cube` 3D LUT +
+  缩放后的结果直接写入可复用 `AVFrame` 平面喂给 MediaCodec / FFmpeg 编码器,跳过 LibRaw、
+  `AVFilterGraph`、`lut3d` 与 `libswscale`。
+- 遇 LinearRaw、有损 JPEG、非 2×2 CFA、不支持的 LUT 格式、不支持的像素格式(`yuv444p10le` 等)
+  或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退既有 LibRaw + FFmpeg 管线
+  (TIFF `Orientation` 对齐 `dngzip.cpp` 的 `LibRaw::imgdata.image` 原始方向语义,
   `3`/`6`/`8` 等 Android 手机传感器标记直接命中快路径)。

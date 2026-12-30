@@ -27,6 +27,30 @@ use crate::prores::{
 use crate::tiff_dng::{parse_dng, DngMetadata};
 use rayon::prelude::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvPixFmt {
+    /// 8-bit limited-range 4:2:0 planar (Y, U, V).
+    Yuv420p = 0,
+    /// 8-bit limited-range 4:2:0 semi-planar (Y, interleaved UV).
+    Nv12 = 1,
+    /// 10-bit little-endian limited-range 4:2:0 planar (Y, U, V).
+    Yuv420p10le = 2,
+    /// 10-bit little-endian limited-range 4:2:2 planar (Y, U, V).
+    Yuv422p10le = 3,
+}
+
+impl YuvPixFmt {
+    pub fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Yuv420p),
+            1 => Some(Self::Nv12),
+            2 => Some(Self::Yuv420p10le),
+            3 => Some(Self::Yuv422p10le),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
     pub out_w: u32,
@@ -231,207 +255,26 @@ impl StripFusedSession {
             row_outputs.par_iter_mut().enumerate().for_each_init(
                 || WorkerStripScratch::new(src_w, dec_w, out_w, y_stride, c_stride),
                 |ws, (mb_y, (sizes, bytes))| {
-                    let y_start = mb_y * 16;
-
-                    if !need_scale {
-                        // === 1:1 Zero-Intermediate Fast Path ===
-                        if half_size {
-                            for r in 0..16 {
-                                let dy = (y_start + r).min(dec_h - 1);
-                                demosaic_row_half_size(
-                                    bayer,
-                                    src_w,
-                                    src_h,
-                                    dy,
-                                    cfa,
-                                    &color_params,
-                                    &mut ws.rgb_row0,
-                                );
-                                color_params.grade_and_pack_yuv_row(
-                                    &ws.rgb_row0[..out_w],
-                                    apple_lut,
-                                    cube_lut,
-                                    lut_int,
-                                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
-                                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
-                                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
-                                );
-                            }
-                        } else {
-                            // Prime 5-row sliding Bayer window around `y_start`.
-                            for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
-                                normalize_bayer_row_padded(
-                                    bayer,
-                                    src_w,
-                                    src_h,
-                                    y_start as isize + k as isize - 2,
-                                    &color_params,
-                                    row_buf,
-                                );
-                            }
-                            let mut ring_head = 0usize;
-                            for r in 0..16 {
-                                let dy = y_start + r;
-                                if dy < dec_h {
-                                    let i0 = ring_head;
-                                    let i1 = (ring_head + 1) % 5;
-                                    let i2 = (ring_head + 2) % 5;
-                                    let i3 = (ring_head + 3) % 5;
-                                    let i4 = (ring_head + 4) % 5;
-                                    demosaic_row_malvar(
-                                        &ws.bayer_rows[i0],
-                                        &ws.bayer_rows[i1],
-                                        &ws.bayer_rows[i2],
-                                        &ws.bayer_rows[i3],
-                                        &ws.bayer_rows[i4],
-                                        src_w,
-                                        dy,
-                                        cfa,
-                                        &mut ws.rgb_row0,
-                                    );
-                                    color_params.grade_and_pack_yuv_row(
-                                        &ws.rgb_row0[..out_w],
-                                        apple_lut,
-                                        cube_lut,
-                                        lut_int,
-                                        &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
-                                        &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
-                                        &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
-                                    );
-                                    // Advance sliding window by 1 row for next iteration.
-                                    if r < 15 && dy + 1 < dec_h {
-                                        normalize_bayer_row_padded(
-                                            bayer,
-                                            src_w,
-                                            src_h,
-                                            (dy + 3) as isize,
-                                            &color_params,
-                                            &mut ws.bayer_rows[ring_head],
-                                        );
-                                        ring_head = (ring_head + 1) % 5;
-                                    }
-                                } else {
-                                    // Pad bottom partial MB row (e.g. 1080p) by replicating last valid row.
-                                    let prev_r = r.saturating_sub(1);
-                                    ws.y_strip.copy_within(
-                                        prev_r * y_stride..(prev_r + 1) * y_stride,
-                                        r * y_stride,
-                                    );
-                                    ws.u_strip.copy_within(
-                                        prev_r * c_stride..(prev_r + 1) * c_stride,
-                                        r * c_stride,
-                                    );
-                                    ws.v_strip.copy_within(
-                                        prev_r * c_stride..(prev_r + 1) * c_stride,
-                                        r * c_stride,
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        // === Strip-Fused Bilinear Resize Path (e.g. 4K -> 1080p / 720p) ===
-                        let scale_x = dec_w as f32 / out_w as f32;
-                        let scale_y = dec_h as f32 / out_h as f32;
-                        let mut cached_y0 = usize::MAX;
-                        let mut cached_y1 = usize::MAX;
-
-                        for r in 0..16 {
-                            let oy = y_start + r;
-                            if oy < out_h {
-                                let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5)
-                                    .clamp(0.0, (dec_h - 1) as f32);
-                                let sy0 = sy_f.floor() as usize;
-                                let sy1 = (sy0 + 1).min(dec_h - 1);
-                                let wy = sy_f - sy0 as f32;
-
-                                if sy0 != cached_y0 {
-                                    if sy0 == cached_y1 {
-                                        std::mem::swap(&mut ws.rgb_row0, &mut ws.rgb_row1);
-                                        cached_y0 = sy0;
-                                        cached_y1 = usize::MAX;
-                                    } else {
-                                        demosaic_any_row(
-                                            bayer,
-                                            src_w,
-                                            src_h,
-                                            sy0,
-                                            half_size,
-                                            cfa,
-                                            &color_params,
-                                            &mut ws.bayer_rows,
-                                            &mut ws.rgb_row0,
-                                        );
-                                        cached_y0 = sy0;
-                                    }
-                                }
-                                if sy1 != cached_y1 {
-                                    if sy1 == sy0 {
-                                        ws.rgb_row1.copy_from_slice(&ws.rgb_row0);
-                                    } else {
-                                        demosaic_any_row(
-                                            bayer,
-                                            src_w,
-                                            src_h,
-                                            sy1,
-                                            half_size,
-                                            cfa,
-                                            &color_params,
-                                            &mut ws.bayer_rows,
-                                            &mut ws.rgb_row1,
-                                        );
-                                    }
-                                    cached_y1 = sy1;
-                                }
-
-                                let one_m_wy = 1.0 - wy;
-                                for ox in 0..out_w {
-                                    let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5)
-                                        .clamp(0.0, (dec_w - 1) as f32);
-                                    let sx0 = sx_f.floor() as usize;
-                                    let sx1 = (sx0 + 1).min(dec_w - 1);
-                                    let wx = sx_f - sx0 as f32;
-                                    let one_m_wx = 1.0 - wx;
-                                    let p00 = ws.rgb_row0[sx0];
-                                    let p10 = ws.rgb_row0[sx1];
-                                    let p01 = ws.rgb_row1[sx0];
-                                    let p11 = ws.rgb_row1[sx1];
-                                    let w00 = one_m_wx * one_m_wy;
-                                    let w10 = wx * one_m_wy;
-                                    let w01 = one_m_wx * wy;
-                                    let w11 = wx * wy;
-                                    ws.rgb_scaled[ox] = [
-                                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
-                                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
-                                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
-                                    ];
-                                }
-
-                                color_params.grade_and_pack_yuv_row(
-                                    &ws.rgb_scaled[..out_w],
-                                    apple_lut,
-                                    cube_lut,
-                                    lut_int,
-                                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
-                                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
-                                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
-                                );
-                            } else {
-                                let prev_r = r.saturating_sub(1);
-                                ws.y_strip.copy_within(
-                                    prev_r * y_stride..(prev_r + 1) * y_stride,
-                                    r * y_stride,
-                                );
-                                ws.u_strip.copy_within(
-                                    prev_r * c_stride..(prev_r + 1) * c_stride,
-                                    r * c_stride,
-                                );
-                                ws.v_strip.copy_within(
-                                    prev_r * c_stride..(prev_r + 1) * c_stride,
-                                    r * c_stride,
-                                );
-                            }
-                        }
-                    }
+                    fill_yuv_strip(
+                        bayer,
+                        src_w,
+                        src_h,
+                        dec_w,
+                        dec_h,
+                        out_w,
+                        out_h,
+                        y_stride,
+                        c_stride,
+                        mb_y * 16,
+                        need_scale,
+                        half_size,
+                        cfa,
+                        &color_params,
+                        apple_lut,
+                        cube_lut,
+                        lut_int,
+                        ws,
+                    );
 
                     // Encode all slices in this 16-row macroblock strip right while in L2 cache!
                     sizes.clear();
@@ -483,6 +326,952 @@ impl StripFusedSession {
             color: color_tags,
         };
         Ok((self.out_buf.as_slice(), fmeta))
+    }
+
+    /// Decode, demosaic, color-grade (3x3 ColorMatrix + optional Apple Log + optional `.cube` LUT),
+    /// resize, and pack one raw DNG frame **directly** into caller-owned YUV planes (`AVFrame`),
+    /// bypassing LibRaw, `AVFilterGraph`, `lut3d`, and `libswscale` for H.265 / H.264 / VP9!
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_dng_to_yuv(
+        &mut self,
+        dng_bytes: &[u8],
+        pix_fmt: YuvPixFmt,
+        dst_y: &mut [u8],
+        stride_y: usize,
+        dst_u: &mut [u8],
+        stride_u: usize,
+        dst_v: &mut [u8],
+        stride_v: usize,
+    ) -> Result<FrameMeta> {
+        let meta = parse_dng(dng_bytes)?;
+        let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(&meta)?;
+        let out_w = out_w_u32 as usize;
+        let out_h = out_h_u32 as usize;
+        let cw = out_w / 2;
+        let ch = match pix_fmt {
+            YuvPixFmt::Yuv422p10le => out_h,
+            YuvPixFmt::Yuv420p | YuvPixFmt::Nv12 | YuvPixFmt::Yuv420p10le => out_h / 2,
+        };
+
+        // Validate caller plane capacities before touching any pixel buffer.
+        let (min_sy, min_su, min_sv, need_v) = match pix_fmt {
+            YuvPixFmt::Yuv420p => (out_w, cw, cw, true),
+            YuvPixFmt::Nv12 => (out_w, out_w, 0, false),
+            YuvPixFmt::Yuv420p10le | YuvPixFmt::Yuv422p10le => (out_w * 2, cw * 2, cw * 2, true),
+        };
+        if stride_y < min_sy || stride_u < min_su || (need_v && stride_v < min_sv) {
+            return Err(EngineError::invalid(
+                "Destination YUV stride smaller than output row width",
+            ));
+        }
+        let need_y_bytes = out_h
+            .checked_mul(stride_y)
+            .ok_or_else(|| EngineError::invalid("Y plane size overflow"))?;
+        let need_u_bytes = ch
+            .checked_mul(stride_u)
+            .ok_or_else(|| EngineError::invalid("U plane size overflow"))?;
+        let need_v_bytes = if need_v {
+            ch.checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane size overflow"))?
+        } else {
+            0
+        };
+        if dst_y.len() < need_y_bytes
+            || dst_u.len() < need_u_bytes
+            || (need_v && dst_v.len() < need_v_bytes)
+        {
+            return Err(EngineError::invalid(
+                "Destination YUV plane buffer too small",
+            ));
+        }
+
+        // 1. Unpack Bayer RAW in parallel into reusable `self.bayer_buf`.
+        let bayer_buf = &mut self.bayer_buf;
+        let raw_scratch = &mut self.raw_scratch;
+        self.pool
+            .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
+
+        // 2. Per-frame WB, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix.
+        let color_params = self.pool.install(|| {
+            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+        });
+        let apple_lut = if color_params.apply_apple_log {
+            Some(apple_log_lut16())
+        } else {
+            None
+        };
+
+        let src_w = meta.crop_w as usize;
+        let src_h = meta.crop_h as usize;
+        let dec_w = dec_w_u32 as usize;
+        let dec_h = dec_h_u32 as usize;
+        let mb_w = out_w.div_ceil(16);
+        let y_stride = mb_w * 16;
+        let c_stride = mb_w * 8;
+        let need_scale = out_w != dec_w || out_h != dec_h;
+        let half_size = self.cfg.dng_quality == DngQuality::Fast;
+        let bayer = self.bayer_buf.as_slice();
+        let cfa = meta.crop_cfa;
+        let cube_lut = self.cfg.lut.as_ref();
+        let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
+
+        let y_chunk_bytes = 16 * stride_y;
+        let c_rows_per_strip = match pix_fmt {
+            YuvPixFmt::Yuv422p10le => 16,
+            _ => 8,
+        };
+        let u_chunk_bytes = c_rows_per_strip * stride_u;
+        let v_chunk_bytes = c_rows_per_strip * stride_v;
+
+        let y_slice = &mut dst_y[..need_y_bytes];
+        let u_slice = &mut dst_u[..need_u_bytes];
+
+        // 3. Strip-Fused parallel decode + grade + pack straight into disjoint AVFrame row bands!
+        self.pool.install(|| match pix_fmt {
+            YuvPixFmt::Nv12 => {
+                y_slice
+                    .par_chunks_mut(y_chunk_bytes)
+                    .zip(u_slice.par_chunks_mut(u_chunk_bytes))
+                    .enumerate()
+                    .for_each_init(
+                        || WorkerStripScratch::new(src_w, dec_w, out_w, y_stride, c_stride),
+                        |ws, (mb_y, (y_band, uv_band))| {
+                            let y_start = mb_y * 16;
+                            let strip_h = (out_h - y_start).min(16);
+                            fill_yuv_strip(
+                                bayer,
+                                src_w,
+                                src_h,
+                                dec_w,
+                                dec_h,
+                                out_w,
+                                out_h,
+                                y_stride,
+                                c_stride,
+                                y_start,
+                                need_scale,
+                                half_size,
+                                cfa,
+                                &color_params,
+                                apple_lut,
+                                cube_lut,
+                                lut_int,
+                                ws,
+                            );
+                            pack_strip_nv12(
+                                &ws.y_strip,
+                                &ws.u_strip,
+                                &ws.v_strip,
+                                y_stride,
+                                c_stride,
+                                out_w,
+                                strip_h,
+                                y_band,
+                                stride_y,
+                                uv_band,
+                                stride_u,
+                            );
+                        },
+                    );
+            }
+            YuvPixFmt::Yuv420p | YuvPixFmt::Yuv420p10le | YuvPixFmt::Yuv422p10le => {
+                let v_slice = &mut dst_v[..need_v_bytes];
+                y_slice
+                    .par_chunks_mut(y_chunk_bytes)
+                    .zip(u_slice.par_chunks_mut(u_chunk_bytes))
+                    .zip(v_slice.par_chunks_mut(v_chunk_bytes))
+                    .enumerate()
+                    .for_each_init(
+                        || WorkerStripScratch::new(src_w, dec_w, out_w, y_stride, c_stride),
+                        |ws, (mb_y, ((y_band, u_band), v_band))| {
+                            let y_start = mb_y * 16;
+                            let strip_h = (out_h - y_start).min(16);
+                            fill_yuv_strip(
+                                bayer,
+                                src_w,
+                                src_h,
+                                dec_w,
+                                dec_h,
+                                out_w,
+                                out_h,
+                                y_stride,
+                                c_stride,
+                                y_start,
+                                need_scale,
+                                half_size,
+                                cfa,
+                                &color_params,
+                                apple_lut,
+                                cube_lut,
+                                lut_int,
+                                ws,
+                            );
+                            match pix_fmt {
+                                YuvPixFmt::Yuv420p => pack_strip_yuv420p(
+                                    &ws.y_strip,
+                                    &ws.u_strip,
+                                    &ws.v_strip,
+                                    y_stride,
+                                    c_stride,
+                                    out_w,
+                                    strip_h,
+                                    y_band,
+                                    stride_y,
+                                    u_band,
+                                    stride_u,
+                                    v_band,
+                                    stride_v,
+                                ),
+                                YuvPixFmt::Yuv420p10le => pack_strip_yuv420p10le(
+                                    &ws.y_strip,
+                                    &ws.u_strip,
+                                    &ws.v_strip,
+                                    y_stride,
+                                    c_stride,
+                                    out_w,
+                                    strip_h,
+                                    y_band,
+                                    stride_y,
+                                    u_band,
+                                    stride_u,
+                                    v_band,
+                                    stride_v,
+                                ),
+                                YuvPixFmt::Yuv422p10le => pack_strip_yuv422p10le(
+                                    &ws.y_strip,
+                                    &ws.u_strip,
+                                    &ws.v_strip,
+                                    y_stride,
+                                    c_stride,
+                                    out_w,
+                                    strip_h,
+                                    y_band,
+                                    stride_y,
+                                    u_band,
+                                    stride_u,
+                                    v_band,
+                                    stride_v,
+                                ),
+                                YuvPixFmt::Nv12 => unreachable!(),
+                            }
+                        },
+                    );
+            }
+        });
+
+        Ok(FrameMeta {
+            raw_w: meta.crop_w,
+            raw_h: meta.crop_h,
+            out_w: out_w_u32,
+            out_h: out_h_u32,
+            fourcc: self.cfg.prores_profile.fourcc(),
+            color: self.color_tags(),
+        })
+    }
+}
+
+/// Shared L2-resident 16-row strip demosaic + optional bilinear resize + 3x3 ColorMatrix +
+/// optional Apple Log + optional `.cube` 3D LUT + centered 10-bit YUV422 conversion.
+#[allow(clippy::too_many_arguments)]
+fn fill_yuv_strip(
+    bayer: &[u16],
+    src_w: usize,
+    src_h: usize,
+    dec_w: usize,
+    dec_h: usize,
+    out_w: usize,
+    out_h: usize,
+    y_stride: usize,
+    c_stride: usize,
+    y_start: usize,
+    need_scale: bool,
+    half_size: bool,
+    cfa: crate::tiff_dng::CfaPattern,
+    color_params: &FrameColorParams,
+    apple_lut: Option<&[u16; 65536]>,
+    cube_lut: Option<&CubeLut3D>,
+    lut_int: f32,
+    ws: &mut WorkerStripScratch,
+) {
+    if !need_scale {
+        // === 1:1 Zero-Intermediate Fast Path ===
+        if half_size {
+            for r in 0..16 {
+                let dy = (y_start + r).min(dec_h - 1);
+                demosaic_row_half_size(
+                    bayer,
+                    src_w,
+                    src_h,
+                    dy,
+                    cfa,
+                    color_params,
+                    &mut ws.rgb_row0,
+                );
+                color_params.grade_and_pack_yuv_row(
+                    &ws.rgb_row0[..out_w],
+                    apple_lut,
+                    cube_lut,
+                    lut_int,
+                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                );
+            }
+        } else {
+            // Prime 5-row sliding Bayer window around `y_start`.
+            for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
+                normalize_bayer_row_padded(
+                    bayer,
+                    src_w,
+                    src_h,
+                    y_start as isize + k as isize - 2,
+                    color_params,
+                    row_buf,
+                );
+            }
+            let mut ring_head = 0usize;
+            for r in 0..16 {
+                let dy = y_start + r;
+                if dy < dec_h {
+                    let i0 = ring_head;
+                    let i1 = (ring_head + 1) % 5;
+                    let i2 = (ring_head + 2) % 5;
+                    let i3 = (ring_head + 3) % 5;
+                    let i4 = (ring_head + 4) % 5;
+                    demosaic_row_malvar(
+                        &ws.bayer_rows[i0],
+                        &ws.bayer_rows[i1],
+                        &ws.bayer_rows[i2],
+                        &ws.bayer_rows[i3],
+                        &ws.bayer_rows[i4],
+                        src_w,
+                        dy,
+                        cfa,
+                        &mut ws.rgb_row0,
+                    );
+                    color_params.grade_and_pack_yuv_row(
+                        &ws.rgb_row0[..out_w],
+                        apple_lut,
+                        cube_lut,
+                        lut_int,
+                        &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                        &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                        &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                    );
+                    // Advance sliding window by 1 row for next iteration.
+                    if r < 15 && dy + 1 < dec_h {
+                        normalize_bayer_row_padded(
+                            bayer,
+                            src_w,
+                            src_h,
+                            (dy + 3) as isize,
+                            color_params,
+                            &mut ws.bayer_rows[ring_head],
+                        );
+                        ring_head = (ring_head + 1) % 5;
+                    }
+                } else {
+                    // Pad bottom partial MB row (e.g. 1080p) by replicating last valid row.
+                    let prev_r = r.saturating_sub(1);
+                    ws.y_strip
+                        .copy_within(prev_r * y_stride..(prev_r + 1) * y_stride, r * y_stride);
+                    ws.u_strip
+                        .copy_within(prev_r * c_stride..(prev_r + 1) * c_stride, r * c_stride);
+                    ws.v_strip
+                        .copy_within(prev_r * c_stride..(prev_r + 1) * c_stride, r * c_stride);
+                }
+            }
+        }
+    } else {
+        // === Strip-Fused Bilinear Resize Path (e.g. 4K -> 1080p / 720p) ===
+        let scale_x = dec_w as f32 / out_w as f32;
+        let scale_y = dec_h as f32 / out_h as f32;
+        let mut cached_y0 = usize::MAX;
+        let mut cached_y1 = usize::MAX;
+
+        for r in 0..16 {
+            let oy = y_start + r;
+            if oy < out_h {
+                let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (dec_h - 1) as f32);
+                let sy0 = sy_f.floor() as usize;
+                let sy1 = (sy0 + 1).min(dec_h - 1);
+                let wy = sy_f - sy0 as f32;
+
+                if sy0 != cached_y0 {
+                    if sy0 == cached_y1 {
+                        std::mem::swap(&mut ws.rgb_row0, &mut ws.rgb_row1);
+                        cached_y0 = sy0;
+                        cached_y1 = usize::MAX;
+                    } else {
+                        demosaic_any_row(
+                            bayer,
+                            src_w,
+                            src_h,
+                            sy0,
+                            half_size,
+                            cfa,
+                            color_params,
+                            &mut ws.bayer_rows,
+                            &mut ws.rgb_row0,
+                        );
+                        cached_y0 = sy0;
+                    }
+                }
+                if sy1 != cached_y1 {
+                    if sy1 == sy0 {
+                        ws.rgb_row1.copy_from_slice(&ws.rgb_row0);
+                    } else {
+                        demosaic_any_row(
+                            bayer,
+                            src_w,
+                            src_h,
+                            sy1,
+                            half_size,
+                            cfa,
+                            color_params,
+                            &mut ws.bayer_rows,
+                            &mut ws.rgb_row1,
+                        );
+                    }
+                    cached_y1 = sy1;
+                }
+
+                let one_m_wy = 1.0 - wy;
+                for ox in 0..out_w {
+                    let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (dec_w - 1) as f32);
+                    let sx0 = sx_f.floor() as usize;
+                    let sx1 = (sx0 + 1).min(dec_w - 1);
+                    let wx = sx_f - sx0 as f32;
+                    let one_m_wx = 1.0 - wx;
+                    let p00 = ws.rgb_row0[sx0];
+                    let p10 = ws.rgb_row0[sx1];
+                    let p01 = ws.rgb_row1[sx0];
+                    let p11 = ws.rgb_row1[sx1];
+                    let w00 = one_m_wx * one_m_wy;
+                    let w10 = wx * one_m_wy;
+                    let w01 = one_m_wx * wy;
+                    let w11 = wx * wy;
+                    ws.rgb_scaled[ox] = [
+                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                    ];
+                }
+
+                color_params.grade_and_pack_yuv_row(
+                    &ws.rgb_scaled[..out_w],
+                    apple_lut,
+                    cube_lut,
+                    lut_int,
+                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                );
+            } else {
+                let prev_r = r.saturating_sub(1);
+                ws.y_strip
+                    .copy_within(prev_r * y_stride..(prev_r + 1) * y_stride, r * y_stride);
+                ws.u_strip
+                    .copy_within(prev_r * c_stride..(prev_r + 1) * c_stride, r * c_stride);
+                ws.v_strip
+                    .copy_within(prev_r * c_stride..(prev_r + 1) * c_stride, r * c_stride);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct Strip -> AVFrame YUV Plane Packers (NEON accelerated on AArch64!)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(crate) fn pack_y_f32_to_u8(src: &[f32], dst: &mut [u8], w: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        pack_y_f32_to_u8_neon(src, dst, w);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pack_y_f32_to_u8_scalar(src, dst, w);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+pub(crate) fn pack_y_f32_to_u8_scalar(src: &[f32], dst: &mut [u8], w: usize) {
+    for x in 0..w {
+        dst[x] = ((src[x] * 0.25 + 128.0).clamp(16.0, 235.0) + 0.5) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_y_f32_to_u8_neon(src: &[f32], dst: &mut [u8], w: usize) {
+    use std::arch::aarch64::*;
+
+    let v_025 = vdupq_n_f32(0.25);
+    let v_128 = vdupq_n_f32(128.0);
+    let v_05 = vdupq_n_f32(0.5);
+    let v_16 = vdupq_n_f32(16.0);
+    let v_235 = vdupq_n_f32(235.0);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+
+    let mut x = 0usize;
+    while x + 16 <= w {
+        let f0 = vaddq_f32(
+            vminq_f32(
+                vmaxq_f32(vfmaq_f32(v_128, vld1q_f32(sp.add(x)), v_025), v_16),
+                v_235,
+            ),
+            v_05,
+        );
+        let f1 = vaddq_f32(
+            vminq_f32(
+                vmaxq_f32(vfmaq_f32(v_128, vld1q_f32(sp.add(x + 4)), v_025), v_16),
+                v_235,
+            ),
+            v_05,
+        );
+        let f2 = vaddq_f32(
+            vminq_f32(
+                vmaxq_f32(vfmaq_f32(v_128, vld1q_f32(sp.add(x + 8)), v_025), v_16),
+                v_235,
+            ),
+            v_05,
+        );
+        let f3 = vaddq_f32(
+            vminq_f32(
+                vmaxq_f32(vfmaq_f32(v_128, vld1q_f32(sp.add(x + 12)), v_025), v_16),
+                v_235,
+            ),
+            v_05,
+        );
+        let u16_lo = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1)));
+        let u16_hi = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f2)), vqmovn_u32(vcvtq_u32_f32(f3)));
+        let u8_16 = vcombine_u8(vqmovn_u16(u16_lo), vqmovn_u16(u16_hi));
+        vst1q_u8(dp.add(x), u8_16);
+        x += 16;
+    }
+    while x < w {
+        dst[x] = ((src[x] * 0.25 + 128.0).clamp(16.0, 235.0) + 0.5) as u8;
+        x += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn pack_c420_f32_to_u8(r0: &[f32], r1: &[f32], dst: &mut [u8], cw: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        pack_c420_f32_to_u8_neon(r0, r1, dst, cw);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pack_c420_f32_to_u8_scalar(r0, r1, dst, cw);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+pub(crate) fn pack_c420_f32_to_u8_scalar(r0: &[f32], r1: &[f32], dst: &mut [u8], cw: usize) {
+    for x in 0..cw {
+        dst[x] = (((r0[x] + r1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_c420_f32_to_u8_neon(r0: &[f32], r1: &[f32], dst: &mut [u8], cw: usize) {
+    use std::arch::aarch64::*;
+
+    let v_0125 = vdupq_n_f32(0.125);
+    let v_128 = vdupq_n_f32(128.0);
+    let v_05 = vdupq_n_f32(0.5);
+    let v_16 = vdupq_n_f32(16.0);
+    let v_240 = vdupq_n_f32(240.0);
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let dp = dst.as_mut_ptr();
+
+    let mut x = 0usize;
+    while x + 8 <= cw {
+        let s0 = vaddq_f32(vld1q_f32(p0.add(x)), vld1q_f32(p1.add(x)));
+        let s1 = vaddq_f32(vld1q_f32(p0.add(x + 4)), vld1q_f32(p1.add(x + 4)));
+        let f0 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, s0, v_0125), v_16), v_240),
+            v_05,
+        );
+        let f1 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, s1, v_0125), v_16), v_240),
+            v_05,
+        );
+        let u16_8 = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1)));
+        vst1_u8(dp.add(x), vqmovn_u16(u16_8));
+        x += 8;
+    }
+    while x < cw {
+        dst[x] = (((r0[x] + r1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+        x += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn pack_uv420_f32_to_nv12(
+    u0: &[f32],
+    u1: &[f32],
+    v0: &[f32],
+    v1: &[f32],
+    dst_uv: &mut [u8],
+    cw: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        pack_uv420_f32_to_nv12_neon(u0, u1, v0, v1, dst_uv, cw);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pack_uv420_f32_to_nv12_scalar(u0, u1, v0, v1, dst_uv, cw);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+pub(crate) fn pack_uv420_f32_to_nv12_scalar(
+    u0: &[f32],
+    u1: &[f32],
+    v0: &[f32],
+    v1: &[f32],
+    dst_uv: &mut [u8],
+    cw: usize,
+) {
+    for x in 0..cw {
+        dst_uv[x * 2] = (((u0[x] + u1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+        dst_uv[x * 2 + 1] = (((v0[x] + v1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_uv420_f32_to_nv12_neon(
+    u0: &[f32],
+    u1: &[f32],
+    v0: &[f32],
+    v1: &[f32],
+    dst_uv: &mut [u8],
+    cw: usize,
+) {
+    use std::arch::aarch64::*;
+
+    let v_0125 = vdupq_n_f32(0.125);
+    let v_128 = vdupq_n_f32(128.0);
+    let v_05 = vdupq_n_f32(0.5);
+    let v_16 = vdupq_n_f32(16.0);
+    let v_240 = vdupq_n_f32(240.0);
+    let pu0 = u0.as_ptr();
+    let pu1 = u1.as_ptr();
+    let pv0 = v0.as_ptr();
+    let pv1 = v1.as_ptr();
+    let dp = dst_uv.as_mut_ptr();
+
+    let mut x = 0usize;
+    while x + 8 <= cw {
+        let su0 = vaddq_f32(vld1q_f32(pu0.add(x)), vld1q_f32(pu1.add(x)));
+        let su1 = vaddq_f32(vld1q_f32(pu0.add(x + 4)), vld1q_f32(pu1.add(x + 4)));
+        let fu0 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, su0, v_0125), v_16), v_240),
+            v_05,
+        );
+        let fu1 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, su1, v_0125), v_16), v_240),
+            v_05,
+        );
+        let u8x8 = vqmovn_u16(vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(fu0)),
+            vqmovn_u32(vcvtq_u32_f32(fu1)),
+        ));
+
+        let sv0 = vaddq_f32(vld1q_f32(pv0.add(x)), vld1q_f32(pv1.add(x)));
+        let sv1 = vaddq_f32(vld1q_f32(pv0.add(x + 4)), vld1q_f32(pv1.add(x + 4)));
+        let fv0 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, sv0, v_0125), v_16), v_240),
+            v_05,
+        );
+        let fv1 = vaddq_f32(
+            vminq_f32(vmaxq_f32(vfmaq_f32(v_128, sv1, v_0125), v_16), v_240),
+            v_05,
+        );
+        let v8x8 = vqmovn_u16(vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(fv0)),
+            vqmovn_u32(vcvtq_u32_f32(fv1)),
+        ));
+
+        vst2_u8(dp.add(x * 2), uint8x8x2_t(u8x8, v8x8));
+        x += 8;
+    }
+    while x < cw {
+        dst_uv[x * 2] = (((u0[x] + u1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+        dst_uv[x * 2 + 1] = (((v0[x] + v1[x]) * 0.125 + 128.0).clamp(16.0, 240.0) + 0.5) as u8;
+        x += 1;
+    }
+}
+
+#[inline]
+fn pack_f32_to_u16le(src: &[f32], dst_bytes: &mut [u8], w: usize, min_v: f32, max_v: f32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let v_512 = vdupq_n_f32(512.0);
+        let v_05 = vdupq_n_f32(0.5);
+        let v_min = vdupq_n_f32(min_v);
+        let v_max = vdupq_n_f32(max_v);
+        let sp = src.as_ptr();
+        let dp = dst_bytes.as_mut_ptr();
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let f0 = vaddq_f32(
+                vminq_f32(
+                    vmaxq_f32(vaddq_f32(vld1q_f32(sp.add(x)), v_512), v_min),
+                    v_max,
+                ),
+                v_05,
+            );
+            let f1 = vaddq_f32(
+                vminq_f32(
+                    vmaxq_f32(vaddq_f32(vld1q_f32(sp.add(x + 4)), v_512), v_min),
+                    v_max,
+                ),
+                v_05,
+            );
+            let u16_8 = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1)));
+            vst1q_u8(dp.add(x * 2), vreinterpretq_u8_u16(u16_8));
+            x += 8;
+        }
+        while x < w {
+            let v = ((src[x] + 512.0).clamp(min_v, max_v) + 0.5) as u16;
+            let b = v.to_le_bytes();
+            dst_bytes[x * 2] = b[0];
+            dst_bytes[x * 2 + 1] = b[1];
+            x += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (x, slot) in dst_bytes[..w * 2].chunks_exact_mut(2).enumerate() {
+            let v = ((src[x] + 512.0).clamp(min_v, max_v) + 0.5) as u16;
+            slot.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn pack_c420_f32_to_u16le(r0: &[f32], r1: &[f32], dst_bytes: &mut [u8], cw: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let v_half = vdupq_n_f32(0.5);
+        let v_512 = vdupq_n_f32(512.0);
+        let v_min = vdupq_n_f32(64.0);
+        let v_max = vdupq_n_f32(960.0);
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let dp = dst_bytes.as_mut_ptr();
+        let mut x = 0usize;
+        while x + 8 <= cw {
+            let s0 = vaddq_f32(vld1q_f32(p0.add(x)), vld1q_f32(p1.add(x)));
+            let s1 = vaddq_f32(vld1q_f32(p0.add(x + 4)), vld1q_f32(p1.add(x + 4)));
+            let f0 = vaddq_f32(
+                vminq_f32(vmaxq_f32(vfmaq_f32(v_512, s0, v_half), v_min), v_max),
+                v_half,
+            );
+            let f1 = vaddq_f32(
+                vminq_f32(vmaxq_f32(vfmaq_f32(v_512, s1, v_half), v_min), v_max),
+                v_half,
+            );
+            let u16_8 = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1)));
+            vst1q_u8(dp.add(x * 2), vreinterpretq_u8_u16(u16_8));
+            x += 8;
+        }
+        while x < cw {
+            let v = (((r0[x] + r1[x]) * 0.5 + 512.0).clamp(64.0, 960.0) + 0.5) as u16;
+            let b = v.to_le_bytes();
+            dst_bytes[x * 2] = b[0];
+            dst_bytes[x * 2 + 1] = b[1];
+            x += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (x, slot) in dst_bytes[..cw * 2].chunks_exact_mut(2).enumerate() {
+            let v = (((r0[x] + r1[x]) * 0.5 + 512.0).clamp(64.0, 960.0) + 0.5) as u16;
+            slot.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_strip_yuv420p(
+    y_strip: &[f32],
+    u_strip: &[f32],
+    v_strip: &[f32],
+    y_stride: usize,
+    c_stride: usize,
+    out_w: usize,
+    strip_h: usize,
+    y_band: &mut [u8],
+    stride_y: usize,
+    u_band: &mut [u8],
+    stride_u: usize,
+    v_band: &mut [u8],
+    stride_v: usize,
+) {
+    let cw = out_w / 2;
+    for r in 0..strip_h {
+        pack_y_f32_to_u8(
+            &y_strip[r * y_stride..r * y_stride + out_w],
+            &mut y_band[r * stride_y..r * stride_y + out_w],
+            out_w,
+        );
+    }
+    let ch = strip_h / 2;
+    for cr in 0..ch {
+        let r0 = cr * 2;
+        let r1 = r0 + 1;
+        pack_c420_f32_to_u8(
+            &u_strip[r0 * c_stride..r0 * c_stride + cw],
+            &u_strip[r1 * c_stride..r1 * c_stride + cw],
+            &mut u_band[cr * stride_u..cr * stride_u + cw],
+            cw,
+        );
+        pack_c420_f32_to_u8(
+            &v_strip[r0 * c_stride..r0 * c_stride + cw],
+            &v_strip[r1 * c_stride..r1 * c_stride + cw],
+            &mut v_band[cr * stride_v..cr * stride_v + cw],
+            cw,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_strip_nv12(
+    y_strip: &[f32],
+    u_strip: &[f32],
+    v_strip: &[f32],
+    y_stride: usize,
+    c_stride: usize,
+    out_w: usize,
+    strip_h: usize,
+    y_band: &mut [u8],
+    stride_y: usize,
+    uv_band: &mut [u8],
+    stride_uv: usize,
+) {
+    let cw = out_w / 2;
+    for r in 0..strip_h {
+        pack_y_f32_to_u8(
+            &y_strip[r * y_stride..r * y_stride + out_w],
+            &mut y_band[r * stride_y..r * stride_y + out_w],
+            out_w,
+        );
+    }
+    let ch = strip_h / 2;
+    for cr in 0..ch {
+        let r0 = cr * 2;
+        let r1 = r0 + 1;
+        pack_uv420_f32_to_nv12(
+            &u_strip[r0 * c_stride..r0 * c_stride + cw],
+            &u_strip[r1 * c_stride..r1 * c_stride + cw],
+            &v_strip[r0 * c_stride..r0 * c_stride + cw],
+            &v_strip[r1 * c_stride..r1 * c_stride + cw],
+            &mut uv_band[cr * stride_uv..cr * stride_uv + out_w],
+            cw,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_strip_yuv420p10le(
+    y_strip: &[f32],
+    u_strip: &[f32],
+    v_strip: &[f32],
+    y_stride: usize,
+    c_stride: usize,
+    out_w: usize,
+    strip_h: usize,
+    y_band: &mut [u8],
+    stride_y: usize,
+    u_band: &mut [u8],
+    stride_u: usize,
+    v_band: &mut [u8],
+    stride_v: usize,
+) {
+    let cw = out_w / 2;
+    for r in 0..strip_h {
+        pack_f32_to_u16le(
+            &y_strip[r * y_stride..r * y_stride + out_w],
+            &mut y_band[r * stride_y..r * stride_y + out_w * 2],
+            out_w,
+            64.0,
+            940.0,
+        );
+    }
+    let ch = strip_h / 2;
+    for cr in 0..ch {
+        let r0 = cr * 2;
+        let r1 = r0 + 1;
+        pack_c420_f32_to_u16le(
+            &u_strip[r0 * c_stride..r0 * c_stride + cw],
+            &u_strip[r1 * c_stride..r1 * c_stride + cw],
+            &mut u_band[cr * stride_u..cr * stride_u + cw * 2],
+            cw,
+        );
+        pack_c420_f32_to_u16le(
+            &v_strip[r0 * c_stride..r0 * c_stride + cw],
+            &v_strip[r1 * c_stride..r1 * c_stride + cw],
+            &mut v_band[cr * stride_v..cr * stride_v + cw * 2],
+            cw,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_strip_yuv422p10le(
+    y_strip: &[f32],
+    u_strip: &[f32],
+    v_strip: &[f32],
+    y_stride: usize,
+    c_stride: usize,
+    out_w: usize,
+    strip_h: usize,
+    y_band: &mut [u8],
+    stride_y: usize,
+    u_band: &mut [u8],
+    stride_u: usize,
+    v_band: &mut [u8],
+    stride_v: usize,
+) {
+    let cw = out_w / 2;
+    for r in 0..strip_h {
+        pack_f32_to_u16le(
+            &y_strip[r * y_stride..r * y_stride + out_w],
+            &mut y_band[r * stride_y..r * stride_y + out_w * 2],
+            out_w,
+            64.0,
+            940.0,
+        );
+        pack_f32_to_u16le(
+            &u_strip[r * c_stride..r * c_stride + cw],
+            &mut u_band[r * stride_u..r * stride_u + cw * 2],
+            cw,
+            64.0,
+            960.0,
+        );
+        pack_f32_to_u16le(
+            &v_strip[r * c_stride..r * c_stride + cw],
+            &mut v_band[r * stride_v..r * stride_v + cw * 2],
+            cw,
+            64.0,
+            960.0,
+        );
     }
 }
 

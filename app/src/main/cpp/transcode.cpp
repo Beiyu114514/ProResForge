@@ -1508,6 +1508,17 @@ static bool map_rust_prores_profile(const std::string &profile,
     }
     return false;
 }
+
+static bool map_rust_pix_fmt(enum AVPixelFormat fmt, int32_t &out_rs_fmt)
+{
+    switch (fmt) {
+        case AV_PIX_FMT_YUV420P:     out_rs_fmt = PRF_RS_PIXFMT_YUV420P; return true;
+        case AV_PIX_FMT_NV12:        out_rs_fmt = PRF_RS_PIXFMT_NV12; return true;
+        case AV_PIX_FMT_YUV420P10LE: out_rs_fmt = PRF_RS_PIXFMT_YUV420P10LE; return true;
+        case AV_PIX_FMT_YUV422P10LE: out_rs_fmt = PRF_RS_PIXFMT_YUV422P10LE; return true;
+        default: return false;
+    }
+}
 #endif
 
 } // namespace
@@ -1608,12 +1619,15 @@ int run_transcode(const TranscodeParams &params)
     DngColorMode dngcm = DngColorMode::CAMERA;
     DngMap dngmap = DngMap::NONE;
     bool use_rust_prores = false;
+    bool use_rust_yuv = false;
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
     PrfRsGuard rs_guard;
     PrfRsFrameMeta rs_meta{};
     std::vector<uint8_t> seed_rs_pkt;
     int rs_av_profile = 3;
     int32_t rs_prores_profile = PRF_RS_PRORES_HQ;
+    bool rs_yuv_candidate = false;
+    int32_t rs_pix_fmt = PRF_RS_PIXFMT_YUV420P;
 #endif
 
     // ---------------- spec ----------------
@@ -1693,12 +1707,15 @@ int run_transcode(const TranscodeParams &params)
         }
 
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-        // 优先尝试 Rust 条带融合 DNG → ProRes 422 引擎(端到端零大帧中间缓冲):
-        // 直接对首帧完整试编一次并缓存 seed_rs_pkt —— 既确保 lossy JPEG / LinearRaw /
-        // 非 2x2 CFA / 不支持的 LUT 在写任何容器字节前 100% 无损回退 LibRaw+FFmpeg,
-        // 又避免首帧在主循环重复编码。
-        if (fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
-            map_rust_prores_profile(profile, want_fmt, rs_prores_profile, rs_av_profile)) {
+        // 优先尝试 Rust 条带融合引擎(端到端零大帧中间缓冲):
+        //   * ProRes 422(Proxy/LT/Standard/HQ):首帧完整试编并缓存 seed_rs_pkt,直出 icpf 包;
+        //   * H.265/H.264/VP9 等其他编码家族:先探首帧几何与格式兼容性(rs_yuv_candidate),
+        //     编码器选定 pix_fmt 后再对首帧试解 YUV(use_rust_yuv),直喂硬编/软编、跳过 LibRaw 与 filtergraph。
+        // 任一不支持项均在写出容器字节前 100% 无损回退 LibRaw+FFmpeg。
+        {
+            const bool want_rs_prores =
+                fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
+                map_rust_prores_profile(profile, want_fmt, rs_prores_profile, rs_av_profile);
             int rs_req_w = 0;
             int rs_req_h = 0;
             if (out_w > 0 && out_h > 0) {
@@ -1718,7 +1735,7 @@ int run_transcode(const TranscodeParams &params)
             PrfRsConfig rs_cfg{};
             rs_cfg.out_w = (uint32_t)rs_req_w;
             rs_cfg.out_h = (uint32_t)rs_req_h;
-            rs_cfg.prores_profile = rs_prores_profile;
+            rs_cfg.prores_profile = want_rs_prores ? rs_prores_profile : PRF_RS_PRORES_HQ;
             rs_cfg.dng_quality = (int32_t)dngq;
             rs_cfg.dng_color = (int32_t)dngcm;
             rs_cfg.dng_map = (dngmap == DngMap::APPLE_LOG)
@@ -1733,43 +1750,69 @@ int run_transcode(const TranscodeParams &params)
             char rs_err[256] = {0};
             rs_guard.sess = prf_rs_session_create(&rs_cfg, rs_err, sizeof(rs_err));
             if (rs_guard.sess) {
-                const uint8_t *rs_pkt_ptr = nullptr;
-                size_t rs_pkt_len = 0;
-                const int32_t rc = prf_rs_encode_dng(
-                    rs_guard.sess, seed_frame.raw.data(), seed_frame.raw.size(),
-                    &rs_pkt_ptr, &rs_pkt_len, &rs_meta, rs_err, sizeof(rs_err));
-                if (rc == PRF_RS_OK && rs_pkt_ptr && rs_pkt_len > 0 &&
-                    rs_meta.out_w >= 2 && rs_meta.out_h >= 2 &&
-                    rs_meta.out_w <= 8192 && rs_meta.out_h <= 8192) {
-                    seed_rs_pkt.assign(rs_pkt_ptr, rs_pkt_ptr + rs_pkt_len);
-                    use_rust_prores = true;
-                    zip_w = (int)rs_meta.out_w;
-                    zip_h = (int)rs_meta.out_h;
-                    // 首帧已编好进 seed_rs_pkt,释放原始字节减少常驻内存
-                    seed_frame.raw.clear();
-                    seed_frame.raw.shrink_to_fit();
-                    av_log(nullptr, AV_LOG_INFO,
-                           "transcode: Rust strip-fused DNG->ProRes 422 enabled "
-                           "(ver=%s fourcc=%.4s profile=%d raw=%ux%u out=%ux%u map=%s pkt=%zuB)\n",
-                           prf_rs_version(), rs_meta.fourcc, rs_av_profile,
-                           rs_meta.raw_w, rs_meta.raw_h, rs_meta.out_w, rs_meta.out_h,
-                           dngmap == DngMap::APPLE_LOG ? "applelog" : "none",
-                           seed_rs_pkt.size());
+                if (want_rs_prores) {
+                    const uint8_t *rs_pkt_ptr = nullptr;
+                    size_t rs_pkt_len = 0;
+                    const int32_t rc = prf_rs_encode_dng(
+                        rs_guard.sess, seed_frame.raw.data(), seed_frame.raw.size(),
+                        &rs_pkt_ptr, &rs_pkt_len, &rs_meta, rs_err, sizeof(rs_err));
+                    if (rc == PRF_RS_OK && rs_pkt_ptr && rs_pkt_len > 0 &&
+                        rs_meta.out_w >= 2 && rs_meta.out_h >= 2 &&
+                        rs_meta.out_w <= 8192 && rs_meta.out_h <= 8192) {
+                        seed_rs_pkt.assign(rs_pkt_ptr, rs_pkt_ptr + rs_pkt_len);
+                        use_rust_prores = true;
+                        zip_w = (int)rs_meta.out_w;
+                        zip_h = (int)rs_meta.out_h;
+                        // 首帧已编好进 seed_rs_pkt,释放原始字节减少常驻内存
+                        seed_frame.raw.clear();
+                        seed_frame.raw.shrink_to_fit();
+                        av_log(nullptr, AV_LOG_INFO,
+                               "transcode: Rust strip-fused DNG->ProRes 422 enabled "
+                               "(ver=%s fourcc=%.4s profile=%d raw=%ux%u out=%ux%u map=%s pkt=%zuB)\n",
+                               prf_rs_version(), rs_meta.fourcc, rs_av_profile,
+                               rs_meta.raw_w, rs_meta.raw_h, rs_meta.out_w, rs_meta.out_h,
+                               dngmap == DngMap::APPLE_LOG ? "applelog" : "none",
+                               seed_rs_pkt.size());
+                    } else {
+                        av_log(nullptr, AV_LOG_INFO,
+                               "transcode: Rust DNG->ProRes fallback to LibRaw+FFmpeg (rc=%d: %s)\n",
+                               rc, rs_err[0] ? rs_err : "unsupported");
+                        rs_guard.reset();
+                    }
                 } else {
-                    av_log(nullptr, AV_LOG_INFO,
-                           "transcode: Rust DNG->ProRes fallback to LibRaw+FFmpeg (rc=%d: %s)\n",
-                           rc, rs_err[0] ? rs_err : "unsupported");
-                    rs_guard.reset();
+                    const int32_t rc = prf_rs_probe_dng(
+                        rs_guard.sess, seed_frame.raw.data(), seed_frame.raw.size(),
+                        &rs_meta, rs_err, sizeof(rs_err));
+                    if (rc == PRF_RS_OK &&
+                        rs_meta.out_w >= 2 && rs_meta.out_h >= 2 &&
+                        rs_meta.out_w <= 8192 && rs_meta.out_h <= 8192) {
+                        rs_yuv_candidate = true;
+                        zip_w = (int)((dngq == DngQuality::FAST)
+                                          ? std::max<uint32_t>(2, rs_meta.raw_w / 2)
+                                          : rs_meta.raw_w);
+                        zip_h = (int)((dngq == DngQuality::FAST)
+                                          ? std::max<uint32_t>(2, rs_meta.raw_h / 2)
+                                          : rs_meta.raw_h);
+                    } else {
+                        av_log(nullptr, AV_LOG_INFO,
+                               "transcode: Rust DNG->YUV probe fallback to LibRaw+FFmpeg (rc=%d: %s)\n",
+                               rc, rs_err[0] ? rs_err : "unsupported");
+                        rs_guard.reset();
+                    }
                 }
             } else {
                 av_log(nullptr, AV_LOG_INFO,
-                       "transcode: Rust DNG->ProRes session fallback to LibRaw+FFmpeg (%s)\n",
+                       "transcode: Rust DNG session fallback to LibRaw+FFmpeg (%s)\n",
                        rs_err[0] ? rs_err : "init failed");
             }
         }
 #endif
 
-        if (!use_rust_prores) {
+        if (!use_rust_prores
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+            && !rs_yuv_candidate
+#endif
+        ) {
             seed_frame.avf = av_frame_alloc();
             if (!seed_frame.avf) {
                 result = AVERROR(ENOMEM);
@@ -2578,7 +2621,93 @@ int run_transcode(const TranscodeParams &params)
             goto done;
         }
 
-        if (!use_rust_prores) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        // 编码器已选定目标像素格式 enc_fmt:若此前探针认为可走 Rust YUV 直出,
+        // 此处对首帧执行完整试解直写 seed_frame.avf,成功则彻底跳过 LibRaw 与 AVFilterGraph;
+        // 失败(或编码器选了非支持格式如 yuv444p10le)则无感回退 LibRaw 首帧解码。
+        if (zip_src && !use_rust_prores && rs_yuv_candidate) {
+            if (rs_guard.sess && map_rust_pix_fmt(enc_fmt, rs_pix_fmt)) {
+                seed_frame.avf = av_frame_alloc();
+                if (!seed_frame.avf) {
+                    result = AVERROR(ENOMEM);
+                    goto done;
+                }
+                seed_frame.avf->format = enc_fmt;
+                seed_frame.avf->width = out_w;
+                seed_frame.avf->height = out_h;
+                ret = av_frame_get_buffer(seed_frame.avf, 32);
+                if (ret < 0) {
+                    result = ret;
+                    goto done;
+                }
+                char rs_err[256] = {0};
+                const int32_t yrc = prf_rs_decode_dng_yuv(
+                    rs_guard.sess, seed_frame.raw.data(), seed_frame.raw.size(),
+                    rs_pix_fmt,
+                    seed_frame.avf->data[0], (size_t)seed_frame.avf->linesize[0],
+                    seed_frame.avf->data[1], (size_t)seed_frame.avf->linesize[1],
+                    seed_frame.avf->data[2], (size_t)seed_frame.avf->linesize[2],
+                    &rs_meta, rs_err, sizeof(rs_err));
+                if (yrc == PRF_RS_OK &&
+                    (int)rs_meta.out_w == out_w && (int)rs_meta.out_h == out_h) {
+                    seed_frame.avf->color_range = AVCOL_RANGE_MPEG;
+                    seed_frame.avf->colorspace = v_ost->codecpar->color_space;
+                    seed_frame.avf->color_primaries = v_ost->codecpar->color_primaries;
+                    seed_frame.avf->color_trc = v_ost->codecpar->color_trc;
+                    use_rust_yuv = true;
+                    have_seed = true;
+                    seed_frame.raw.clear();
+                    seed_frame.raw.shrink_to_fit();
+                    const char *epf = av_get_pix_fmt_name(enc_fmt);
+                    av_log(nullptr, AV_LOG_INFO,
+                           "transcode: Rust strip-fused DNG->YUV enabled "
+                           "(ver=%s codec=%s pix_fmt=%s raw=%ux%u out=%ux%u map=%s)\n",
+                           prf_rs_version(),
+                           (enc && enc->codec && enc->codec->name) ? enc->codec->name : "unknown",
+                           epf ? epf : "unknown",
+                           rs_meta.raw_w, rs_meta.raw_h, rs_meta.out_w, rs_meta.out_h,
+                           dngmap == DngMap::APPLE_LOG ? "applelog" : "none");
+                } else {
+                    av_log(nullptr, AV_LOG_INFO,
+                           "transcode: Rust DNG->YUV fallback to LibRaw+FFmpeg (rc=%d: %s)\n",
+                           yrc, rs_err[0] ? rs_err : "unsupported");
+                    av_frame_free(&seed_frame.avf);
+                    rs_guard.reset();
+                    rs_yuv_candidate = false;
+                }
+            } else {
+                const char *epf = av_get_pix_fmt_name(enc_fmt);
+                av_log(nullptr, AV_LOG_INFO,
+                       "transcode: Rust DNG->YUV fallback to LibRaw+FFmpeg (pix_fmt=%s)\n",
+                       epf ? epf : "unknown");
+                rs_guard.reset();
+                rs_yuv_candidate = false;
+            }
+            if (!use_rust_yuv && !have_seed) {
+                seed_frame.avf = av_frame_alloc();
+                if (!seed_frame.avf) {
+                    result = AVERROR(ENOMEM);
+                    goto done;
+                }
+                std::string zerr;
+                if (dng_decode_to_gbrp16_frame(seed_frame.raw.data(), seed_frame.raw.size(),
+                                               dngq, dngcm, seed_frame.avf,
+                                               zip_w, zip_h, zerr, nullptr, nullptr, dngmap,
+                                               false, &dng_pool_hits, &dng_pool_misses) != 0) {
+                    av_log(nullptr, AV_LOG_ERROR, "transcode: dngzip 首帧解码失败: %s\n",
+                           zerr.c_str());
+                    result = kTranscodeInvalidInput;
+                    goto done;
+                }
+                seed_frame.w = zip_w;
+                seed_frame.h = zip_h;
+                have_seed = true;
+                need_scale = (out_w != zip_w || out_h != zip_h);
+            }
+        }
+#endif
+
+        if (!use_rust_prores && !use_rust_yuv) {
             const AVFilter *buffersrc = avfilter_get_by_name("buffer");
             const AVFilter *buffersink = avfilter_get_by_name("buffersink");
             if (!buffersrc || !buffersink) {
@@ -2850,8 +2979,9 @@ int run_transcode(const TranscodeParams &params)
                                        std::string &e) -> int {
                         return dngzip.read_frame(idx + 1, out_raw, e);
                     };
-                    const int io_threads = (total_frames > 2) ? 2 : 1;
-                    if (!raw_pool.start(total_frames - 1, read_fn, io_threads, 2)) {
+                    const int io_threads = (total_frames > 3) ? 3 : ((total_frames > 2) ? 2 : 1);
+                    const size_t io_depth = (total_frames > 3) ? 3 : 2;
+                    if (!raw_pool.start(total_frames - 1, read_fn, io_threads, io_depth)) {
                         av_log(nullptr, AV_LOG_ERROR,
                                "transcode: Rust DNG 预读队列启动失败: %s\n",
                                raw_pool.last_error().c_str());
@@ -2926,6 +3056,135 @@ int run_transcode(const TranscodeParams &params)
                             goto loop_error;
                         }
                     }
+                    if (audio_ic && astream >= 0 && audio_mode != "drop") {
+                        const int audio_ret = pump_zip_audio((int64_t)i, false);
+                        if (audio_ret == 1) {
+                            if (raw_pool_started) { raw_pool.cancel(); raw_pool.stop(); }
+                            result = 1;
+                            goto done;
+                        }
+                        if (audio_ret < 0) {
+                            ret = audio_ret;
+                            if (raw_pool_started) { raw_pool.cancel(); raw_pool.stop(); }
+                            goto loop_error;
+                        }
+                    }
+                }
+                if (raw_pool_started) raw_pool.stop();
+#endif
+            } else if (use_rust_yuv) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+                // Rust 条带融合 DNG → YUV 直喂编码器主循环(H.265 / H.264 / VP9):
+                //   * 首帧(i=0)直接送 init 阶段已解好的 seed_frame.avf 进 encode_out;
+                //   * 剩余帧(1..N-1)由 3 线程 FrameQueue 预读+inflate 原始 DNG 字节,
+                //     主线程调用 prf_rs_decode_dng_yuv 并行直写可复用 sframe 后送硬编/软编。
+                proresforge::FrameQueue<std::vector<uint8_t>> raw_pool;
+                bool raw_pool_started = false;
+                if (total_frames > 1) {
+                    auto read_fn = [&](size_t idx, std::vector<uint8_t> &out_raw,
+                                       std::string &e) -> int {
+                        return dngzip.read_frame(idx + 1, out_raw, e);
+                    };
+                    const int io_threads = (total_frames > 3) ? 3 : ((total_frames > 2) ? 2 : 1);
+                    const size_t io_depth = (total_frames > 3) ? 3 : 2;
+                    if (!raw_pool.start(total_frames - 1, read_fn, io_threads, io_depth)) {
+                        av_log(nullptr, AV_LOG_ERROR,
+                               "transcode: Rust DNG->YUV 预读队列启动失败: %s\n",
+                               raw_pool.last_error().c_str());
+                        result = AVERROR(EIO);
+                        goto done;
+                    }
+                    raw_pool_started = true;
+                }
+
+                std::vector<uint8_t> raw_buf;
+                for (size_t i = 0; i < total_frames; i++) {
+                    if (g_cancel.load(std::memory_order_relaxed)) {
+                        if (raw_pool_started) { raw_pool.cancel(); raw_pool.stop(); }
+                        result = 1;
+                        goto done;
+                    }
+                    if (i == 0) {
+                        av_frame_unref(vp.sframe);
+                        av_frame_move_ref(vp.sframe, seed_frame.avf);
+                        av_frame_free(&seed_frame.avf);
+                    } else {
+                        std::string e;
+                        int rc = raw_pool.next(raw_buf, e);
+                        if (rc != proresforge::FrameQueue<std::vector<uint8_t>>::kNextOk) {
+                            if (rc == proresforge::FrameQueue<std::vector<uint8_t>>::kNextCancelled) {
+                                raw_pool.cancel();
+                                raw_pool.stop();
+                                result = 1;
+                                goto done;
+                            }
+                            av_log(nullptr, AV_LOG_ERROR,
+                                   "transcode: Rust DNG->YUV 序列读取失败(第 %zu 帧): %s\n",
+                                   i + 1, e.c_str());
+                            raw_pool.cancel();
+                            raw_pool.stop();
+                            result = kTranscodeInvalidInput;
+                            goto loop_error;
+                        }
+                        if (!vp.sframe->buf[0] || !av_frame_is_writable(vp.sframe) ||
+                            vp.sframe->format != enc->pix_fmt ||
+                            vp.sframe->width != out_w || vp.sframe->height != out_h) {
+                            av_frame_unref(vp.sframe);
+                            vp.sframe->format = enc->pix_fmt;
+                            vp.sframe->width = out_w;
+                            vp.sframe->height = out_h;
+                            ret = av_frame_get_buffer(vp.sframe, 32);
+                            if (ret < 0) {
+                                raw_pool.cancel();
+                                raw_pool.stop();
+                                goto loop_error;
+                            }
+                        }
+                        PrfRsFrameMeta cur_meta{};
+                        char rs_err[256] = {0};
+                        const int32_t erc = prf_rs_decode_dng_yuv(
+                            rs_guard.sess, raw_buf.data(), raw_buf.size(),
+                            rs_pix_fmt,
+                            vp.sframe->data[0], (size_t)vp.sframe->linesize[0],
+                            vp.sframe->data[1], (size_t)vp.sframe->linesize[1],
+                            vp.sframe->data[2], (size_t)vp.sframe->linesize[2],
+                            &cur_meta, rs_err, sizeof(rs_err));
+                        if (erc != PRF_RS_OK) {
+                            av_log(nullptr, AV_LOG_ERROR,
+                                   "transcode: Rust DNG->YUV 解码失败(第 %zu 帧, rc=%d): %s\n",
+                                   i + 1, erc, rs_err[0] ? rs_err : "unknown");
+                            raw_pool.cancel();
+                            raw_pool.stop();
+                            result = kTranscodeInvalidInput;
+                            goto loop_error;
+                        }
+                        if ((int)cur_meta.out_w != out_w || (int)cur_meta.out_h != out_h) {
+                            av_log(nullptr, AV_LOG_ERROR,
+                                   "transcode: zip 第 %zu 帧尺寸与首帧不一致(%ux%u vs %dx%d)\n",
+                                   i + 1, cur_meta.out_w, cur_meta.out_h, out_w, out_h);
+                            raw_pool.cancel();
+                            raw_pool.stop();
+                            result = kTranscodeInvalidInput;
+                            goto loop_error;
+                        }
+                        vp.sframe->color_range = AVCOL_RANGE_MPEG;
+                        vp.sframe->colorspace = v_ost->codecpar->color_space;
+                        vp.sframe->color_primaries = v_ost->codecpar->color_primaries;
+                        vp.sframe->color_trc = v_ost->codecpar->color_trc;
+                    }
+                    vp.sframe->pts = (int64_t)i;
+                    ret = encode_out(&vp);
+                    if (ret < 0) {
+                        if (raw_pool_started) { raw_pool.cancel(); raw_pool.stop(); }
+                        goto loop_error;
+                    }
+                    vp.frames++;
+                    double pct = (vp.rep.total > 0)
+                        ? (100.0 * (double)vp.frames / (double)vp.rep.total)
+                        : 0.0;
+                    if (pct > 100.0) pct = 100.0;
+                    vp.rep((int)(pct + 0.5), "decode", vp.frames);
+
                     if (audio_ic && astream >= 0 && audio_mode != "drop") {
                         const int audio_ret = pump_zip_audio((int64_t)i, false);
                         if (audio_ret == 1) {
