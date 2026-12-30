@@ -135,6 +135,9 @@ jobs:
               req = [
                   'scripts/build-ffmpeg-android.sh',
                   'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch',
+                  'scripts/build-rust-android.sh',
+                  'crates/prf-dng-engine/Cargo.toml',
+                  'app/src/main/cpp/prf_dng_rs.h',
                   'app/src/main/cpp/prebuilt/BUILDINFO',
                   'app/src/main/cpp/shaders/color_fused_spv.h',
                   'LICENSE',
@@ -301,6 +304,26 @@ jobs:
             bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${abi}" \
               --abi "${abi}" --ndk-bin "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           done
+
+      - name: Restore Cargo cache for Rust DNG->ProRes engine
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/prf-dng-engine/target
+          key: ${{ runner.os }}-cargo-prf-dng-android-${{ hashFiles('crates/prf-dng-engine/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-prf-dng-android-
+
+      - name: Cross-compile Rust strip-fused DNG->ProRes engine (arm64-v8a + armeabi-v7a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          bash scripts/build-rust-android.sh all
 
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon

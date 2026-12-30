@@ -68,6 +68,7 @@ jobs:
           set -euo pipefail
           shellcheck -S error scripts/*.sh
           shellcheck -S warning \
+            scripts/build-rust-android.sh \
             scripts/compile-shaders.sh \
             scripts/test-host-cpp.sh \
             scripts/test-gpu-parity.sh \
@@ -181,3 +182,109 @@ jobs:
 
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+  rust-dng-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg and AArch64 QEMU cross-test toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            qemu-user \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross
+          ffmpeg -version | head -n 2
+          qemu-aarch64 --version | head -n 1
+
+      - name: Set up Rust toolchain and cross targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustup target add \
+            aarch64-linux-android \
+            armv7-linux-androideabi \
+            aarch64-unknown-linux-gnu
+          rustc --version
+          cargo --version
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/prf-dng-engine/target
+          key: ${{ runner.os }}-cargo-prf-dng-${{ hashFiles('crates/prf-dng-engine/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-prf-dng-
+
+      - name: Format, clippy, FFmpeg parity tests & Android target checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/prf-dng-engine
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+          cargo check --lib --target aarch64-linux-android --release
+          cargo check --lib --target armv7-linux-androideabi --release
+          cargo build --lib --release
+
+      - name: Run AArch64 NEON clippy & live qemu-aarch64 parity tests
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+        run: |
+          set -euo pipefail
+          cd crates/prf-dng-engine
+          cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings
+          cargo test --target aarch64-unknown-linux-gnu --release --lib
+          cargo test --target aarch64-unknown-linux-gnu --release --test ffmpeg_parity -- --skip 4k
+
+      - name: Verify C++17 FFI header link against libprf_dng_engine.a
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_FFI="$(mktemp -d)"
+          trap 'rm -rf "$TMP_FFI"' EXIT
+          cat > "$TMP_FFI/ffi_smoke.cpp" <<'CPP'
+          #include <cassert>
+          #include <cstdio>
+          #include <cstring>
+          #include "prf_dng_rs.h"
+          int main() {
+              const char *v = prf_rs_version();
+              assert(v != nullptr && std::strlen(v) > 0);
+              PrfRsConfig cfg{};
+              cfg.prores_profile = PRF_RS_PRORES_HQ;
+              cfg.dng_quality = PRF_RS_DNGQ_BALANCED;
+              cfg.dng_color = PRF_RS_DNGCOLOR_CAMERA;
+              cfg.dng_map = PRF_RS_DNGMAP_APPLE_LOG;
+              cfg.threads = 2;
+              char err[256] = {0};
+              PrfRsSession *s = prf_rs_session_create(&cfg, err, sizeof(err));
+              assert(s != nullptr);
+              PrfRsFrameMeta meta{};
+              const uint8_t junk[8] = {0};
+              int32_t rc = prf_rs_probe_dng(s, junk, sizeof(junk), &meta, err, sizeof(err));
+              assert(rc != PRF_RS_OK);
+              prf_rs_session_destroy(s);
+              std::printf("[ok] C++17 FFI link & smoke passed (ver=%s)\n", v);
+              return 0;
+          }
+          CPP
+          g++ -std=c++17 -Wall -Wextra -Werror \
+            -Iapp/src/main/cpp \
+            "$TMP_FFI/ffi_smoke.cpp" \
+            crates/prf-dng-engine/target/release/libprf_dng_engine.a \
+            -lpthread -ldl -lm \
+            -o "$TMP_FFI/ffi_smoke"
+          "$TMP_FFI/ffi_smoke"
