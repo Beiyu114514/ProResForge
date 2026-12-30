@@ -17,13 +17,17 @@ pub mod error;
 pub mod fdct;
 pub mod ffi;
 pub mod ljpeg;
+pub mod mcraw;
+pub mod mcraw_codec;
+pub mod mcraw_json;
 pub mod pipeline;
 pub mod prores;
 pub mod tiff_dng;
 
-pub use color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap};
+pub use color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap, LensShadingMap};
 pub use demosaic::DngQuality;
 pub use error::{EngineError, Result};
+pub use mcraw::{is_mcraw_magic, McrawProbeInfo, McrawReader};
 pub use pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
 pub use prores::ProresProfile;
 
@@ -148,6 +152,7 @@ mod tests {
             illuminant_2: 17,
             as_shot_neutral: Some([0.47506, 1.0, 0.79662]),
             as_shot_white_xy: None,
+            lens_shading: None,
         };
 
         let p = FrameColorParams::from_dng(&meta, &[], DngColorMode::Camera, DngMap::None);
@@ -538,6 +543,7 @@ mod tests {
             illuminant_2: 0,
             as_shot_neutral: Some(asn),
             as_shot_white_xy: None,
+            lens_shading: None,
         };
 
         let mut bayer = Vec::new();
@@ -772,5 +778,106 @@ mod tests {
         pack_uv420_f32_to_nv12(&u0, &u1, &v0, &v1, &mut gnv, 25);
         pack_uv420_f32_to_nv12_scalar(&u0, &u1, &v0, &v1, &mut env, 25);
         assert_eq!(gnv, env, "pack_uv420_f32_to_nv12 NEON mismatch");
+    }
+
+    #[test]
+    fn lens_shading_neon_and_half_size_match_exact_bilinear_all_cfa() {
+        use crate::color::FrameColorParams;
+        use crate::demosaic::{
+            demosaic_row_half_size_shaded, normalize_bayer_row_padded_shaded,
+            normalize_bayer_row_padded_shaded_scalar,
+        };
+        use crate::tiff_dng::CfaPattern;
+
+        let mw = 17usize;
+        let mh = 13usize;
+        let make_ch = |corner_gain: f32| -> Vec<f32> {
+            let mut v = Vec::with_capacity(mw * mh);
+            for gy in 0..mh {
+                let ny = (gy as f32 / (mh - 1) as f32) * 2.0 - 1.0;
+                for gx in 0..mw {
+                    let nx = (gx as f32 / (mw - 1) as f32) * 2.0 - 1.0;
+                    let r2 = (nx * nx + ny * ny) * 0.5;
+                    v.push(1.05 + (corner_gain - 1.05) * r2);
+                }
+            }
+            v
+        };
+        let raw_chs = [make_ch(4.5), make_ch(3.8), make_ch(3.7), make_ch(3.5)];
+        let color = FrameColorParams {
+            black: [64.0, 64.0, 63.0, 64.0],
+            scale: [1.9 / 959.0, 1.0 / 959.0, 1.0 / 959.0, 1.5 / 959.0],
+            cam_to_target: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+            apply_apple_log: false,
+        };
+
+        for cfa in [
+            CfaPattern::RGGB,
+            CfaPattern::GRBG,
+            CfaPattern::GBRG,
+            CfaPattern::BGGR,
+        ] {
+            // Test center-crop mapping (e.g. 134x98 cropped inside 160x120 full sensor).
+            let (w, h) = (134usize, 98usize);
+            let ls = LensShadingMap::from_camera2_rgbg(
+                cfa,
+                mw,
+                mh,
+                raw_chs.clone(),
+                w as u32,
+                h as u32,
+                160,
+                120,
+            )
+            .unwrap();
+            // Minimum normalized gain must be 1.0 (center exposure preserved).
+            let center_g = ls.sample_cell(0, w / 2, h / 2);
+            assert!((center_g - 1.0).abs() < 0.05, "center gain {center_g}");
+
+            let mut bayer = vec![0u16; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    bayer[y * w + x] = (80 + ((x * 11 + y * 7) % 350)) as u16;
+                }
+            }
+            let mut got = vec![0.0f32; w + 4];
+            let mut exp = vec![0.0f32; w + 4];
+            for y in [-1isize, 0, 1, 27, 48, 97, 98] {
+                normalize_bayer_row_padded_shaded(&bayer, w, h, y, &color, Some(&ls), &mut got);
+                normalize_bayer_row_padded_shaded_scalar(&bayer, w, h, y, &color, &ls, &mut exp);
+                for x in 0..(w + 4) {
+                    assert!(
+                        (got[x] - exp[x]).abs() < 1e-5,
+                        "shaded normalize mismatch cfa={cfa:?} y={y} x={x}: {} vs {}",
+                        got[x],
+                        exp[x]
+                    );
+                }
+            }
+            // Verify half-size shaded row matches direct bilinear sample_cell.
+            let mut half_rgb = vec![[0.0f32; 3]; w / 2];
+            demosaic_row_half_size_shaded(&bayer, w, h, 3, cfa, &color, Some(&ls), &mut half_rgb);
+            for (hx, &px) in half_rgb.iter().enumerate() {
+                let (x0, x1, y0, y1) = (hx * 2, hx * 2 + 1, 6, 7);
+                let mut ref_acc = [0.0f32; 3];
+                for &(cx, cy, cell) in &[
+                    (x0, y0, 0usize),
+                    (x1, y0, 1usize),
+                    (x0, y1, 2usize),
+                    (x1, y1, 3usize),
+                ] {
+                    let g = ls.sample_cell(cell, cx, cy);
+                    let v =
+                        ((bayer[cy * w + cx] as f32 - color.black[cell]) * color.scale[cell] * g)
+                            .clamp(0.0, 1.0);
+                    ref_acc[cfa.0[cell] as usize] += v;
+                }
+                ref_acc[1] *= 0.5;
+                for c in 0..3 {
+                    assert!((px[c] - ref_acc[c]).abs() < 1e-5);
+                }
+            }
+        }
     }
 }

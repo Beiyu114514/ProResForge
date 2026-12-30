@@ -42,6 +42,9 @@ class HomeViewModelLogicTest {
         assertTrue(isZipFileName("CLIP.ZIP"))
         assertFalse(isZipFileName("clip.mov"))
         assertFalse(isZipFileName("zip"))
+        assertTrue(isMcrawFileName("261230_VIDEO.mcraw"))
+        assertTrue(isMcrawFileName("CLIP.MCRAW"))
+        assertFalse(isMcrawFileName("clip.zip"))
     }
 
     @Test

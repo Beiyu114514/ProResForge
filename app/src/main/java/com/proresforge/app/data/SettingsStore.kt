@@ -72,6 +72,11 @@ class SettingsStore(context: Context) {
         get() = enumOr(prefs.getString(KEY_DNGMAP, null), DngMap.NONE)
         set(value) = prefs.edit().putString(KEY_DNGMAP, value.name).apply()
 
+    /** MotionCam `.mcraw` 是否启用内嵌 lensShadingMap 暗角/偏色校正(默认开启)。 */
+    var mcrawLensShading: Boolean
+        get() = prefs.getBoolean(KEY_MCRAW_LENS_SHADING, true)
+        set(value) = prefs.edit().putBoolean(KEY_MCRAW_LENS_SHADING, value).apply()
+
     /** 最近一次成功暂存的 LUT uri。 */
     var lastLutUri: String?
         get() = prefs.getString(KEY_LUT_URI, null)
@@ -102,6 +107,7 @@ class SettingsStore(context: Context) {
         const val KEY_DNGQ = "dng_quality"
         const val KEY_DNGCOLOR = "dng_color"
         const val KEY_DNGMAP = "dng_map"
+        const val KEY_MCRAW_LENS_SHADING = "mcraw_lens_shading"
         const val KEY_THEME_MODE = "theme_mode"
     }
 }

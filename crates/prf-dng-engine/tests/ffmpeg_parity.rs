@@ -582,6 +582,7 @@ fn ljpeg_tiled_dng_applelog_prores_hq_decodes_cleanly_with_exact_18pct_gray_anch
         lut: None,
         lut_intensity: 0.0,
         threads: 4,
+        apply_lens_shading: true,
     })
     .unwrap();
 
@@ -646,6 +647,7 @@ fn all_four_prores_profiles_and_non_mb_aligned_1080p_and_lut_decode_cleanly() {
             lut: Some(lut.clone()),
             lut_intensity: 0.65,
             threads: 4,
+            apply_lens_shading: true,
         })
         .unwrap();
         let (pkt, meta) = sess.encode_dng(&dng).expect("encode profile");
@@ -667,6 +669,7 @@ fn all_four_prores_profiles_and_non_mb_aligned_1080p_and_lut_decode_cleanly() {
         lut: None,
         lut_intensity: 0.0,
         threads: 4,
+        apply_lens_shading: true,
     })
     .unwrap();
     let (pkt, meta) = sess_scale.encode_dng(&dng).expect("encode scaled");
@@ -700,6 +703,7 @@ fn gradient_psnr_against_ideal_prores_hq_exceeds_50db() {
         lut: None,
         lut_intensity: 0.0,
         threads: 4,
+        apply_lens_shading: true,
     })
     .unwrap();
     let (pkt, meta) = sess.encode_dng(&dng).unwrap();
@@ -806,6 +810,7 @@ fn blown_out_window_10bit_dng_decodes_neutral_white_in_ffmpeg() {
         lut: None,
         lut_intensity: 0.0,
         threads: 4,
+        apply_lens_shading: true,
     })
     .unwrap();
     let (pkt, meta) = sess.encode_dng(&dng).expect("encode 10-bit highlight DNG");
@@ -854,6 +859,7 @@ fn unsupported_dng_returns_unsupported_for_libraw_fallback() {
         lut: None,
         lut_intensity: 0.0,
         threads: 2,
+        apply_lens_shading: true,
     })
     .unwrap();
     let err = sess.probe(&dng).unwrap_err();
@@ -892,6 +898,7 @@ fn ffi_roundtrip_and_4k_benchmark() {
         lut_path: ptr::null(),
         lut_intensity: 0.0,
         threads: 0, // auto all cores
+        disable_lens_shading: 0,
     };
 
     let mut err_buf = [0 as std::os::raw::c_char; 256];
@@ -1007,6 +1014,7 @@ fn high_entropy_4k_textured_dng_decodes_cleanly_and_handles_slice_budget() {
         lut: None,
         lut_intensity: 0.0,
         threads: 0,
+        apply_lens_shading: true,
     })
     .unwrap();
 
@@ -1064,6 +1072,7 @@ fn ffi_decode_dng_yuv_all_four_formats_and_non_mb_aligned_dims() {
         lut_path: std::ptr::null(),
         lut_intensity: 0.0,
         threads: 4,
+        disable_lens_shading: 0,
     };
     let mut err = [0 as std::os::raw::c_char; 256];
     let sess = unsafe { prf_rs_session_create(&cfg, err.as_mut_ptr(), err.len()) };

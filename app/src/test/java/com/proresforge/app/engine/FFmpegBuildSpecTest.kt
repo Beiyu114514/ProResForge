@@ -216,6 +216,45 @@ class FFmpegBuildSpecTest {
     }
 
     @Test
+    fun mcrawEmitsSrcMcrawAndPreservesNativeTimestampFps() {
+        val mcrawFacts = facts(
+            codec = "mcraw",
+            container = "mcraw",
+            fpsNum = 30305,
+            fpsDen = 1000,
+        )
+        assertTrue(mcrawFacts.isMcraw)
+        assertTrue(mcrawFacts.isDngZip)
+        val out = parse(
+            SpecBuilder.buildSpec(
+                spec(
+                    audio = AudioMode.COPY,
+                    fps = FpsMode.ORIG,
+                    dngQuality = DngQuality.BALANCED,
+                    dngColor = DngColorMode.CAMERA,
+                    dngMap = DngMap.APPLE_LOG,
+                ),
+                mcrawFacts,
+            )
+        )
+        assertEquals("mcraw", out["src"])
+        assertEquals("1", out["dngq"])
+        assertEquals("camera", out["dngcolor"])
+        assertEquals("applelog", out["dngmap"])
+        assertEquals(30305, out.geti("fpsnum"))
+        assertEquals(1000, out.geti("fpsden"))
+        assertEquals("copy", out["audio"])
+
+        val noShade = parse(
+            SpecBuilder.buildSpec(
+                spec(fps = FpsMode.ORIG).copy(mcrawLensShading = false),
+                mcrawFacts,
+            )
+        )
+        assertEquals("mcraw_noshade", noShade["src"])
+    }
+
+    @Test
     fun lutLinesWrittenOnlyWithLutPath() {
         val with = parse(SpecBuilder.buildSpec(spec(lutPath = "/data/luts/a.cube", lutIntensity = 0.5f), facts()))
         assertEquals("/data/luts/a.cube", with["lut"])

@@ -129,9 +129,14 @@ object SpecBuilder {
             sb.append("lutint=").append(formatLutIntensity(spec.lutIntensity)).append('\n')
         }
         if (facts.isDngZip) {
-            // DNG 序列 zip: native 跳过视频 avformat,走 dngzip + LibRaw;
-            // 音频若存在则由同一个 DngZip 成员 audio.wav 提供。
-            sb.append("src=dngzip\n")
+            // DNG 序列 zip 或 MotionCam .mcraw: native 跳过视频 avformat,走原生 RAW 管线;
+            // 音频若存在则由 ZIP audio.wav 或 .mcraw 内嵌音频流提供。
+            val srcTag = when {
+                facts.isMcraw && !spec.mcrawLensShading -> "mcraw_noshade"
+                facts.isMcraw -> "mcraw"
+                else -> "dngzip"
+            }
+            sb.append("src=").append(srcTag).append('\n')
             sb.append("dngq=").append(spec.dngQuality.specValue()).append('\n')
             sb.append("dngcolor=").append(spec.dngColor.specValue()).append('\n')
             sb.append("dngmap=").append(spec.dngMap.specValue()).append('\n')

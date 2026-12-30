@@ -8,11 +8,159 @@
 //!   `app/src/main/cpp/pf_color_ref.h` and `shaders/color_fused.comp`.
 
 use crate::error::{EngineError, Result};
-use crate::tiff_dng::DngMetadata;
+use crate::tiff_dng::{CfaPattern, DngMetadata};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::Read;
 use std::sync::OnceLock;
+
+/// Per-frame 2D optical lens-shading (vignette & color-cast) gain map parsed from
+/// Android Camera2 / MotionCam `.mcraw` `lensShadingMap`.
+///
+/// Pre-reordered into Bayer 2x2 cell order `[cell(0,0), cell(1,0), cell(0,1), cell(1,1)]`,
+/// normalized so minimum gain == `1.0` (preserving center exposure and neutral white highlight
+/// clipping), with center-crop coordinate mapping from `originalWidth x originalHeight` ->
+/// active `width x height`.
+#[derive(Debug, Clone)]
+pub struct LensShadingMap {
+    pub map_w: usize,
+    pub map_h: usize,
+    /// Four `map_w * map_h` row-major grids indexed by Bayer 2x2 cell `((y & 1) << 1) | (x & 1)`.
+    pub cell_grids: [Vec<f32>; 4],
+    /// Linear coordinate mapping `u = x * u_scale + u_offset`, `v = y * v_scale + v_offset`.
+    pub u_scale: f32,
+    pub u_offset: f32,
+    pub v_scale: f32,
+    pub v_offset: f32,
+}
+
+impl LensShadingMap {
+    /// Construct and validate from Android Camera2 `[R, G_even(Gr), G_odd(Gb), B]` grids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_camera2_rgbg(
+        cfa: CfaPattern,
+        map_w: usize,
+        map_h: usize,
+        channels: [Vec<f32>; 4],
+        active_w: u32,
+        active_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+    ) -> Option<Self> {
+        if !(2..=64).contains(&map_w) || !(2..=64).contains(&map_h) {
+            return None;
+        }
+        let expected = map_w.checked_mul(map_h)?;
+        let mut min_gain = f32::INFINITY;
+        for ch in &channels {
+            if ch.len() != expected {
+                return None;
+            }
+            for &g in ch {
+                if !g.is_finite() || g <= 0.0 {
+                    return None;
+                }
+                if g < min_gain {
+                    min_gain = g;
+                }
+            }
+        }
+        if !min_gain.is_finite() || min_gain <= 0.0 {
+            return None;
+        }
+        let inv_min = if min_gain > 1.0 { 1.0 / min_gain } else { 1.0 };
+        let norm_ch: [Vec<f32>; 4] = std::array::from_fn(|i| {
+            channels[i]
+                .iter()
+                .map(|&g| (g * inv_min).clamp(1.0, 16.0))
+                .collect()
+        });
+
+        let cam2_for_cell = |cell: usize| -> usize {
+            match cfa.0[cell] {
+                0 => 0, // R
+                2 => 3, // B
+                _ => {
+                    let row_base = cell & !1;
+                    let row_has_red = cfa.0[row_base] == 0 || cfa.0[row_base | 1] == 0;
+                    if row_has_red {
+                        1 // Gr (G_even)
+                    } else {
+                        2 // Gb (G_odd)
+                    }
+                }
+            }
+        };
+        let cell_grids = std::array::from_fn(|cell| norm_ch[cam2_for_cell(cell)].clone());
+
+        let aw = active_w.max(2);
+        let ah = active_h.max(2);
+        let ow = orig_w.max(aw);
+        let oh = orig_h.max(ah);
+        let ox = (ow - aw) as f32 * 0.5;
+        let oy = (oh - ah) as f32 * 0.5;
+        let u_scale = (map_w - 1) as f32 / (ow - 1) as f32;
+        let u_offset = ox * u_scale;
+        let v_scale = (map_h - 1) as f32 / (oh - 1) as f32;
+        let v_offset = oy * v_scale;
+
+        Some(Self {
+            map_w,
+            map_h,
+            cell_grids,
+            u_scale,
+            u_offset,
+            v_scale,
+            v_offset,
+        })
+    }
+
+    /// Exact bilinear sample for Bayer cell `cell` (`0..4`) at active pixel `(x, y)`.
+    #[inline(always)]
+    pub fn sample_cell(&self, cell: usize, x: usize, y: usize) -> f32 {
+        let max_u = (self.map_w - 1) as f32;
+        let max_v = (self.map_h - 1) as f32;
+        let u = (x as f32 * self.u_scale + self.u_offset).clamp(0.0, max_u);
+        let v = (y as f32 * self.v_scale + self.v_offset).clamp(0.0, max_v);
+        let u0 = (u as usize).min(self.map_w - 2);
+        let v0 = (v as usize).min(self.map_h - 2);
+        let du = u - u0 as f32;
+        let dv = v - v0 as f32;
+        let grid = &self.cell_grids[cell];
+        let row0 = v0 * self.map_w + u0;
+        let row1 = row0 + self.map_w;
+        let top = grid[row0] + (grid[row0 + 1] - grid[row0]) * du;
+        let bot = grid[row1] + (grid[row1 + 1] - grid[row1]) * du;
+        top + (bot - top) * dv
+    }
+
+    /// Vertically interpolate the two Bayer cells (`c0`, `c1`) of row `y` into tiny stack arrays
+    /// (`out0[..map_w]`, `out1[..map_w]`) so horizontal evaluation runs as piecewise-linear spans.
+    #[inline]
+    pub fn interp_row_1d(
+        &self,
+        y: usize,
+        c0: usize,
+        c1: usize,
+        out0: &mut [f32; 64],
+        out1: &mut [f32; 64],
+    ) {
+        let max_v = (self.map_h - 1) as f32;
+        let v = (y as f32 * self.v_scale + self.v_offset).clamp(0.0, max_v);
+        let v0 = (v as usize).min(self.map_h - 2);
+        let dv = v - v0 as f32;
+        let g0 = &self.cell_grids[c0];
+        let g1 = &self.cell_grids[c1];
+        let r0 = v0 * self.map_w;
+        let r1 = r0 + self.map_w;
+        for col in 0..self.map_w {
+            let a0 = g0[r0 + col];
+            out0[col] = a0 + (g0[r1 + col] - a0) * dv;
+            let b0 = g1[r0 + col];
+            out1[col] = b0 + (g1[r1 + col] - b0) * dv;
+        }
+    }
+}
 
 const MAX_LUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 

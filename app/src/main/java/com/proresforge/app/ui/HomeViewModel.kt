@@ -95,6 +95,8 @@ class HomeViewModel internal constructor(
         /** DNG 序列 zip:白平衡策略(契约 §10.6)。 */
         val dngColor: DngColorMode = DngColorMode.CAMERA,
         val dngMap: DngMap = DngMap.NONE,
+        /** MotionCam `.mcraw` 镜头暗角/偏色校正开关(默认开启)。 */
+        val mcrawLensShading: Boolean = true,
         val outputDirName: String? = null,
         val busy: Boolean = false,
         val message: String? = null,
@@ -135,6 +137,7 @@ class HomeViewModel internal constructor(
             dngQuality = settings.dngQuality,
             dngColor = settings.dngColor,
             dngMap = settings.dngMap,
+            mcrawLensShading = settings.mcrawLensShading,
             outputDirName = outputDir.treeUri.value?.let(::treeDisplayName),
             busy = false,
             message = null,
@@ -279,14 +282,17 @@ class HomeViewModel internal constructor(
     // ---------- 快捷配方与历史复用 ----------
 
     fun applyPreset(preset: TranscodePreset) {
-        val hasZip = _state.value.hasDngZip
+        // 仅无内嵌帧率的 DNG zip 需要把 ORIG 换成显式 25/30fps;.mcraw 自带精确时间戳帧率,可保留 ORIG。
+        val hasFpslessZip = _state.value.files.any {
+            it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+        }
         val next = when (preset) {
             TranscodePreset.ARCHIVE -> _state.value.copy(
                 format = OutFormat.H265,
                 tier = QualityTier.HIGH,
                 tenBit = true,
                 scale = ScaleMode.ORIG,
-                fps = if (hasZip) FpsMode.F25 else FpsMode.ORIG,
+                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
                 audio = AudioMode.COPY,
             )
 
@@ -295,7 +301,7 @@ class HomeViewModel internal constructor(
                 tier = QualityTier.MEDIUM,
                 tenBit = false,
                 scale = ScaleMode.P1080,
-                fps = if (hasZip) FpsMode.F30 else FpsMode.ORIG,
+                fps = if (hasFpslessZip) FpsMode.F30 else FpsMode.ORIG,
                 audio = AudioMode.AAC,
             )
 
@@ -304,7 +310,7 @@ class HomeViewModel internal constructor(
                 tier = QualityTier.HIGH,
                 tenBit = false,
                 scale = ScaleMode.ORIG,
-                fps = if (hasZip) FpsMode.F25 else FpsMode.ORIG,
+                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
                 audio = AudioMode.COPY,
             )
 
@@ -322,7 +328,7 @@ class HomeViewModel internal constructor(
                 tier = QualityTier.HIGH,
                 tenBit = false,
                 scale = ScaleMode.ORIG,
-                fps = FpsMode.F25,
+                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
                 audio = AudioMode.COPY,
                 dngQuality = DngQuality.BALANCED,
                 dngColor = DngColorMode.CAMERA,
@@ -338,9 +344,12 @@ class HomeViewModel internal constructor(
         val current = _state.value
         val supports10Bit = FormatCatalog.spec(item.format).supports10Bit
         val matchedFps = FpsMode.entries.firstOrNull { it.fps == item.fps } ?: FpsMode.ORIG
+        val hasFpslessZip = current.files.any {
+            it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+        }
         val resolvedFps = when {
-            current.hasDngZip && matchedFps == FpsMode.ORIG -> FpsMode.F25
-            !current.hasDngZip && matchedFps !in FpsMode.standard -> FpsMode.ORIG
+            hasFpslessZip && matchedFps == FpsMode.ORIG -> FpsMode.F25
+            !hasFpslessZip && matchedFps !in FpsMode.standard -> FpsMode.ORIG
             else -> matchedFps
         }
         val needsLutRepick = !item.lutName.isNullOrEmpty() && current.lut?.title != item.lutName
@@ -423,6 +432,11 @@ class HomeViewModel internal constructor(
     fun setFaststart(v: Boolean) {
         _state.update { it.copy(faststart = v) }
         settings.faststart = v
+    }
+
+    fun setMcrawLensShading(v: Boolean) {
+        _state.update { it.copy(mcrawLensShading = v) }
+        settings.mcrawLensShading = v
     }
 
     // ---------- LUT ----------
@@ -508,12 +522,14 @@ class HomeViewModel internal constructor(
             val durationUs = facts.durationUs
             if (durationUs > 0) durationUs * 2 / 5 else 0L
         }
+        val previewDngMap = _state.value.dngMap.ordinal or
+            (if (facts.isMcraw && !_state.value.mcrawLensShading) 0x100 else 0)
         return runCatching {
             mediaProbe.previewJpeg(
                 target.uri, atUs, lutPath, intensity, graded, PREVIEW_MAX_W,
                 _state.value.dngQuality.ordinal,
                 _state.value.dngColor.ordinal,
-                _state.value.dngMap.ordinal,
+                previewDngMap,
             )
         }.getOrNull()
     }
@@ -600,6 +616,7 @@ class HomeViewModel internal constructor(
                         dngQuality = snapshot.dngQuality,
                         dngColor = snapshot.dngColor,
                         dngMap = snapshot.dngMap,
+                        mcrawLensShading = snapshot.mcrawLensShading,
                     )
                 }
                 val ids = JobBus.enqueue(specs)
@@ -680,15 +697,19 @@ class HomeViewModel internal constructor(
         /** 预览图最大边(缩略图,控制 nativePreview 成本)。 */
         const val PREVIEW_MAX_W = 960
 
-        /** 值得进 native 探测的封装(FFmpeg 有 demuxer);之外的(.mcraw 等)直接判不可解析。 */
+        /** 值得进 native 探测的封装(FFmpeg / DNG ZIP / MotionCam .mcraw)。 */
         val PROBEABLE_EXTENSIONS =
-            setOf("mov", "mp4", "mxf", "m4v", "webm", "mkv", "avi", "zip")
+            setOf("mov", "mp4", "mxf", "m4v", "webm", "mkv", "avi", "zip", "mcraw")
     }
 }
 
 /** 文件名是否为 DNG 序列 zip 扩展名(与 HomeViewModel / HomeScreen 共用)。 */
 internal fun isZipFileName(name: String): Boolean =
     name.substringAfterLast('.', "").equals("zip", ignoreCase = true)
+
+/** 文件名是否为 MotionCam `.mcraw` 扩展名。 */
+internal fun isMcrawFileName(name: String): Boolean =
+    name.substringAfterLast('.', "").equals("mcraw", ignoreCase = true)
 
 /** 判断当前参数是否命中某个一键快捷配方(用于高亮快捷配方卡片)。 */
 internal fun detectActivePreset(
@@ -736,7 +757,7 @@ internal fun shouldResetFpsForSelection(
     currentFps: FpsMode,
 ): Boolean {
     fun HomeViewModel.PickedFile.isDngZipOrPending(): Boolean =
-        facts?.isDngZip == true || (!probed && isZipFileName(name))
+        (facts?.let { f -> f.isDngZip && !f.isMcraw } == true) || (!probed && isZipFileName(name))
     val prevHasZip = previousFiles.any { it.isDngZipOrPending() }
     val nextHasZip = nextFiles.any { it.isDngZipOrPending() }
     return prevHasZip && !nextHasZip && currentFps !in FpsMode.standard

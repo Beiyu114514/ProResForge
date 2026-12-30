@@ -220,6 +220,7 @@ fun HomeScreen(
         state.dngQuality,
         state.dngColor,
         state.dngMap,
+        state.mcrawLensShading,
     )
     var beforeBitmap by remember(basePreviewKey) { mutableStateOf<ImageBitmap?>(null) }
     var loadingBefore by remember(basePreviewKey) { mutableStateOf(false) }
@@ -255,13 +256,15 @@ fun HomeScreen(
     }
 
     val zipFacts = state.files.firstOrNull { it.facts?.isDngZip == true }?.facts
+    val hasMcraw = state.files.any { it.facts?.isMcraw == true }
+    val hasFpslessDngZip = state.files.any { it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true }
     val hasBadFiles = state.files.any { it.probed && it.facts == null }
     val activePreset = remember(state) { detectActivePreset(state) }
 
-    // R12-10:当批次全部探完且不再含有效 DNG zip 时,将 zip 专属帧率(48/50)归位 ORIG
+    // R12-10:当批次全部探完且不再含无帧率 DNG zip 时,将 zip 专属帧率(48/50)归位 ORIG
     val allProbed = state.files.all { it.probed }
-    LaunchedEffect(state.fps, allProbed, state.files.isNotEmpty(), zipFacts == null) {
-        if (zipFacts == null && state.files.isNotEmpty() && allProbed && state.fps !in FpsMode.standard) {
+    LaunchedEffect(state.fps, allProbed, state.files.isNotEmpty(), !hasFpslessDngZip) {
+        if (!hasFpslessDngZip && state.files.isNotEmpty() && allProbed && state.fps !in FpsMode.standard) {
             vm.setFps(FpsMode.ORIG)
         }
     }
@@ -387,9 +390,12 @@ fun HomeScreen(
                         quality = state.dngQuality,
                         color = state.dngColor,
                         map = state.dngMap,
+                        hasMcraw = hasMcraw,
+                        mcrawLensShading = state.mcrawLensShading,
                         onSelectQuality = vm::setDngQuality,
                         onSelectColor = vm::setDngColor,
                         onSelectMap = vm::setDngMap,
+                        onToggleLensShading = vm::setMcrawLensShading,
                     )
                 }
             }
@@ -399,7 +405,7 @@ fun HomeScreen(
                 FrameAndTimingCard(
                     scale = state.scale,
                     fps = state.fps,
-                    isZipBatch = zipFacts != null,
+                    isZipBatch = hasFpslessDngZip,
                     onSelectScale = vm::setScale,
                     onSelectFps = vm::setFps,
                 )
@@ -576,6 +582,8 @@ private fun BatchClipStrip(
                 )
                 if (file.facts?.isHdr == true) {
                     StatusBadge(text = "HDR", tone = BadgeTone.WARN)
+                } else if (file.facts?.isMcraw == true) {
+                    StatusBadge(text = "MCRAW", tone = BadgeTone.INFO)
                 } else if (file.facts?.isDngZip == true) {
                     StatusBadge(text = "DNG", tone = BadgeTone.INFO)
                 }
@@ -915,7 +923,8 @@ private fun CinemaMonitorCard(
                     if (facts.isDngZip) {
                         val fCount = if (facts.frames > 0) facts.frames else facts.nbFrames
                         if (fCount > 0) MonoSpecPill("${fCount}F")
-                    } else if (facts.fpsNum > 0 && facts.fpsDen > 0) {
+                    }
+                    if (facts.fpsNum > 0 && facts.fpsDen > 0) {
                         MonoSpecPill("%.2f fps".format(Locale.US, facts.fpsNum.toDouble() / facts.fpsDen.toDouble()))
                     }
                     if (facts.durationUs > 0) {
@@ -1381,9 +1390,12 @@ private fun DngPipelineCard(
     quality: DngQuality,
     color: DngColorMode,
     map: DngMap,
+    hasMcraw: Boolean,
+    mcrawLensShading: Boolean,
     onSelectQuality: (DngQuality) -> Unit,
     onSelectColor: (DngColorMode) -> Unit,
     onSelectMap: (DngMap) -> Unit,
+    onToggleLensShading: (Boolean) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
@@ -1425,7 +1437,11 @@ private fun DngPipelineCard(
                         color = cs.onSurface,
                     )
                 }
-                StatusBadge(text = "LibRaw", tone = BadgeTone.INFO, mono = true)
+                StatusBadge(
+                    text = if (hasMcraw) "Rust NEON" else "RAW",
+                    tone = BadgeTone.INFO,
+                    mono = true,
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1465,6 +1481,36 @@ private fun DngPipelineCard(
                     selectedIndex = map.ordinal,
                     onSelect = { onSelectMap(DngMap.entries[it]) },
                 )
+            }
+
+            if (hasMcraw) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.mcraw_lens_shading_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cs.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.mcraw_lens_shading_sub),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textMuted,
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = mcrawLensShading,
+                        onCheckedChange = onToggleLensShading,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = cs.onPrimary,
+                            checkedTrackColor = cs.primary,
+                        ),
+                    )
+                }
             }
         }
     }

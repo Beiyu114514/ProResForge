@@ -248,6 +248,7 @@ jobs:
           cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings
           cargo test --target aarch64-unknown-linux-gnu --release --lib
           cargo test --target aarch64-unknown-linux-gnu --release --test ffmpeg_parity -- --skip 4k
+          cargo test --target aarch64-unknown-linux-gnu --release --test mcraw_parity
 
       - name: Verify C++17 FFI header link against libprf_dng_engine.a
         shell: bash
@@ -276,6 +277,9 @@ jobs:
               const uint8_t junk[8] = {0};
               int32_t rc = prf_rs_probe_dng(s, junk, sizeof(junk), &meta, err, sizeof(err));
               assert(rc != PRF_RS_OK);
+              const uint8_t mc_magic[8] = {'M','O','T','I','O','N',' ',3};
+              assert(prf_rs_mcraw_is_magic(mc_magic, sizeof(mc_magic)) == 1);
+              assert(prf_rs_mcraw_is_magic(junk, sizeof(junk)) == 0);
               prf_rs_session_destroy(s);
               std::printf("[ok] C++17 FFI link & smoke passed (ver=%s)\n", v);
               return 0;

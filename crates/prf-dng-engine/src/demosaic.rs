@@ -9,7 +9,7 @@
 //! * [`demosaic_row_malvar`]: 8 pixels/iter 5x5 Malvar-He-Cutler using `vld2q_f32` + `vfmaq_f32` + `vst3q_f32`.
 //! * [`demosaic_row_half_size`]: 4 quads (8 src pixels/row) per iter using `vld2_u16` + `vst3q_f32`.
 
-use crate::color::FrameColorParams;
+use crate::color::{FrameColorParams, LensShadingMap};
 use crate::tiff_dng::CfaPattern;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +164,217 @@ unsafe fn normalize_bayer_row_padded_neon(
     }
     if x < w {
         dst[x] = ((row[x] as f32 - b0) * s0).clamp(0.0, 1.0);
+    }
+    fill_bayer_halo(out_padded, w);
+}
+
+/// Optional lens-shading-aware variant of [`normalize_bayer_row_padded`].
+/// Zero overhead when `shading` is `None`; when `Some`, evaluates 2D bilinear shading in
+/// piecewise-linear spans across each grid cell (~240 px/span on 4K -> 2 extra vector adds/8 px).
+#[inline]
+pub fn normalize_bayer_row_padded_shaded(
+    bayer: &[u16],
+    w: usize,
+    h: usize,
+    y: isize,
+    color: &FrameColorParams,
+    shading: Option<&LensShadingMap>,
+    out_padded: &mut [f32],
+) {
+    let Some(ls) = shading else {
+        normalize_bayer_row_padded(bayer, w, h, y, color, out_padded);
+        return;
+    };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON (ASIMD) is mandatory on all AArch64 CPUs.
+        unsafe {
+            normalize_bayer_row_padded_shaded_neon(bayer, w, h, y, color, ls, out_padded);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        normalize_bayer_row_padded_shaded_scalar(bayer, w, h, y, color, ls, out_padded);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+pub(crate) fn normalize_bayer_row_padded_shaded_scalar(
+    bayer: &[u16],
+    w: usize,
+    h: usize,
+    y: isize,
+    color: &FrameColorParams,
+    ls: &LensShadingMap,
+    out_padded: &mut [f32],
+) {
+    assert!(out_padded.len() >= w + 4);
+    let cy = clamp_idx(y, h);
+    let row = &bayer[cy * w..(cy + 1) * w];
+    let c0 = (cy & 1) << 1;
+    let c1 = c0 | 1;
+    let b0 = color.black[c0];
+    let s0 = color.scale[c0];
+    let b1 = color.black[c1];
+    let s1 = color.scale[c1];
+
+    let mut g0_1d = [1.0f32; 64];
+    let mut g1_1d = [1.0f32; 64];
+    ls.interp_row_1d(cy, c0, c1, &mut g0_1d, &mut g1_1d);
+    let max_u = (ls.map_w - 1) as f32;
+    let max_seg = ls.map_w - 2;
+
+    let dst = &mut out_padded[2..w + 2];
+    for (x, slot) in dst.iter_mut().enumerate() {
+        let u = (x as f32 * ls.u_scale + ls.u_offset).clamp(0.0, max_u);
+        let u0 = (u as usize).min(max_seg);
+        let du = u - u0 as f32;
+        if (x & 1) == 0 {
+            let gain = g0_1d[u0] + (g0_1d[u0 + 1] - g0_1d[u0]) * du;
+            *slot = ((row[x] as f32 - b0) * (s0 * gain)).clamp(0.0, 1.0);
+        } else {
+            let gain = g1_1d[u0] + (g1_1d[u0 + 1] - g1_1d[u0]) * du;
+            *slot = ((row[x] as f32 - b1) * (s1 * gain)).clamp(0.0, 1.0);
+        }
+    }
+    fill_bayer_halo(out_padded, w);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn normalize_bayer_row_padded_shaded_neon(
+    bayer: &[u16],
+    w: usize,
+    h: usize,
+    y: isize,
+    color: &FrameColorParams,
+    ls: &LensShadingMap,
+    out_padded: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    assert!(out_padded.len() >= w + 4);
+    let cy = clamp_idx(y, h);
+    let row = &bayer[cy * w..(cy + 1) * w];
+    let c0 = (cy & 1) << 1;
+    let c1 = c0 | 1;
+    let b0 = color.black[c0];
+    let s0 = color.scale[c0];
+    let b1 = color.black[c1];
+    let s1 = color.scale[c1];
+
+    let mut g0_1d = [1.0f32; 64];
+    let mut g1_1d = [1.0f32; 64];
+    ls.interp_row_1d(cy, c0, c1, &mut g0_1d, &mut g1_1d);
+
+    let max_u = (ls.map_w - 1) as f32;
+    let max_seg = ls.map_w - 2;
+    let dst = &mut out_padded[2..w + 2];
+    let b_arr = [b0, b1, b0, b1];
+    let v_b = vld1q_f32(b_arr.as_ptr());
+    let v_zero = vdupq_n_f32(0.0);
+    let v_one = vdupq_n_f32(1.0);
+    let row_ptr = row.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    let eval_scalar = |x: usize| -> f32 {
+        let u = (x as f32 * ls.u_scale + ls.u_offset).clamp(0.0, max_u);
+        let u0 = (u as usize).min(max_seg);
+        let du = u - u0 as f32;
+        if (x & 1) == 0 {
+            let gain = g0_1d[u0] + (g0_1d[u0 + 1] - g0_1d[u0]) * du;
+            ((row[x] as f32 - b0) * (s0 * gain)).clamp(0.0, 1.0)
+        } else {
+            let gain = g1_1d[u0] + (g1_1d[u0 + 1] - g1_1d[u0]) * du;
+            ((row[x] as f32 - b1) * (s1 * gain)).clamp(0.0, 1.0)
+        }
+    };
+
+    let mut x = 0usize;
+    for seg in 0..=max_seg {
+        if x >= w {
+            break;
+        }
+        let seg_hi = (seg + 1) as f32;
+        let mut x_end = if seg == max_seg || ls.u_scale <= 0.0 {
+            w
+        } else {
+            let est = ((seg_hi - ls.u_offset) / ls.u_scale).ceil() as isize;
+            est.clamp(x as isize, w as isize) as usize
+        };
+        if seg < max_seg {
+            while x_end > x && ((x_end - 1) as f32 * ls.u_scale + ls.u_offset) >= seg_hi {
+                x_end -= 1;
+            }
+            while x_end < w && (x_end as f32 * ls.u_scale + ls.u_offset) < seg_hi {
+                x_end += 1;
+            }
+        }
+        if x_end <= x {
+            continue;
+        }
+        // Align to even `x` so NEON lane 0 is always cell `c0`.
+        if (x & 1) != 0 {
+            dst[x] = eval_scalar(x);
+            x += 1;
+        }
+        if x + 8 <= x_end {
+            // Check span endpoints stay strictly inside `[0, max_u]` (no clamping inside span).
+            let u_first = x as f32 * ls.u_scale + ls.u_offset;
+            let u_last = (x_end - 1) as f32 * ls.u_scale + ls.u_offset;
+            if u_first >= 0.0 && u_last <= max_u {
+                let seg_f = seg as f32;
+                let de = (g0_1d[seg + 1] - g0_1d[seg]) * s0;
+                let do_ = (g1_1d[seg + 1] - g1_1d[seg]) * s1;
+                let base_e = g0_1d[seg] * s0;
+                let base_o = g1_1d[seg] * s1;
+                let step_e = de * ls.u_scale;
+                let step_o = do_ * ls.u_scale;
+
+                let du0 = u_first - seg_f;
+                let se0 = base_e + de * du0;
+                let so1 = base_o + do_ * (du0 + ls.u_scale);
+                let sc0_arr = [se0, so1, se0 + 2.0 * step_e, so1 + 2.0 * step_o];
+                let sc1_arr = [
+                    se0 + 4.0 * step_e,
+                    so1 + 4.0 * step_o,
+                    se0 + 6.0 * step_e,
+                    so1 + 6.0 * step_o,
+                ];
+                let step8_arr = [8.0 * step_e, 8.0 * step_o, 8.0 * step_e, 8.0 * step_o];
+                let mut v_sc0 = vld1q_f32(sc0_arr.as_ptr());
+                let mut v_sc1 = vld1q_f32(sc1_arr.as_ptr());
+                let v_step8 = vld1q_f32(step8_arr.as_ptr());
+
+                while x + 8 <= x_end {
+                    let raw8 = vld1q_u16(row_ptr.add(x));
+                    let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(raw8)));
+                    let hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(raw8)));
+                    let out_lo = vminq_f32(
+                        vmaxq_f32(vmulq_f32(vsubq_f32(lo, v_b), v_sc0), v_zero),
+                        v_one,
+                    );
+                    let out_hi = vminq_f32(
+                        vmaxq_f32(vmulq_f32(vsubq_f32(hi, v_b), v_sc1), v_zero),
+                        v_one,
+                    );
+                    vst1q_f32(dst_ptr.add(x), out_lo);
+                    vst1q_f32(dst_ptr.add(x + 4), out_hi);
+                    v_sc0 = vaddq_f32(v_sc0, v_step8);
+                    v_sc1 = vaddq_f32(v_sc1, v_step8);
+                    x += 8;
+                }
+            }
+        }
+        while x < x_end {
+            dst[x] = eval_scalar(x);
+            x += 1;
+        }
+    }
+    while x < w {
+        dst[x] = eval_scalar(x);
+        x += 1;
     }
     fill_bayer_halo(out_padded, w);
 }
@@ -771,6 +982,83 @@ unsafe fn demosaic_row_half_size_neon(
         let v1 = norm_bayer(bayer, w, x1, y0, color);
         let v2 = norm_bayer(bayer, w, x0, y1, color);
         let v3 = norm_bayer(bayer, w, x1, y1, color);
+        let mut acc = [0.0f32; 3];
+        acc[c0] += v0;
+        acc[c1] += v1;
+        acc[c2] += v2;
+        acc[c3] += v3;
+        acc[1] *= 0.5;
+        *slot = acc;
+    }
+}
+
+/// Optional lens-shading-aware 2x2 Bayer binning for `DngQuality::Fast` and half-res previews.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn demosaic_row_half_size_shaded(
+    bayer: &[u16],
+    w: usize,
+    h: usize,
+    hy: usize,
+    cfa: CfaPattern,
+    color: &FrameColorParams,
+    shading: Option<&LensShadingMap>,
+    out_rgb: &mut [[f32; 3]],
+) {
+    let Some(ls) = shading else {
+        demosaic_row_half_size(bayer, w, h, hy, cfa, color, out_rgb);
+        return;
+    };
+    let y0 = (hy * 2).min(h - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let half_w = w / 2;
+    assert!(out_rgb.len() >= half_w);
+
+    let cell2 = (y1 & 1) << 1;
+    let mut g0_1d = [1.0f32; 64];
+    let mut g1_1d = [1.0f32; 64];
+    let mut g2_1d = [1.0f32; 64];
+    let mut g3_1d = [1.0f32; 64];
+    ls.interp_row_1d(y0, 0, 1, &mut g0_1d, &mut g1_1d);
+    ls.interp_row_1d(y1, cell2, cell2 | 1, &mut g2_1d, &mut g3_1d);
+
+    let max_u = (ls.map_w - 1) as f32;
+    let max_seg = ls.map_w - 2;
+    let r0 = &bayer[y0 * w..(y0 + 1) * w];
+    let r1 = &bayer[y1 * w..(y1 + 1) * w];
+    let b0 = color.black[0];
+    let s0 = color.scale[0];
+    let b1 = color.black[1];
+    let s1 = color.scale[1];
+    let b2 = color.black[cell2];
+    let s2 = color.scale[cell2];
+    let b3 = color.black[cell2 | 1];
+    let s3 = color.scale[cell2 | 1];
+    let c0 = cfa.0[0] as usize;
+    let c1 = cfa.0[1] as usize;
+    let c2 = cfa.0[2] as usize;
+    let c3 = cfa.0[3] as usize;
+
+    for (hx, slot) in out_rgb.iter_mut().enumerate().take(half_w) {
+        let x0 = hx * 2;
+        let x1 = x0 + 1;
+        let u0_f = (x0 as f32 * ls.u_scale + ls.u_offset).clamp(0.0, max_u);
+        let i0 = (u0_f as usize).min(max_seg);
+        let du0 = u0_f - i0 as f32;
+        let u1_f = (x1 as f32 * ls.u_scale + ls.u_offset).clamp(0.0, max_u);
+        let i1 = (u1_f as usize).min(max_seg);
+        let du1 = u1_f - i1 as f32;
+
+        let gain0 = g0_1d[i0] + (g0_1d[i0 + 1] - g0_1d[i0]) * du0;
+        let gain1 = g1_1d[i1] + (g1_1d[i1 + 1] - g1_1d[i1]) * du1;
+        let gain2 = g2_1d[i0] + (g2_1d[i0 + 1] - g2_1d[i0]) * du0;
+        let gain3 = g3_1d[i1] + (g3_1d[i1 + 1] - g3_1d[i1]) * du1;
+
+        let v0 = ((r0[x0] as f32 - b0) * (s0 * gain0)).clamp(0.0, 1.0);
+        let v1 = ((r0[x1] as f32 - b1) * (s1 * gain1)).clamp(0.0, 1.0);
+        let v2 = ((r1[x0] as f32 - b2) * (s2 * gain2)).clamp(0.0, 1.0);
+        let v3 = ((r1[x1] as f32 - b3) * (s3 * gain3)).clamp(0.0, 1.0);
+
         let mut acc = [0.0f32; 3];
         acc[c0] += v0;
         acc[c1] += v1;

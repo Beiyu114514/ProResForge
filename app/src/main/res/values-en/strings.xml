@@ -70,6 +70,8 @@
     <string name="dngmap_title">Color mapping</string>
     <string name="dngmap_none">Linear</string>
     <string name="dngmap_applelog">Apple Log</string>
+    <string name="mcraw_lens_shading_title">Lens shading correction</string>
+    <string name="mcraw_lens_shading_sub">Apply embedded .mcraw lensShadingMap to fix corner vignette &amp; color cast</string>
     <string name="dng_zip_hint">DNG sequence zip: %1$d frames · %2$d×%3$d. Pick a frame rate (25 by
         default). Estimated time about %4$s (runs in background; you may leave this screen).</string>
     <string name="dng_zip_hint_res">Large source (%1$d×%2$d): Fine is extremely slow — 1080p +

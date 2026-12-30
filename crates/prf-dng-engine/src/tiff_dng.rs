@@ -143,6 +143,8 @@ pub struct DngMetadata {
     pub illuminant_2: u16,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub as_shot_white_xy: Option<[f64; 2]>,
+    /// Optional 2D per-channel optical lens shading correction map (populated by `.mcraw`).
+    pub lens_shading: Option<crate::color::LensShadingMap>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -712,5 +714,6 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         illuminant_2,
         as_shot_neutral,
         as_shot_white_xy,
+        lens_shading: None,
     })
 }

@@ -14,12 +14,16 @@
 //!    * NEON / vectorized 8x8 FDCT + SMPTE RDD 36 ProRes 422 slice VLC
 //! 5. Gather the per-strip slices into the session's reusable `out_buf` `icpf` packet!
 
-use crate::color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap, FrameColorParams};
+use crate::color::{
+    apple_log_lut16, CubeLut3D, DngColorMode, DngMap, FrameColorParams, LensShadingMap,
+};
 use crate::demosaic::{
-    demosaic_row_half_size, demosaic_row_malvar, normalize_bayer_row_padded, DngQuality,
+    demosaic_row_half_size_shaded, demosaic_row_malvar, normalize_bayer_row_padded_shaded,
+    DngQuality,
 };
 use crate::error::{EngineError, Result};
 use crate::ljpeg::unpack_dng_bayer;
+use crate::mcraw::McrawReader;
 use crate::prores::{
     assemble_icpf_frame, encode_slice_from_strip, row_slice_widths, ProresColorTags, ProresProfile,
     SliceScratch,
@@ -62,6 +66,8 @@ pub struct PipelineConfig {
     pub lut: Option<CubeLut3D>,
     pub lut_intensity: f32,
     pub threads: usize,
+    /// When `false`, skip optical `lensShadingMap` correction even if `.mcraw` carries one.
+    pub apply_lens_shading: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +149,16 @@ impl StripFusedSession {
     }
 
     fn resolve_dims(&self, meta: &DngMetadata) -> Result<(u32, u32, u32, u32)> {
-        let (dec_w, dec_h) = if self.cfg.dng_quality == DngQuality::Fast {
+        self.resolve_dims_with_half(meta, false)
+    }
+
+    fn resolve_dims_with_half(
+        &self,
+        meta: &DngMetadata,
+        force_half: bool,
+    ) -> Result<(u32, u32, u32, u32)> {
+        let half = force_half || self.cfg.dng_quality == DngQuality::Fast;
+        let (dec_w, dec_h) = if half {
             ((meta.crop_w / 2).max(2), (meta.crop_h / 2).max(2))
         } else {
             (meta.crop_w, meta.crop_h)
@@ -186,7 +201,22 @@ impl StripFusedSession {
     /// Probe a DNG buffer without full encoding to verify fast-path eligibility and dimensions.
     pub fn probe(&self, dng_bytes: &[u8]) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
-        let (_dec_w, _dec_h, out_w, out_h) = self.resolve_dims(&meta)?;
+        self.probe_meta(&meta, false)
+    }
+
+    /// Probe a packed `.mcraw` frame blob without decoding pixels.
+    pub fn probe_mcraw_blob(
+        &self,
+        mc: &McrawReader,
+        blob: &[u8],
+        force_half: bool,
+    ) -> Result<FrameMeta> {
+        let (_, meta, _) = mc.parse_frame_blob(blob)?;
+        self.probe_meta(&meta, force_half)
+    }
+
+    fn probe_meta(&self, meta: &DngMetadata, force_half: bool) -> Result<FrameMeta> {
+        let (_dec_w, _dec_h, out_w, out_h) = self.resolve_dims_with_half(meta, force_half)?;
         Ok(FrameMeta {
             raw_w: meta.crop_w,
             raw_h: meta.crop_h,
@@ -201,18 +231,33 @@ impl StripFusedSession {
     /// Returns `(borrowed_icpf_slice, frame_meta)`.
     pub fn encode_dng(&mut self, dng_bytes: &[u8]) -> Result<(&[u8], FrameMeta)> {
         let meta = parse_dng(dng_bytes)?;
-        let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(&meta)?;
-
-        // 1. Unpack Bayer RAW in parallel into reusable `self.bayer_buf`.
         let bayer_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
         self.pool
             .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
+        self.encode_loaded_bayer(&meta)
+    }
+
+    /// Encode one MotionCam `.mcraw` packed frame blob directly into an Apple ProRes 422 `icpf` packet.
+    pub fn encode_mcraw_blob(
+        &mut self,
+        mc: &McrawReader,
+        blob: &[u8],
+    ) -> Result<(&[u8], FrameMeta)> {
+        let bayer_buf = &mut self.bayer_buf;
+        let meta = self
+            .pool
+            .install(|| mc.decode_frame_blob(blob, bayer_buf))?;
+        self.encode_loaded_bayer(&meta)
+    }
+
+    fn encode_loaded_bayer(&mut self, meta: &DngMetadata) -> Result<(&[u8], FrameMeta)> {
+        let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(meta)?;
 
         // 2. Compute per-frame white balance, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix
         //    inside our dedicated thread pool so `dngthreads`/thermal limits are respected.
         let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
         });
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
@@ -236,6 +281,11 @@ impl StripFusedSession {
 
         let bayer = self.bayer_buf.as_slice();
         let cfa = meta.crop_cfa;
+        let shading = if self.cfg.apply_lens_shading {
+            meta.lens_shading.as_ref()
+        } else {
+            None
+        };
         let profile = self.cfg.prores_profile;
         let cube_lut = self.cfg.lut.as_ref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
@@ -270,6 +320,7 @@ impl StripFusedSession {
                         half_size,
                         cfa,
                         &color_params,
+                        shading,
                         apple_lut,
                         cube_lut,
                         lut_int,
@@ -344,7 +395,51 @@ impl StripFusedSession {
         stride_v: usize,
     ) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
-        let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(&meta)?;
+        let bayer_buf = &mut self.bayer_buf;
+        let raw_scratch = &mut self.raw_scratch;
+        self.pool
+            .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
+        self.decode_loaded_bayer_to_yuv(
+            &meta, pix_fmt, dst_y, stride_y, dst_u, stride_u, dst_v, stride_v,
+        )
+    }
+
+    /// Decode one MotionCam `.mcraw` packed frame blob directly into caller-owned YUV planes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_mcraw_blob_to_yuv(
+        &mut self,
+        mc: &McrawReader,
+        blob: &[u8],
+        pix_fmt: YuvPixFmt,
+        dst_y: &mut [u8],
+        stride_y: usize,
+        dst_u: &mut [u8],
+        stride_u: usize,
+        dst_v: &mut [u8],
+        stride_v: usize,
+    ) -> Result<FrameMeta> {
+        let bayer_buf = &mut self.bayer_buf;
+        let meta = self
+            .pool
+            .install(|| mc.decode_frame_blob(blob, bayer_buf))?;
+        self.decode_loaded_bayer_to_yuv(
+            &meta, pix_fmt, dst_y, stride_y, dst_u, stride_u, dst_v, stride_v,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_loaded_bayer_to_yuv(
+        &mut self,
+        meta: &DngMetadata,
+        pix_fmt: YuvPixFmt,
+        dst_y: &mut [u8],
+        stride_y: usize,
+        dst_u: &mut [u8],
+        stride_u: usize,
+        dst_v: &mut [u8],
+        stride_v: usize,
+    ) -> Result<FrameMeta> {
+        let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(meta)?;
         let out_w = out_w_u32 as usize;
         let out_h = out_h_u32 as usize;
         let cw = out_w / 2;
@@ -385,15 +480,9 @@ impl StripFusedSession {
             ));
         }
 
-        // 1. Unpack Bayer RAW in parallel into reusable `self.bayer_buf`.
-        let bayer_buf = &mut self.bayer_buf;
-        let raw_scratch = &mut self.raw_scratch;
-        self.pool
-            .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
-
         // 2. Per-frame WB, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix.
         let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
         });
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
@@ -412,6 +501,11 @@ impl StripFusedSession {
         let half_size = self.cfg.dng_quality == DngQuality::Fast;
         let bayer = self.bayer_buf.as_slice();
         let cfa = meta.crop_cfa;
+        let shading = if self.cfg.apply_lens_shading {
+            meta.lens_shading.as_ref()
+        } else {
+            None
+        };
         let cube_lut = self.cfg.lut.as_ref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
 
@@ -453,6 +547,7 @@ impl StripFusedSession {
                                 half_size,
                                 cfa,
                                 &color_params,
+                                shading,
                                 apple_lut,
                                 cube_lut,
                                 lut_int,
@@ -501,6 +596,7 @@ impl StripFusedSession {
                                 half_size,
                                 cfa,
                                 &color_params,
+                                shading,
                                 apple_lut,
                                 cube_lut,
                                 lut_int,
@@ -568,6 +664,133 @@ impl StripFusedSession {
             color: self.color_tags(),
         })
     }
+
+    /// Decode one MotionCam `.mcraw` packed frame blob directly into planar `AV_PIX_FMT_GBRP16LE`
+    /// (`dst_g`, `dst_b`, `dst_r`) for `preview.cpp` thumbnails and FFmpeg ProRes 4444 paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_mcraw_blob_to_gbrp16(
+        &mut self,
+        mc: &McrawReader,
+        blob: &[u8],
+        force_half_size: bool,
+        dst_g: &mut [u8],
+        stride_g: usize,
+        dst_b: &mut [u8],
+        stride_b: usize,
+        dst_r: &mut [u8],
+        stride_r: usize,
+    ) -> Result<FrameMeta> {
+        let bayer_buf = &mut self.bayer_buf;
+        let meta = self
+            .pool
+            .install(|| mc.decode_frame_blob(blob, bayer_buf))?;
+        let (dec_w_u32, dec_h_u32, _out_w_u32, _out_h_u32) =
+            self.resolve_dims_with_half(&meta, force_half_size)?;
+        let dec_w = dec_w_u32 as usize;
+        let dec_h = dec_h_u32 as usize;
+        let min_stride = dec_w * 2;
+        if stride_g < min_stride || stride_b < min_stride || stride_r < min_stride {
+            return Err(EngineError::invalid(
+                "Destination GBRP16LE stride smaller than row width",
+            ));
+        }
+        let need_g = dec_h
+            .checked_mul(stride_g)
+            .ok_or_else(|| EngineError::invalid("G plane size overflow"))?;
+        let need_b = dec_h
+            .checked_mul(stride_b)
+            .ok_or_else(|| EngineError::invalid("B plane size overflow"))?;
+        let need_r = dec_h
+            .checked_mul(stride_r)
+            .ok_or_else(|| EngineError::invalid("R plane size overflow"))?;
+        if dst_g.len() < need_g || dst_b.len() < need_b || dst_r.len() < need_r {
+            return Err(EngineError::invalid(
+                "Destination GBRP16LE plane buffer too small",
+            ));
+        }
+
+        let color_params = self.pool.install(|| {
+            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+        });
+        let apple_lut = if color_params.apply_apple_log {
+            Some(apple_log_lut16())
+        } else {
+            None
+        };
+
+        let src_w = meta.crop_w as usize;
+        let src_h = meta.crop_h as usize;
+        let half_size = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
+        let bayer = self.bayer_buf.as_slice();
+        let cfa = meta.crop_cfa;
+        let shading = if self.cfg.apply_lens_shading {
+            meta.lens_shading.as_ref()
+        } else {
+            None
+        };
+        let cube_lut = self.cfg.lut.as_ref();
+        let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
+
+        let g_slice = &mut dst_g[..need_g];
+        let b_slice = &mut dst_b[..need_b];
+        let r_slice = &mut dst_r[..need_r];
+
+        self.pool.install(|| {
+            g_slice
+                .par_chunks_mut(stride_g)
+                .zip(b_slice.par_chunks_mut(stride_b))
+                .zip(r_slice.par_chunks_mut(stride_r))
+                .enumerate()
+                .for_each_init(
+                    || {
+                        let padded = src_w + 4;
+                        (
+                            [
+                                vec![0.0f32; padded],
+                                vec![0.0f32; padded],
+                                vec![0.0f32; padded],
+                                vec![0.0f32; padded],
+                                vec![0.0f32; padded],
+                            ],
+                            vec![[0.0f32; 3]; dec_w],
+                        )
+                    },
+                    |(bayer_rows, rgb_row), (row_y, ((g_row, b_row), r_row))| {
+                        demosaic_any_row(
+                            bayer,
+                            src_w,
+                            src_h,
+                            row_y,
+                            half_size,
+                            cfa,
+                            &color_params,
+                            shading,
+                            bayer_rows,
+                            rgb_row,
+                        );
+                        for (x, &px) in rgb_row.iter().enumerate().take(dec_w) {
+                            let graded = color_params.grade_pixel(px, apple_lut, cube_lut, lut_int);
+                            let rv = (graded[0] * 65535.0 + 0.5) as u16;
+                            let gv = (graded[1] * 65535.0 + 0.5) as u16;
+                            let bv = (graded[2] * 65535.0 + 0.5) as u16;
+                            let off = x * 2;
+                            g_row[off..off + 2].copy_from_slice(&gv.to_le_bytes());
+                            b_row[off..off + 2].copy_from_slice(&bv.to_le_bytes());
+                            r_row[off..off + 2].copy_from_slice(&rv.to_le_bytes());
+                        }
+                    },
+                );
+        });
+
+        Ok(FrameMeta {
+            raw_w: meta.crop_w,
+            raw_h: meta.crop_h,
+            out_w: dec_w_u32,
+            out_h: dec_h_u32,
+            fourcc: self.cfg.prores_profile.fourcc(),
+            color: self.color_tags(),
+        })
+    }
 }
 
 /// Shared L2-resident 16-row strip demosaic + optional bilinear resize + 3x3 ColorMatrix +
@@ -588,6 +811,7 @@ fn fill_yuv_strip(
     half_size: bool,
     cfa: crate::tiff_dng::CfaPattern,
     color_params: &FrameColorParams,
+    shading: Option<&LensShadingMap>,
     apple_lut: Option<&[u16; 65536]>,
     cube_lut: Option<&CubeLut3D>,
     lut_int: f32,
@@ -598,13 +822,14 @@ fn fill_yuv_strip(
         if half_size {
             for r in 0..16 {
                 let dy = (y_start + r).min(dec_h - 1);
-                demosaic_row_half_size(
+                demosaic_row_half_size_shaded(
                     bayer,
                     src_w,
                     src_h,
                     dy,
                     cfa,
                     color_params,
+                    shading,
                     &mut ws.rgb_row0,
                 );
                 color_params.grade_and_pack_yuv_row(
@@ -620,12 +845,13 @@ fn fill_yuv_strip(
         } else {
             // Prime 5-row sliding Bayer window around `y_start`.
             for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
-                normalize_bayer_row_padded(
+                normalize_bayer_row_padded_shaded(
                     bayer,
                     src_w,
                     src_h,
                     y_start as isize + k as isize - 2,
                     color_params,
+                    shading,
                     row_buf,
                 );
             }
@@ -660,12 +886,13 @@ fn fill_yuv_strip(
                     );
                     // Advance sliding window by 1 row for next iteration.
                     if r < 15 && dy + 1 < dec_h {
-                        normalize_bayer_row_padded(
+                        normalize_bayer_row_padded_shaded(
                             bayer,
                             src_w,
                             src_h,
                             (dy + 3) as isize,
                             color_params,
+                            shading,
                             &mut ws.bayer_rows[ring_head],
                         );
                         ring_head = (ring_head + 1) % 5;
@@ -711,6 +938,7 @@ fn fill_yuv_strip(
                             half_size,
                             cfa,
                             color_params,
+                            shading,
                             &mut ws.bayer_rows,
                             &mut ws.rgb_row0,
                         );
@@ -729,6 +957,7 @@ fn fill_yuv_strip(
                             half_size,
                             cfa,
                             color_params,
+                            shading,
                             &mut ws.bayer_rows,
                             &mut ws.rgb_row1,
                         );
@@ -1284,19 +1513,21 @@ fn demosaic_any_row(
     half_size: bool,
     cfa: crate::tiff_dng::CfaPattern,
     color: &FrameColorParams,
+    shading: Option<&LensShadingMap>,
     bayer_rows: &mut [Vec<f32>; 5],
     out_rgb: &mut [[f32; 3]],
 ) {
     if half_size {
-        demosaic_row_half_size(bayer, src_w, src_h, row_y, cfa, color, out_rgb);
+        demosaic_row_half_size_shaded(bayer, src_w, src_h, row_y, cfa, color, shading, out_rgb);
     } else {
         for (k, row_buf) in bayer_rows.iter_mut().enumerate() {
-            normalize_bayer_row_padded(
+            normalize_bayer_row_padded_shaded(
                 bayer,
                 src_w,
                 src_h,
                 row_y as isize + k as isize - 2,
                 color,
+                shading,
                 row_buf,
             );
         }

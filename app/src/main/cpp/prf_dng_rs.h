@@ -57,15 +57,16 @@ enum PrfRsPixFmt {
 };
 
 typedef struct PrfRsConfig {
-    uint32_t out_w;           // 目标输出宽（偶数；0 = 按源尺寸）
-    uint32_t out_h;           // 目标输出高（偶数；0 = 按源尺寸）
-    int32_t  prores_profile;  // PrfRsProresProfile (0..3)
-    int32_t  dng_quality;     // PrfRsDngQuality (0..2)
-    int32_t  dng_color;       // PrfRsDngColor (0..2)
-    int32_t  dng_map;         // PrfRsDngMap (0..1)
-    const char *lut_path;     // 可选 .cube 3D LUT UTF-8 绝对路径（NULL = 无 LUT）
-    float    lut_intensity;   // 0.0..1.0
-    uint32_t threads;         // 0 = 自动（按可用核数）
+    uint32_t out_w;                // 目标输出宽（偶数；0 = 按源尺寸）
+    uint32_t out_h;                // 目标输出高（偶数；0 = 按源尺寸）
+    int32_t  prores_profile;       // PrfRsProresProfile (0..3)
+    int32_t  dng_quality;          // PrfRsDngQuality (0..2)
+    int32_t  dng_color;            // PrfRsDngColor (0..2)
+    int32_t  dng_map;              // PrfRsDngMap (0..1)
+    const char *lut_path;          // 可选 .cube 3D LUT UTF-8 绝对路径（NULL = 无 LUT）
+    float    lut_intensity;        // 0.0..1.0
+    uint32_t threads;              // 0 = 自动（按可用核数）
+    int32_t  disable_lens_shading; // 0 = 自动启用 .mcraw lensShadingMap；1 = 强制关闭
 } PrfRsConfig;
 
 typedef struct PrfRsFrameMeta {
@@ -129,6 +130,88 @@ int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,
 
 /** 返回引擎版本与构建特性标识字符串（静态生命周期）。 */
 const char *prf_rs_version(void);
+
+// ===========================================================================
+// MotionCam `.mcraw` 原生容器读取与条带融合直出接口
+// ===========================================================================
+
+typedef struct PrfRsMcraw PrfRsMcraw;
+
+typedef struct PrfRsMcrawInfo {
+    uint32_t width;
+    uint32_t height;
+    uint64_t nb_frames;
+    int64_t  duration_us;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    int32_t  has_audio;
+    uint32_t audio_sample_rate;
+    uint16_t audio_channels;
+    int32_t  audio_is_float;
+} PrfRsMcrawInfo;
+
+/** 检查文件头 8 字节是否为 MotionCam `.mcraw` v3 魔数 ("MOTION "\x03)。 */
+int32_t prf_rs_mcraw_is_magic(const uint8_t *magic, size_t len);
+
+/** 打开借用 fd 上的 `.mcraw` 容器（不接管 close，调用方继续持有 fd）。 */
+PrfRsMcraw *prf_rs_mcraw_open_fd(int32_t fd, int64_t file_len,
+                                 PrfRsMcrawInfo *out_info,
+                                 char *err_buf, size_t err_cap);
+
+/** 关闭 `.mcraw` 句柄（不关闭底层 fd）。传 NULL 安全。 */
+void prf_rs_mcraw_close(PrfRsMcraw *mc);
+
+/** 查询指定帧打包 blob 字节数（4 + raw_len + json_len）；线程安全。 */
+int32_t prf_rs_mcraw_frame_blob_size(const PrfRsMcraw *mc, size_t frame_idx,
+                                     size_t *out_size,
+                                     char *err_buf, size_t err_cap);
+
+/** 线程安全按帧读取压缩 RAW + 帧 JSON 到调用方复用缓冲（基于 pread64，无锁）。 */
+int32_t prf_rs_mcraw_read_frame_blob_into(const PrfRsMcraw *mc, size_t frame_idx,
+                                          uint8_t *dst, size_t dst_cap,
+                                          size_t *out_len,
+                                          char *err_buf, size_t err_cap);
+
+/** 读取内嵌音频块并合成与首帧时间戳对齐的内存 RIFF/WAV；需用 prf_rs_free_bytes 释放。 */
+int32_t prf_rs_mcraw_read_audio_wav(const PrfRsMcraw *mc,
+                                    uint8_t **out_ptr, size_t *out_len,
+                                    char *err_buf, size_t err_cap);
+
+/** 释放 prf_rs_mcraw_read_audio_wav 分配的内存缓冲。 */
+void prf_rs_free_bytes(uint8_t *ptr, size_t len);
+
+/** 探测 `.mcraw` 帧 blob 几何尺寸与色彩标签（不解像素）。 */
+int32_t prf_rs_probe_mcraw(const PrfRsSession *sess, const PrfRsMcraw *mc,
+                           const uint8_t *blob, size_t blob_len,
+                           PrfRsFrameMeta *out_meta,
+                           char *err_buf, size_t err_cap);
+
+/** `.mcraw` 帧 blob → Apple ProRes 422 icpf 帧包（全核 NEON 并行条带融合）。 */
+int32_t prf_rs_encode_mcraw(PrfRsSession *sess, const PrfRsMcraw *mc,
+                            const uint8_t *blob, size_t blob_len,
+                            const uint8_t **out_ptr, size_t *out_len,
+                            PrfRsFrameMeta *out_meta,
+                            char *err_buf, size_t err_cap);
+
+/** `.mcraw` 帧 blob → YUV 平面直出（YUV420P/NV12/YUV420P10LE/YUV422P10LE）。 */
+int32_t prf_rs_decode_mcraw_yuv(PrfRsSession *sess, const PrfRsMcraw *mc,
+                                const uint8_t *blob, size_t blob_len,
+                                int32_t pix_fmt,
+                                uint8_t *dst_y, size_t stride_y,
+                                uint8_t *dst_u, size_t stride_u,
+                                uint8_t *dst_v, size_t stride_v,
+                                PrfRsFrameMeta *out_meta,
+                                char *err_buf, size_t err_cap);
+
+/** `.mcraw` 帧 blob → GBRP16LE 平面（供单帧预览 preview.cpp 与 ProRes 4444 使用）。 */
+int32_t prf_rs_decode_mcraw_gbrp16(PrfRsSession *sess, const PrfRsMcraw *mc,
+                                   const uint8_t *blob, size_t blob_len,
+                                   int32_t force_half_size,
+                                   uint8_t *dst_g, size_t stride_g,
+                                   uint8_t *dst_b, size_t stride_b,
+                                   uint8_t *dst_r, size_t stride_r,
+                                   PrfRsFrameMeta *out_meta,
+                                   char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

@@ -992,3 +992,30 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退既有 LibRaw + FFmpeg 管线
   (TIFF `Orientation` 对齐 `dngzip.cpp` 的 `LibRaw::imgdata.image` 原始方向语义,
   `3`/`6`/`8` 等 Android 手机传感器标记直接命中快路径)。
+
+### 12.4 MotionCam `.mcraw` 原生容器直读契约
+- **容器与压缩支持**:`crates/prf-dng-engine` 内置零外部依赖 `.mcraw` v3 (`"MOTION "\x03`) 容器读取器
+  (`mcraw.rs` / `mcraw_json.rs` / `mcraw_codec.rs`),通过借用 POSIX `fd` 的 `FileExt::read_at`(`pread64`)
+  实现线程安全并发按帧随机读(不关闭调用方 `fd`),支持:
+  - 现行 `CompressionType=7`(前导 `bits`/`refs` 偏移前缀和 + Rayon 4 行条带并行 + AArch64 NEON
+    8-lane 位解包与 `vst2q_u16` Bayer 交错)、旧版 `CompressionType=6`(Legacy)与未压缩
+    `raw16`/`raw10`/`raw12`;
+  - 容器与逐帧 JSON 元数据(`colorMatrix1/2`、`forwardMatrix1/2`、`calibrationMatrix1/2`、
+    `blackLevel`/`dynamicBlackLevel`、`whiteLevel`/`dynamicWhiteLevel`、`asShotNeutral`、
+    `sensorArrangment`/`sensorArrangement`、`originalWidth`/`originalHeight`、`lensShadingMap`)
+    直接组装 `DngMetadata`,跳过 DNG/TIFF 与 LJpeg 解码;
+  - 可选 2D 镜头暗角/偏色校正(`LensShadingMap`):按 `originalWidth×originalHeight → width×height`
+    中心裁切映射双线性插值 Camera2 `[R, Gr, Gb, B]` 增益图(归一化最小增益 `= 1.0` 保中心曝光与高光纯白),
+    在 AArch64 NEON 上按网格区间线性递增零查表融合进 Bayer 归一化;自动尊重容器 `disableShadingMap=true`,
+    并支持用户经 `src=mcraw` / `src=mcraw_noshade` 与预览 `dngMap | 0x100` 实时开关;
+  - 内嵌音频流(`AUDIO_INDEX` + `AUDIO_DATA` int16 / `AUDIO_DATA_F32` float32)按首帧与音频首块
+    纳秒时间戳对齐后合成内存 RIFF/WAV 交给既有 FFmpeg `mem_io_open_input` 混流;
+  - 帧纳秒时间戳导出真实 `duration_us` 与精确 `fpsnum/fpsden`(标准帧率 ±0.15% 对齐,非标相机帧率
+    保留三位小数比例确保长视频音画零漂移)。
+- **全链路接入(零契约新增)**:
+  - `native-lib.cpp`(`nativeInfo`)与 `preview.cpp`(`nativePreview`)先探 8 字节 `"MOTION "\x03` 魔数,
+    分别走 `prf_rs_mcraw_open_fd` 探测与 `prf_rs_decode_mcraw_gbrp16` 半尺寸单帧预览;
+  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw`(仍为 27 个 spec 键、5 个 `.cpp`、
+    6 个 JNI 函数),支持 ProRes 422 直出、H.265/H.264/VP9 YUV 直出以及 ProRes 4444(经 Rust
+    `GBRP16LE` → `AVFilterGraph`),Kotlin 侧 `HomeViewModel` / `SpecBuilder` / `HomeScreen` 将
+    `.mcraw` 纳入探测白名单与 RAW 参数卡,并保留 `ORIG` 原帧率档位。

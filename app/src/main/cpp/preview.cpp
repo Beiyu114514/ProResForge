@@ -20,6 +20,9 @@
 #include "transcode.h"
 #include "dngzip.h"
 #include "pf_filtergraph.h"
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+#include "prf_dng_rs.h"
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -163,16 +166,146 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
     int rot_deg = 0;                // 几何旋转角(zip 源没有容器旋转信息,恒 0)
     AVRational src_tb = { 1, 25 };  // buffersrc 时基(zip 源没有容器时基)
 
-    // DNG 序列 zip(MotionCam,契约 §10.5):先探 4 字节魔数。
-    // 命中时 atUs 的语义是「帧号」而不是微秒 —— Kotlin 侧预览 zip 传的是 frame index。
+    // DNG 序列 zip / MotionCam .mcraw(契约 §10.5):先探 8 字节魔数。
+    // 命中时 atUs 的语义是「帧号」而不是微秒 —— Kotlin 侧传的是 frame index。
     bool zip_src = false;
+    bool mcraw_src = false;
     {
-        uint8_t magic[4] = { 0, 0, 0, 0 };
-        // offset 0 不会截断,用 *64 变体仅为一致(见 dngzip.cpp 顶部)
-        if (pread64(fd, magic, 4, 0) == 4 && DngZip::is_zip(magic, 4)) zip_src = true;
+        uint8_t magic[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const ssize_t mn = pread64(fd, magic, sizeof(magic), 0);
+        if (mn >= 4 && DngZip::is_zip(magic, 4)) zip_src = true;
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        else if (mn >= 8 && prf_rs_mcraw_is_magic(magic, 8)) mcraw_src = true;
+#endif
     }
 
     DngZip dngzip;   // 只有 zip_src 时有效
+    if (mcraw_src) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        const bool disable_lens_shading = (dng_map & 0x100) != 0;
+        const int dng_map_mode = dng_map & 0xFF;
+        const int kPreviewBackscan = 8;
+        if (dng_quality < (int)DngQuality::FAST || dng_quality > (int)DngQuality::FINE) {
+            dng_quality = (int)DngQuality::FAST;
+        }
+        if (dng_color < (int)DngColorMode::CAMERA || dng_color > (int)DngColorMode::D65) {
+            dng_color = (int)DngColorMode::CAMERA;
+        }
+        const int clean_dng_map = (dng_map_mode == (int)DngMap::APPLE_LOG)
+                                      ? (int)DngMap::APPLE_LOG
+                                      : (int)DngMap::NONE;
+
+        struct McrawPreviewGuard {
+            PrfRsMcraw *mc = nullptr;
+            PrfRsSession *sess = nullptr;
+            ~McrawPreviewGuard() {
+                if (sess) prf_rs_session_destroy(sess);
+                if (mc) prf_rs_mcraw_close(mc);
+            }
+        } mg;
+
+        PrfRsMcrawInfo info{};
+        char merr[256] = {0};
+        mg.mc = prf_rs_mcraw_open_fd(fd, length, &info, merr, sizeof(merr));
+        if (!mg.mc || info.nb_frames == 0) {
+            av_log(nullptr, AV_LOG_WARNING, "preview: mcraw open 失败:%s\n",
+                   merr[0] ? merr : "empty");
+            goto cleanup;
+        }
+
+        PrfRsConfig rcfg{};
+        rcfg.out_w = 0;
+        rcfg.out_h = 0;
+        rcfg.prores_profile = PRF_RS_PRORES_HQ;
+        rcfg.dng_quality = dng_quality;
+        rcfg.dng_color = dng_color;
+        rcfg.dng_map = (clean_dng_map == (int)DngMap::APPLE_LOG)
+                           ? PRF_RS_DNGMAP_APPLE_LOG
+                           : PRF_RS_DNGMAP_NONE;
+        rcfg.lut_path = nullptr;
+        rcfg.lut_intensity = 0.0f;
+        rcfg.threads = 0;
+        rcfg.disable_lens_shading = disable_lens_shading ? 1 : 0;
+        mg.sess = prf_rs_session_create(&rcfg, merr, sizeof(merr));
+        if (!mg.sess) {
+            av_log(nullptr, AV_LOG_WARNING, "preview: mcraw session 创建失败:%s\n",
+                   merr[0] ? merr : "init failed");
+            goto cleanup;
+        }
+
+        const size_t nframes = (size_t)info.nb_frames;
+        size_t idx = (size_t)(at_us < 0 ? 0 : at_us);
+        if (idx >= nframes) idx = nframes - 1;
+        std::vector<uint8_t> blob;
+        cand = av_frame_alloc();
+        if (!cand) goto cleanup;
+
+        int w = 0, h = 0;
+        bool got = false;
+        for (size_t i = idx; i < nframes && i - idx < (size_t)kPreviewBackscan; i++) {
+            size_t bsz = 0;
+            if (prf_rs_mcraw_frame_blob_size(mg.mc, i, &bsz, merr, sizeof(merr)) != PRF_RS_OK ||
+                bsz == 0) {
+                av_log(nullptr, AV_LOG_WARNING, "preview: mcraw 第 %zu 帧索引异常:%s\n",
+                       i + 1, merr);
+                continue;
+            }
+            blob.resize(bsz);
+            size_t written = 0;
+            if (prf_rs_mcraw_read_frame_blob_into(mg.mc, i, blob.data(), blob.size(),
+                                                  &written, merr, sizeof(merr)) != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING, "preview: mcraw 第 %zu 帧读取失败:%s\n",
+                       i + 1, merr);
+                continue;
+            }
+            PrfRsFrameMeta pmeta{};
+            if (prf_rs_probe_mcraw(mg.sess, mg.mc, blob.data(), written,
+                                   &pmeta, merr, sizeof(merr)) != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING, "preview: mcraw 第 %zu 帧探测失败:%s\n",
+                       i + 1, merr);
+                continue;
+            }
+            const int pw = (int)(pmeta.raw_w / 2 > 2 ? pmeta.raw_w / 2 : 2);
+            const int ph = (int)(pmeta.raw_h / 2 > 2 ? pmeta.raw_h / 2 : 2);
+            av_frame_unref(cand);
+            cand->format = AV_PIX_FMT_GBRP16LE;
+            cand->width = pw;
+            cand->height = ph;
+            if (av_frame_get_buffer(cand, 32) < 0) goto cleanup;
+
+            PrfRsFrameMeta dmeta{};
+            if (prf_rs_decode_mcraw_gbrp16(
+                    mg.sess, mg.mc, blob.data(), written, 1 /* force_half_size */,
+                    cand->data[0], (size_t)cand->linesize[0],
+                    cand->data[1], (size_t)cand->linesize[1],
+                    cand->data[2], (size_t)cand->linesize[2],
+                    &dmeta, merr, sizeof(merr)) != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING, "preview: mcraw 第 %zu 帧解码失败:%s\n",
+                       i + 1, merr);
+                continue;
+            }
+            w = (int)dmeta.out_w;
+            h = (int)dmeta.out_h;
+            idx = i;
+            got = true;
+            break;
+        }
+        if (!got) {
+            av_log(nullptr, AV_LOG_ERROR, "preview: mcraw 目标帧起全部解不开,无预览\n");
+            goto cleanup;
+        }
+        cand->pts = 0;
+        cand->sample_aspect_ratio = (AVRational){ 1, 1 };
+        blob.clear();
+        blob.shrink_to_fit();
+        av_log(nullptr, AV_LOG_INFO, "preview: mcraw 帧 %zu/%zu 预览成功(%dx%d)\n",
+               idx + 1, nframes, w, h);
+        goto zip_ready;
+#else
+        goto cleanup;
+#endif
+    }
+
     if (zip_src) {
         // 只解目标帧:解压 → LibRaw(快速档,半尺寸 demosaic 足够做预览)。
         // 复用 cand 之后的所有流程(尺寸/LUT/缩放/mjpeg),零分支重复。
@@ -192,6 +325,7 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         if (dng_color < (int)DngColorMode::CAMERA || dng_color > (int)DngColorMode::D65) {
             dng_color = (int)DngColorMode::CAMERA;
         }
+        dng_map &= 0xFF;
         if (dng_map != (int)DngMap::APPLE_LOG) dng_map = (int)DngMap::NONE;
         const DngQuality dq = (DngQuality)dng_quality;
         const DngColorMode dcm = (DngColorMode)dng_color;

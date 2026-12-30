@@ -74,6 +74,8 @@
     <string name="dngmap_title">色彩映射</string>
     <string name="dngmap_none">线性</string>
     <string name="dngmap_applelog">Apple Log</string>
+    <string name="mcraw_lens_shading_title">镜头暗角与偏色校正</string>
+    <string name="mcraw_lens_shading_sub">使用 .mcraw 内嵌 lensShadingMap 消除边角发暗与偏色</string>
     <string name="dng_zip_hint">DNG 序列 zip:%1$d 帧 · %2$d×%3$d。帧率请自选(默认 25)。
         预计耗时约 %4$s(后台跑,可离开界面)。</string>
     <string name="dng_zip_hint_res">大尺寸源(%1$d×%2$d):精细档极慢,建议 1080p + 均衡。</string>

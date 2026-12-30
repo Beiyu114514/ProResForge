@@ -147,7 +147,9 @@ data class JobSpec(
     /** DNG 序列 zip 专用:白平衡策略(普通容器忽略)。 */
     val dngColor: DngColorMode = DngColorMode.CAMERA,
     /** DNG 序列 zip 专用:色彩映射(普通容器忽略)。 */
-    val dngMap: DngMap = DngMap.NONE
+    val dngMap: DngMap = DngMap.NONE,
+    /** MotionCam `.mcraw` 专用:是否启用内嵌 lensShadingMap 暗角/偏色校正(默认开启)。 */
+    val mcrawLensShading: Boolean = true
 )
 
 /** 任务状态。 */
@@ -203,9 +205,13 @@ data class MediaFacts(
      */
     val frames: Long = -1L
 ) {
-    /** 是否 DNG 序列 zip(MotionCam):决定 zip 专属参数卡与 fps 档位(契约 §10.6)。 */
+    /** 是否 MotionCam `.mcraw` 原生容器。 */
+    val isMcraw: Boolean
+        get() = container.equals("mcraw", true) || codec.equals("mcraw", true)
+
+    /** 是否 MotionCam RAW 序列源(DNG 序列 zip 或原生 .mcraw):决定 RAW 参数卡、预览帧号与热控限流。 */
     val isDngZip: Boolean
-        get() = codec.equals("dng", true) || container.equals("zip", true)
+        get() = codec.equals("dng", true) || container.equals("zip", true) || isMcraw
 }
 
 /**

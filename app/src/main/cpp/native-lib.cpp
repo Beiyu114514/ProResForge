@@ -39,6 +39,9 @@
 #include "strspec.h"
 #include "transcode.h"
 #include "dngzip.h"
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+#include "prf_dng_rs.h"
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -290,14 +293,13 @@ std::string collect_media_info(int fd, int64_t length)
     int fd_owned = fd;
     proresforge::FdGuard fd_guard{ &fd_owned };
 
-    // ---------- DNG 序列 zip(MotionCam,契约 §4.1) ----------
-    // 先探 4 字节魔数 PK\x03\x04:命中就走 dngzip,不进 avformat。
-    // 不用 tiff.c 解析 DNG:它只交 CFA Bayer(没有 demosaic / 白平衡 / 色彩矩阵),
-    // 而且 DNG 的 tiled 路径还是 AVERROR_PATCHWELCOME(契约 §10.1)。
+    // ---------- DNG 序列 zip / MotionCam .mcraw(契约 §4.1) ----------
+    // 先探 8 字节魔数:PK\x03\x04 走 dngzip,"MOTION "\x03 走 Rust 原生 .mcraw 读取器,
+    // 均不进 avformat。
     {
-        uint8_t magic[4] = { 0, 0, 0, 0 };
-        // offset 0 不会截断,仍用 *64 变体保持与其余 IO 一致(见 dngzip.cpp 顶部)
-        if (pread64(fd, magic, 4, 0) == 4 && DngZip::is_zip(magic, 4)) {
+        uint8_t magic[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const ssize_t magic_n = pread64(fd, magic, sizeof(magic), 0);
+        if (magic_n >= 4 && DngZip::is_zip(magic, 4)) {
             std::string err;
             DngZip zip;
             if (zip.open(fd, length, err) != 0) {
@@ -406,6 +408,54 @@ std::string collect_media_info(int fd, int64_t length)
             if (fd_owned >= 0) { close(fd_owned); fd_owned = -1; }
             return join_kv(kv);
         }
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        if (magic_n >= 8 && prf_rs_mcraw_is_magic(magic, 8)) {
+            PrfRsMcrawInfo info{};
+            char merr[256] = {0};
+            PrfRsMcraw *mc = prf_rs_mcraw_open_fd(fd, length, &info, merr, sizeof(merr));
+            if (!mc || info.nb_frames == 0 || info.width < 2 || info.height < 2) {
+                av_log(nullptr, AV_LOG_WARNING,
+                       "nativeInfo: 输入是 .mcraw 但解析失败:%s(len=%lld)\n",
+                       merr[0] ? merr : "invalid mcraw", (long long)length);
+                if (mc) prf_rs_mcraw_close(mc);
+                return std::string();
+            }
+            prf_rs_mcraw_close(mc);
+            Spec kv;
+            kv.set("container", "mcraw");
+            kv.set_i("duration_us", (long long)info.duration_us);
+            long long br = 0;
+            if (info.duration_us > 0 && length > 0) {
+                br = (long long)((double)length * 8.0 * 1000000.0 / (double)info.duration_us);
+            }
+            kv.set_i("bitrate", br);
+            kv.set("codec", "mcraw");
+            kv.set("codec_tag", "");
+            kv.set("profile", "");
+            kv.set_i("w", (long long)info.width);
+            kv.set_i("h", (long long)info.height);
+            kv.set("pixfmt", "raw16");
+            kv.set_i("fpsnum", (long long)info.fps_num);
+            kv.set_i("fpsden", (long long)info.fps_den);
+            kv.set_i("nb_frames", (long long)info.nb_frames);
+            kv.set_i("frames", (long long)info.nb_frames);
+            kv.set_i("rotation", 0);
+            if (info.has_audio) {
+                kv.set("audio_codec", info.audio_is_float ? "pcm_f32le" : "pcm_s16le");
+                kv.set_i("audio_ch", (long long)info.audio_channels);
+                kv.set_i("audio_rate", (long long)info.audio_sample_rate);
+            } else {
+                kv.set("audio_codec", "");
+                kv.set_i("audio_ch", 0);
+                kv.set_i("audio_rate", 0);
+            }
+            kv.set("cspace", "bt709");
+            kv.set("cprim", "bt709");
+            kv.set("ctrc", "bt709");
+            if (fd_owned >= 0) { close(fd_owned); fd_owned = -1; }
+            return join_kv(kv);
+        }
+#endif
     }
 
     if (fd_io_open_input(fd, length, &ic, &ioctx, &pb, &buf) < 0) {
