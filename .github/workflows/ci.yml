@@ -70,6 +70,7 @@ jobs:
           shellcheck -S warning \
             scripts/build-rust-android.sh \
             scripts/compile-shaders.sh \
+            scripts/verify-prebuilt.sh \
             scripts/test-host-cpp.sh \
             scripts/test-gpu-parity.sh \
             scripts/test-hw-encoder.sh \
@@ -280,6 +281,9 @@ jobs:
               const uint8_t mc_magic[8] = {'M','O','T','I','O','N',' ',3};
               assert(prf_rs_mcraw_is_magic(mc_magic, sizeof(mc_magic)) == 1);
               assert(prf_rs_mcraw_is_magic(junk, sizeof(junk)) == 0);
+              const uint8_t zip_magic[4] = {'P','K',3,4};
+              assert(prf_rs_dngzip_is_magic(zip_magic, sizeof(zip_magic)) == 1);
+              assert(prf_rs_dngzip_is_magic(junk, sizeof(junk)) == 0);
               prf_rs_session_destroy(s);
               std::printf("[ok] C++17 FFI link & smoke passed (ver=%s)\n", v);
               return 0;

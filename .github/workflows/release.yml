@@ -168,7 +168,7 @@ jobs:
           if-no-files-found: error
 
   build-prebuilt:
-    name: Build FFmpeg & LibRaw (${{ matrix.abi_dir }})
+    name: Build FFmpeg (${{ matrix.abi_dir }})
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -190,7 +190,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
-          key: prebuilt-v2-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh', 'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch') }}
+          key: prebuilt-v3-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh', 'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch') }}
 
       - name: Install host cross-compile tools
         if: steps.cache-prebuilt.outputs.cache-hit != 'true'
@@ -215,7 +215,7 @@ jobs:
           echo "NDK=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "[ok] Using NDK=${NDK_DIR}"
 
-      - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx + LibRaw (${{ matrix.abi_dir }})
+      - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx (${{ matrix.abi_dir }})
         if: steps.cache-prebuilt.outputs.cache-hit != 'true'
         shell: bash
         env:
@@ -226,14 +226,14 @@ jobs:
           export PRF_BUILD_DIR="${RUNNER_TEMP}/prf-ffmpeg-build"
           bash scripts/build-ffmpeg-android.sh "${ABI_ARG}"
 
-      - name: Verify prebuilt provenance (${{ matrix.abi_dir }})
+      - name: Verify FFmpeg prebuilt integrity (${{ matrix.abi_dir }})
         shell: bash
         env:
           ABI_DIR: ${{ matrix.abi_dir }}
         run: |
           set -euo pipefail
           bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${ABI_DIR}" \
-            --abi "${ABI_DIR}" --ndk-bin "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            --abi "${ABI_DIR}"
 
       - name: Archive prebuilt directory (${{ matrix.abi_dir }})
         shell: bash
@@ -316,7 +316,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-prf-dng-android-
 
-      - name: Cross-compile Rust strip-fused DNG->ProRes engine (arm64-v8a + armeabi-v7a)
+      - name: Cross-compile Rust strip-fused RAW/ZIP64/ProRes engine (arm64-v8a + armeabi-v7a)
         shell: bash
         run: |
           set -euo pipefail
@@ -324,6 +324,10 @@ jobs:
           rustup default stable
           rustup target add aarch64-linux-android armv7-linux-androideabi
           bash scripts/build-rust-android.sh all
+          for abi in arm64-v8a armeabi-v7a; do
+            bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${abi}" \
+              --abi "${abi}" --require-rust
+          done
 
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon

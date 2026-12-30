@@ -13,6 +13,7 @@
 
 pub mod color;
 pub mod demosaic;
+pub mod dngzip;
 pub mod error;
 pub mod fdct;
 pub mod ffi;
@@ -23,13 +24,16 @@ pub mod mcraw_json;
 pub mod pipeline;
 pub mod prores;
 pub mod tiff_dng;
+pub mod video_lut;
 
 pub use color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap, LensShadingMap};
 pub use demosaic::DngQuality;
+pub use dngzip::{is_zip_magic, DngZipEntry, DngZipReader};
 pub use error::{EngineError, Result};
 pub use mcraw::{is_mcraw_magic, McrawProbeInfo, McrawReader};
 pub use pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
-pub use prores::ProresProfile;
+pub use prores::{ProresColorTags, ProresProfile};
+pub use video_lut::{VideoColorSpace, VideoLutSession};
 
 #[cfg(test)]
 mod tests {
@@ -114,11 +118,15 @@ mod tests {
     #[test]
     fn color_matrix_matches_libraw_cam_xyz_coeff_within_1e4() {
         use crate::color::{DngColorMode, DngMap, FrameColorParams};
-        use crate::tiff_dng::{CfaPattern, DataLayout, DngCompression, DngMetadata};
+        use crate::tiff_dng::{
+            CfaPattern, DataLayout, DngCompression, DngMetadata, RawPhotometric,
+        };
 
         // Verified against real LibRaw 0.21.4 `raw-identify -v` on Canon EOS Kiss X4 & Leica M8 DNGs.
         let meta = DngMetadata {
             little_endian: true,
+            photometric: RawPhotometric::BayerCfa,
+            samples_per_pixel: 1,
             raw_w: 16,
             raw_h: 16,
             crop_x: 0,
@@ -477,7 +485,9 @@ mod tests {
         use crate::color::{DngColorMode, DngMap, FrameColorParams};
         use crate::demosaic::{demosaic_row_malvar, normalize_bayer_row_padded};
         use crate::ljpeg::unpack_dng_bayer;
-        use crate::tiff_dng::{CfaPattern, DataLayout, DngCompression, DngMetadata};
+        use crate::tiff_dng::{
+            CfaPattern, DataLayout, DngCompression, DngMetadata, RawPhotometric,
+        };
 
         // 128x96 single-strip 10-bit packed DNG (>= 64 rows -> exercises parallel single-strip unpack
         // AND 8-pixel/10-byte fast unpacker!). Top half = neutral gray midtone, bottom half = blown window
@@ -513,6 +523,8 @@ mod tests {
 
         let meta = DngMetadata {
             little_endian: true,
+            photometric: RawPhotometric::BayerCfa,
+            samples_per_pixel: 1,
             raw_w: w as u32,
             raw_h: h as u32,
             crop_x: 0,
@@ -879,5 +891,828 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_grade_and_pack_gbrp16_matches_scalar_all_modes() {
+        use crate::color::{apple_log_lut16, CubeLut3D, FrameColorParams};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sample-luts");
+        let lut = CubeLut3D::from_file(root.join("golden_hour_17.cube").to_str().unwrap())
+            .expect("golden_hour_17.cube");
+
+        let cases = [
+            (
+                "bt709_none",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.8087, -0.3836, -0.4251, -0.1526, 1.4540, -0.3014, 0.0758, -0.6642, 1.5885,
+                    ],
+                    yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+                    apply_apple_log: false,
+                },
+                None,
+                None,
+                0.0f32,
+            ),
+            (
+                "applelog_only",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.0879, 0.2093, -0.2972, -0.0145, 1.3030, -0.2885, 0.0840, -0.4731, 1.3891,
+                    ],
+                    yuv_kr_kg_kb: [0.2627, 0.6780, 0.0593],
+                    apply_apple_log: true,
+                },
+                Some(apple_log_lut16()),
+                None,
+                0.0f32,
+            ),
+            (
+                "applelog_lut_065",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.0879, 0.2093, -0.2972, -0.0145, 1.3030, -0.2885, 0.0840, -0.4731, 1.3891,
+                    ],
+                    yuv_kr_kg_kb: [0.2627, 0.6780, 0.0593],
+                    apply_apple_log: true,
+                },
+                Some(apple_log_lut16()),
+                Some(&lut),
+                0.65f32,
+            ),
+            (
+                "applelog_lut_100",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.0879, 0.2093, -0.2972, -0.0145, 1.3030, -0.2885, 0.0840, -0.4731, 1.3891,
+                    ],
+                    yuv_kr_kg_kb: [0.2627, 0.6780, 0.0593],
+                    apply_apple_log: true,
+                },
+                Some(apple_log_lut16()),
+                Some(&lut),
+                1.0f32,
+            ),
+        ];
+
+        for &w in &[3usize, 7, 8, 9, 34, 37] {
+            let mut cam_rgb = vec![[0.0f32; 3]; w];
+            for (x, px) in cam_rgb.iter_mut().enumerate() {
+                px[0] = ((x * 29 + 3) % 100) as f32 / 99.0;
+                px[1] = ((x * 47 + 11) % 100) as f32 / 99.0;
+                px[2] = ((x * 71 + 19) % 100) as f32 / 99.0;
+            }
+            for (label, color, alut, clut, lint) in &cases {
+                let (mut gg, mut gb, mut gr) =
+                    (vec![0u8; w * 2], vec![0u8; w * 2], vec![0u8; w * 2]);
+                let (mut eg, mut eb, mut er) =
+                    (vec![0u8; w * 2], vec![0u8; w * 2], vec![0u8; w * 2]);
+                color.grade_and_pack_gbrp16_row(
+                    &cam_rgb, *alut, *clut, *lint, &mut gg, &mut gb, &mut gr,
+                );
+                color.grade_and_pack_gbrp16_row_scalar(
+                    &cam_rgb, *alut, *clut, *lint, &mut eg, &mut eb, &mut er,
+                );
+                // Allow <= 2 LSB difference from compact u16x4 NEON LUT + float32 Apple Log poly.
+                for x in 0..w {
+                    for (ch_name, got_b, exp_b) in
+                        [("G", &gg, &eg), ("B", &gb, &eb), ("R", &gr, &er)]
+                    {
+                        let gv = u16::from_le_bytes([got_b[x * 2], got_b[x * 2 + 1]]) as i32;
+                        let ev = u16::from_le_bytes([exp_b[x * 2], exp_b[x * 2 + 1]]) as i32;
+                        assert!(
+                            (gv - ev).abs() <= 2,
+                            "{label} w={w} x={x} {ch_name}: neon={gv} scalar={ev}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dng_probe_header_and_decode_gbrp16_cover_odd_half_height_truncation_and_linear_raw() {
+        use crate::ffi::{
+            prf_rs_decode_dng_gbrp16, prf_rs_probe_dng_header, prf_rs_session_create,
+            prf_rs_session_destroy, PrfRsConfig, PrfRsFrameMeta,
+        };
+        use std::ffi::CString;
+
+        fn build_minimal_dng(w: u32, h: u32, photometric: u16, truncate_bytes: usize) -> Vec<u8> {
+            let num_entries: u16 = 12;
+            let ifd_off: u32 = 8;
+            let extra_off: u32 = ifd_off + 2 + (num_entries as u32) * 12 + 4;
+            let pixel_off: u32 = (extra_off + 128 + 15) & !15;
+            let pixel_bytes = (w as usize) * (h as usize) * 2;
+            let mut buf = vec![0u8; pixel_off as usize + pixel_bytes];
+            buf[0..2].copy_from_slice(b"II");
+            buf[2..4].copy_from_slice(&42u16.to_le_bytes());
+            buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+
+            // Write AsShotNeutral (3 RATIONALs = 24 bytes) at extra_off
+            let asn_off = extra_off as usize;
+            let asn_pairs: [(u32, u32); 3] = [(500, 1000), (1000, 1000), (750, 1000)];
+            for (k, (n, d)) in asn_pairs.iter().enumerate() {
+                buf[asn_off + k * 8..asn_off + k * 8 + 4].copy_from_slice(&n.to_le_bytes());
+                buf[asn_off + k * 8 + 4..asn_off + k * 8 + 8].copy_from_slice(&d.to_le_bytes());
+            }
+
+            let mut cur_ifd = ifd_off as usize;
+            buf[cur_ifd..cur_ifd + 2].copy_from_slice(&num_entries.to_le_bytes());
+            cur_ifd += 2;
+            let mut write_tag = |tag: u16, typ: u16, count: u32, val: u32| {
+                buf[cur_ifd..cur_ifd + 2].copy_from_slice(&tag.to_le_bytes());
+                buf[cur_ifd + 2..cur_ifd + 4].copy_from_slice(&typ.to_le_bytes());
+                buf[cur_ifd + 4..cur_ifd + 8].copy_from_slice(&count.to_le_bytes());
+                buf[cur_ifd + 8..cur_ifd + 12].copy_from_slice(&val.to_le_bytes());
+                cur_ifd += 12;
+            };
+
+            write_tag(256, 4, 1, w); // ImageWidth
+            write_tag(257, 4, 1, h); // ImageLength
+            write_tag(258, 3, 1, 16); // BitsPerSample
+            write_tag(259, 3, 1, 1); // Compression = Uncompressed
+            write_tag(262, 3, 1, photometric as u32); // Photometric (32803=CFA, 34892=LinearRaw)
+            write_tag(273, 4, 1, pixel_off); // StripOffsets
+            write_tag(277, 3, 1, 1); // SamplesPerPixel
+            write_tag(278, 4, 1, h); // RowsPerStrip
+            write_tag(279, 4, 1, pixel_bytes as u32); // StripByteCounts
+            write_tag(33421, 3, 2, 2 | (2 << 16)); // CFARepeatPatternDim = [2, 2]
+            write_tag(33422, 1, 4, u32::from_le_bytes([0, 1, 1, 2])); // CFAPattern = RGGB
+            write_tag(50728, 5, 3, extra_off); // AsShotNeutral
+
+            // Fill smooth Bayer gradient
+            let mut off = pixel_off as usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let v = (4096 + ((x * 220 + y * 180) % 45000)) as u16;
+                    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+                    off += 2;
+                }
+            }
+            if truncate_bytes > 0 {
+                let new_len = buf.len().saturating_sub(truncate_bytes);
+                buf.truncate(new_len);
+            }
+            buf
+        }
+
+        // 130x98 -> half-size is 65x49 (ODD width & height, exercises the 4000x2250 -> 2000x1125 case!)
+        let valid_dng = build_minimal_dng(130, 98, 32803, 0);
+        let truncated_dng = build_minimal_dng(130, 98, 32803, 64);
+        let linear_raw_dng = build_minimal_dng(130, 98, 34892, 0);
+
+        let mut rw = 0u32;
+        let mut rh = 0u32;
+        let mut err = [0 as std::os::raw::c_char; 256];
+        unsafe {
+            assert_eq!(
+                prf_rs_probe_dng_header(
+                    valid_dng.as_ptr(),
+                    valid_dng.len(),
+                    &mut rw,
+                    &mut rh,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!((rw, rh), (130, 98));
+
+            // Truncated payload must fail with PRF_RS_INVALID (2)
+            assert_eq!(
+                prf_rs_probe_dng_header(
+                    truncated_dng.as_ptr(),
+                    truncated_dng.len(),
+                    &mut rw,
+                    &mut rh,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                2
+            );
+
+            // LinearRaw (Photometric=34892) is now natively supported and must return PRF_RS_OK (0)
+            assert_eq!(
+                prf_rs_probe_dng_header(
+                    linear_raw_dng.as_ptr(),
+                    linear_raw_dng.len(),
+                    &mut rw,
+                    &mut rh,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!((rw, rh), (130, 98));
+
+            // Non-RAW standard RGB TIFF (Photometric=2) must report PRF_RS_UNSUPPORTED (1)
+            let rgb_tiff = build_minimal_dng(130, 98, 2, 0);
+            assert_eq!(
+                prf_rs_probe_dng_header(
+                    rgb_tiff.as_ptr(),
+                    rgb_tiff.len(),
+                    &mut rw,
+                    &mut rh,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                1
+            );
+
+            // Decode to half-size (65x49) GBRP16LE with Apple Log + .cube LUT via FFI
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sample-luts");
+            let lut_c = CString::new(root.join("golden_hour_17.cube").to_str().unwrap()).unwrap();
+            let cfg = PrfRsConfig {
+                out_w: 0,
+                out_h: 0,
+                prores_profile: 3,
+                dng_quality: 1, // BALANCED -> force_half_size=1 overrides to 65x49
+                dng_color: 0,
+                dng_map: 1, // Apple Log
+                lut_path: lut_c.as_ptr(),
+                lut_intensity: 0.75,
+                threads: 2,
+                disable_lens_shading: 0,
+            };
+            let sess = prf_rs_session_create(&cfg, err.as_mut_ptr(), err.len());
+            assert!(!sess.is_null(), "session create failed");
+
+            let (pw, ph) = (65usize, 49usize);
+            let stride = ((pw * 2) + 31) & !31; // 32-byte aligned linesize like FFmpeg AVFrame
+            let mut g_plane = vec![0u8; ph * stride];
+            let mut b_plane = vec![0u8; ph * stride];
+            let mut r_plane = vec![0u8; ph * stride];
+            let mut meta = std::mem::zeroed::<PrfRsFrameMeta>();
+            let rc = prf_rs_decode_dng_gbrp16(
+                sess,
+                valid_dng.as_ptr(),
+                valid_dng.len(),
+                1,
+                g_plane.as_mut_ptr(),
+                stride,
+                b_plane.as_mut_ptr(),
+                stride,
+                r_plane.as_mut_ptr(),
+                stride,
+                &mut meta,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, 0, "prf_rs_decode_dng_gbrp16 failed");
+            assert_eq!(
+                (meta.raw_w, meta.raw_h, meta.out_w, meta.out_h),
+                (130, 98, 65, 49)
+            );
+            // Verify non-zero pixel values written across full odd height including row 48
+            let last_g = u16::from_le_bytes([
+                g_plane[48 * stride + 64 * 2],
+                g_plane[48 * stride + 64 * 2 + 1],
+            ]);
+            assert!(
+                last_g > 9000,
+                "unexpected dark pixel at bottom-right: {last_g}"
+            );
+
+            // LinearRaw (Photometric=34892) is now natively decoded by decode_dng_gbrp16 (rc == 0)
+            let rc_lin = prf_rs_decode_dng_gbrp16(
+                sess,
+                linear_raw_dng.as_ptr(),
+                linear_raw_dng.len(),
+                1,
+                g_plane.as_mut_ptr(),
+                stride,
+                b_plane.as_mut_ptr(),
+                stride,
+                r_plane.as_mut_ptr(),
+                stride,
+                &mut meta,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc_lin, 0);
+            assert_eq!((meta.out_w, meta.out_h), (pw as u32, ph as u32));
+
+            // Non-RAW standard RGB TIFF (Photometric=2) must return PRF_RS_UNSUPPORTED (1)
+            let rc_rgb = prf_rs_decode_dng_gbrp16(
+                sess,
+                rgb_tiff.as_ptr(),
+                rgb_tiff.len(),
+                1,
+                g_plane.as_mut_ptr(),
+                stride,
+                b_plane.as_mut_ptr(),
+                stride,
+                r_plane.as_mut_ptr(),
+                stride,
+                &mut meta,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc_rgb, 1);
+
+            prf_rs_session_destroy(sess);
+        }
+    }
+
+    #[test]
+    fn cube_lut_cache_hits_same_arc_and_invalidates_on_file_update() {
+        use std::sync::Arc;
+        let tmp_path =
+            std::env::temp_dir().join(format!("prf_lut_cache_test_{}.cube", std::process::id()));
+        let lut_v1 = "LUT_3D_SIZE 2\n\
+            0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n\
+            0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n";
+        std::fs::write(&tmp_path, lut_v1).unwrap();
+        let p = tmp_path.to_str().unwrap();
+
+        let a = CubeLut3D::from_file_cached(p).expect("first load");
+        let b = CubeLut3D::from_file_cached(p).expect("cache hit");
+        assert!(Arc::ptr_eq(&a, &b), "expected Arc cache hit");
+
+        // Rewrite with different length/values -> must automatically invalidate cache!
+        let lut_v2 = "# modified\nLUT_3D_SIZE 2\n\
+            0.10 0.10 0.10\n0.90 0.10 0.10\n0.10 0.90 0.10\n0.90 0.90 0.10\n\
+            0.10 0.10 0.90\n0.90 0.10 0.90\n0.10 0.90 0.90\n0.90 0.90 0.90\n";
+        std::fs::write(&tmp_path, lut_v2).unwrap();
+        let c = CubeLut3D::from_file_cached(p).expect("reloaded after edit");
+        assert!(!Arc::ptr_eq(&a, &c), "cache failed to invalidate on update");
+        assert!((c.entries[0][0] - 0.10).abs() < 1e-5);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_grade_and_pack_yuv444_matches_scalar_all_modes() {
+        use crate::color::{apple_log_lut16, CubeLut3D, FrameColorParams};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sample-luts");
+        let lut = CubeLut3D::from_file_cached(root.join("golden_hour_17.cube").to_str().unwrap())
+            .expect("golden_hour");
+
+        let w = 35usize; // Odd + non-multiple-of-8 + right-edge macroblock pad!
+        let stride = 48usize;
+        let mut cam_rgb = vec![[0.0f32; 3]; w];
+        for (x, px) in cam_rgb.iter_mut().enumerate() {
+            px[0] = ((x * 29 + 3) % 100) as f32 / 99.0;
+            px[1] = ((x * 47 + 11) % 100) as f32 / 99.0;
+            px[2] = ((x * 71 + 19) % 100) as f32 / 99.0;
+        }
+        let cases = [
+            (
+                "bt709_444",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.8087, -0.3836, -0.4251, -0.1526, 1.4540, -0.3014, 0.0758, -0.6642, 1.5885,
+                    ],
+                    yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+                    apply_apple_log: false,
+                },
+                None,
+                None,
+                0.0f32,
+            ),
+            (
+                "applelog_lut_444",
+                FrameColorParams {
+                    black: [0.0; 4],
+                    scale: [1.0; 4],
+                    cam_to_target: [
+                        1.0879, 0.2093, -0.2972, -0.0145, 1.3030, -0.2885, 0.0840, -0.4731, 1.3891,
+                    ],
+                    yuv_kr_kg_kb: [0.2627, 0.6780, 0.0593],
+                    apply_apple_log: true,
+                },
+                Some(apple_log_lut16()),
+                Some(lut.as_ref()),
+                0.75f32,
+            ),
+        ];
+
+        for (label, color, alut, clut, lint) in cases {
+            let (mut gy, mut gu, mut gv) = (
+                vec![0.0f32; stride],
+                vec![0.0f32; stride],
+                vec![0.0f32; stride],
+            );
+            let (mut ey, mut eu, mut ev) = (
+                vec![0.0f32; stride],
+                vec![0.0f32; stride],
+                vec![0.0f32; stride],
+            );
+            color.grade_and_pack_yuv444_row(&cam_rgb, alut, clut, lint, &mut gy, &mut gu, &mut gv);
+            color.grade_and_pack_yuv444_row_scalar(
+                &cam_rgb, alut, clut, lint, &mut ey, &mut eu, &mut ev,
+            );
+            for x in 0..stride {
+                assert!((gy[x] - ey[x]).abs() < 0.05, "{label} Y x={x}");
+                assert!((gu[x] - eu[x]).abs() < 0.05, "{label} U x={x}");
+                assert!((gv[x] - ev[x]).abs() < 0.05, "{label} V x={x}");
+            }
+        }
+    }
+
+    /// Build a minimal valid classic TIFF/DNG with `PhotometricInterpretation = 34892` (LinearRaw)
+    /// supporting `spp = 3` or `spp = 1`, `bps = 16` or `12`, and `Compression = 1` or `7`.
+    fn build_synthetic_linear_raw_dng(
+        w: u32,
+        h: u32,
+        spp: u16,
+        bps: u16,
+        compression: u16,
+        strip_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+
+        // Reserve space for IFD0 (13 tags * 12 + 2 + 4 = 162 bytes) at offset 8 -> payload starts at 256.
+        let n_tags: u16 = 13;
+        out.extend_from_slice(&n_tags.to_le_bytes());
+        let entries_start = out.len();
+        out.resize(entries_start + (n_tags as usize) * 12 + 4, 0);
+
+        let mut extra_data = Vec::new();
+        let extra_base = 256usize;
+        let mut push_extra = |bytes: &[u8]| -> u32 {
+            let off = (extra_base + extra_data.len()) as u32;
+            extra_data.extend_from_slice(bytes);
+            while extra_data.len() % 4 != 0 {
+                extra_data.push(0);
+            }
+            off
+        };
+
+        let mut bps_bytes = Vec::new();
+        for _ in 0..spp {
+            bps_bytes.extend_from_slice(&bps.to_le_bytes());
+        }
+        let bps_off = if bps_bytes.len() <= 4 {
+            0u32
+        } else {
+            push_extra(&bps_bytes)
+        };
+
+        // Identity-ish ColorMatrix1 (sRGB D65 -> XYZ^-1 approx) and neutral WB.
+        let mut cm1_bytes = Vec::new();
+        // sRGB_to_XYZ_D65^-1 approx (XYZ -> camera RGB)
+        let cm1_vals: [i32; 9] = [32406, -15372, -4986, -9689, 18758, 415, 557, -2040, 10570];
+        for v in cm1_vals {
+            cm1_bytes.extend_from_slice(&v.to_le_bytes());
+            cm1_bytes.extend_from_slice(&10000i32.to_le_bytes());
+        }
+        let cm1_off = push_extra(&cm1_bytes);
+
+        let mut asn_bytes = Vec::new();
+        for _ in 0..3 {
+            asn_bytes.extend_from_slice(&1000u32.to_le_bytes());
+            asn_bytes.extend_from_slice(&1000u32.to_le_bytes());
+        }
+        let asn_off = push_extra(&asn_bytes);
+
+        let mut bl_bytes = Vec::new();
+        for _ in 0..spp {
+            bl_bytes.extend_from_slice(&64u32.to_le_bytes());
+        }
+        let bl_off = if bl_bytes.len() <= 4 {
+            0u32
+        } else {
+            push_extra(&bl_bytes)
+        };
+
+        let payload_off = push_extra(strip_payload);
+        let white_level = (1u32 << bps) - 1;
+
+        let mut idx = 0usize;
+        let mut write_tag = |tag: u16, typ: u16, count: u32, val_or_off: u32| {
+            let p = entries_start + idx * 12;
+            out[p..p + 2].copy_from_slice(&tag.to_le_bytes());
+            out[p + 2..p + 4].copy_from_slice(&typ.to_le_bytes());
+            out[p + 4..p + 8].copy_from_slice(&count.to_le_bytes());
+            out[p + 8..p + 12].copy_from_slice(&val_or_off.to_le_bytes());
+            idx += 1;
+        };
+
+        write_tag(254, 4, 1, 0); // NewSubfileType = full-res
+        write_tag(256, 4, 1, w);
+        write_tag(257, 4, 1, h);
+        if bps_bytes.len() <= 4 {
+            let mut inline = [0u8; 4];
+            inline[..bps_bytes.len()].copy_from_slice(&bps_bytes);
+            write_tag(258, 3, spp as u32, u32::from_le_bytes(inline));
+        } else {
+            write_tag(258, 3, spp as u32, bps_off);
+        }
+        write_tag(259, 3, 1, compression as u32);
+        write_tag(262, 3, 1, 34892); // Photometric = LinearRaw
+        write_tag(273, 4, 1, payload_off); // StripOffsets
+        write_tag(277, 3, 1, spp as u32); // SamplesPerPixel
+        write_tag(278, 4, 1, h); // RowsPerStrip
+        write_tag(279, 4, 1, strip_payload.len() as u32); // StripByteCounts
+        if bl_bytes.len() <= 4 {
+            write_tag(50714, 4, 1, 64);
+        } else {
+            write_tag(50714, 4, spp as u32, bl_off);
+        }
+        write_tag(50717, 4, 1, white_level);
+        write_tag(50721, 10, 9, cm1_off);
+        let _ = asn_off; // keep Tag count = 13 cleanly sorted
+
+        assert_eq!(idx, n_tags as usize);
+        out.resize(extra_base, 0);
+        out.extend_from_slice(&extra_data);
+        out
+    }
+
+    #[test]
+    fn linear_raw_uncompressed_16bit_12bit_and_mono_encode_prores_yuv_gbrp16() {
+        use crate::tiff_dng::{parse_dng, validate_dng_payload, RawPhotometric};
+
+        let (w, h) = (64usize, 48usize);
+        // 1) 16-bit 3-channel LinearRaw (gray gradient + color bars)
+        let mut raw16 = Vec::with_capacity(w * h * 3 * 2);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (64 + (x * 900).min(60_000)) as u16;
+                let g = (64 + (y * 1100).min(60_000)) as u16;
+                let b = (64 + ((x + y) * 500).min(60_000)) as u16;
+                raw16.extend_from_slice(&r.to_le_bytes());
+                raw16.extend_from_slice(&g.to_le_bytes());
+                raw16.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        let dng16 = build_synthetic_linear_raw_dng(w as u32, h as u32, 3, 16, 1, &raw16);
+        let meta = parse_dng(&dng16).expect("parse 16-bit LinearRaw");
+        assert_eq!(meta.photometric, RawPhotometric::LinearRaw);
+        assert_eq!(meta.samples_per_pixel, 3);
+        validate_dng_payload(&dng16, &meta).expect("validate 16-bit LinearRaw");
+
+        for &prof in &[ProresProfile::Hq, ProresProfile::Prores4444] {
+            let mut sess = StripFusedSession::new(PipelineConfig {
+                out_w: 0,
+                out_h: 0,
+                prores_profile: prof,
+                dng_quality: DngQuality::Balanced,
+                dng_color: DngColorMode::Camera,
+                dng_map: DngMap::AppleLog,
+                lut: None,
+                lut_intensity: 0.0,
+                threads: 2,
+                apply_lens_shading: false,
+            })
+            .unwrap();
+            let (pkt, fm) = sess.encode_dng(&dng16).expect("encode LinearRaw ProRes");
+            assert_eq!(&pkt[4..8], b"icpf");
+            assert_eq!(fm.out_w, w as u32);
+            assert_eq!(fm.out_h, h as u32);
+            assert_eq!(fm.fourcc, prof.fourcc());
+
+            // YUV420P direct decode
+            let (mut y, mut u, mut v) =
+                (vec![0u8; w * h], vec![0u8; w * h / 4], vec![0u8; w * h / 4]);
+            let ym = sess
+                .decode_dng_to_yuv(
+                    &dng16,
+                    YuvPixFmt::Yuv420p,
+                    &mut y,
+                    w,
+                    &mut u,
+                    w / 2,
+                    &mut v,
+                    w / 2,
+                )
+                .expect("LinearRaw -> YUV420P");
+            assert_eq!(ym.out_w, w as u32);
+            assert!(y.iter().any(|&px| px > 40));
+
+            // Half-size GBRP16LE preview decode
+            let (hw, hh) = (w / 2, h / 2);
+            let (mut gp, mut bp, mut rp) = (
+                vec![0u8; hw * hh * 2],
+                vec![0u8; hw * hh * 2],
+                vec![0u8; hw * hh * 2],
+            );
+            let gm = sess
+                .decode_dng_to_gbrp16(
+                    &dng16,
+                    true,
+                    &mut gp,
+                    hw * 2,
+                    &mut bp,
+                    hw * 2,
+                    &mut rp,
+                    hw * 2,
+                )
+                .expect("LinearRaw -> half-size GBRP16LE");
+            assert_eq!((gm.out_w, gm.out_h), (hw as u32, hh as u32));
+            let r0 = u16::from_le_bytes([rp[0], rp[1]]);
+            assert!(
+                r0 >= 9860,
+                "Apple Log black floor should be >= 9861, got {r0}"
+            );
+        }
+
+        // 2) 12-bit packed 3-channel LinearRaw (2 samples per 3 bytes)
+        let mut samples12 = Vec::with_capacity(w * h * 3);
+        for i in 0..(w * h * 3) {
+            samples12.push((64 + (i * 17) % 3900) as u16);
+        }
+        let mut packed12 = Vec::with_capacity(w * h * 3 * 3 / 2);
+        for pair in samples12.chunks_exact(2) {
+            packed12.push((pair[0] >> 4) as u8);
+            packed12.push((((pair[0] & 0x0F) << 4) | (pair[1] >> 8)) as u8);
+            packed12.push((pair[1] & 0xFF) as u8);
+        }
+        let dng12 = build_synthetic_linear_raw_dng(w as u32, h as u32, 3, 12, 1, &packed12);
+        let mut sess12 = StripFusedSession::new(PipelineConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: ProresProfile::Hq,
+            dng_quality: DngQuality::Balanced,
+            dng_color: DngColorMode::Auto,
+            dng_map: DngMap::None,
+            lut: None,
+            lut_intensity: 0.0,
+            threads: 2,
+            apply_lens_shading: false,
+        })
+        .unwrap();
+        let (pkt12, _) = sess12.encode_dng(&dng12).expect("encode 12-bit LinearRaw");
+        assert_eq!(&pkt12[4..8], b"icpf");
+
+        // 3) 1-channel monochrome LinearRaw (expands cleanly to RGB)
+        let mut mono16 = Vec::with_capacity(w * h * 2);
+        for i in 0..(w * h) {
+            mono16.extend_from_slice(&((64 + (i * 13) % 40_000) as u16).to_le_bytes());
+        }
+        let dng_mono = build_synthetic_linear_raw_dng(w as u32, h as u32, 1, 16, 1, &mono16);
+        let (pkt_m, _) = sess12.encode_dng(&dng_mono).expect("encode mono LinearRaw");
+        assert_eq!(&pkt_m[4..8], b"icpf");
+    }
+
+    #[test]
+    fn linear_raw_ljpeg_pred7_ncomp3_and_multicell_black_level() {
+        use crate::ljpeg::decode_ljpeg_stream;
+        use crate::tiff_dng::parse_dng;
+
+        // Build a minimal Lossless JPEG stream with SOF3 prec=12, 4x3, ncomp=3, SOS pred=7,
+        // single Huffman table with symbols {0 (code 0, len 1), 1 (code 10, len 2), 2 (code 110, len 3)}.
+        // Encode a 4x3 RGB image where diffs are small (-3..+3) and verify exact predictor-7 reconstruction.
+        let (w, h) = (4usize, 3usize);
+        let img: Vec<[u16; 3]> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                [
+                    (2048 + x as i32 - y as i32) as u16,
+                    (2048 + (x as i32) * 2) as u16,
+                    (2048 - (y as i32) * 2) as u16,
+                ]
+            })
+            .collect();
+
+        // Bit writer with JPEG 0xFF byte stuffing.
+        struct BitW {
+            out: Vec<u8>,
+            cur: u8,
+            nbits: u8,
+        }
+        impl BitW {
+            fn put(&mut self, val: u32, n: u8) {
+                for i in (0..n).rev() {
+                    self.cur = (self.cur << 1) | (((val >> i) & 1) as u8);
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.out.push(self.cur);
+                        if self.cur == 0xFF {
+                            self.out.push(0x00);
+                        }
+                        self.cur = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+            fn flush(&mut self) {
+                if self.nbits > 0 {
+                    let pad = 8 - self.nbits;
+                    self.put((1u32 << pad) - 1, pad);
+                }
+            }
+        }
+        let mut bw = BitW {
+            out: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        let init_pred = 2048i32;
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    let pred = if x == 0 && y == 0 {
+                        init_pred
+                    } else if y == 0 {
+                        img[y * w + (x - 1)][c] as i32
+                    } else if x == 0 {
+                        img[(y - 1) * w + x][c] as i32
+                    } else {
+                        (img[y * w + (x - 1)][c] as i32 + img[(y - 1) * w + x][c] as i32) >> 1
+                    };
+                    let diff = img[y * w + x][c] as i32 - pred;
+                    assert!((-3..=3).contains(&diff), "unexpected diff {diff}");
+                    if diff == 0 {
+                        bw.put(0b0, 1); // ssss=0
+                    } else if diff.abs() == 1 {
+                        bw.put(0b10, 2); // ssss=1
+                        bw.put(if diff > 0 { 1 } else { 0 }, 1);
+                    } else {
+                        bw.put(0b110, 3); // ssss=2
+                        bw.put(
+                            if diff > 0 {
+                                diff as u32
+                            } else {
+                                (diff + 3) as u32
+                            },
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+        bw.flush();
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0xFF, 0xD8]); // SOI
+                                                 // DHT: table 0, counts=[1,1,1,0..], symbols=[0,1,2]
+        stream.extend_from_slice(&[0xFF, 0xC4, 0x00, 22, 0x00]);
+        stream.extend_from_slice(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        stream.extend_from_slice(&[0, 1, 2]);
+        // SOF3: prec=12, h=3, w=4, ncomp=3
+        stream.extend_from_slice(&[
+            0xFF, 0xC3, 0x00, 17, 12, 0, h as u8, 0, w as u8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        // SOS: ns=3, comps 1/2/3 -> tbl 0, pred=7, Se=0, Al=0
+        stream.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0, 2, 0, 3, 0, 7, 0, 0]);
+        stream.extend_from_slice(&bw.out);
+        stream.extend_from_slice(&[0xFF, 0xD9]); // EOI
+
+        let (dw, dh, dc, dec) = decode_ljpeg_stream(&stream).expect("decode pred=7 ncomp=3");
+        assert_eq!((dw, dh, dc), (w, h, 3));
+        for i in 0..(w * h) {
+            assert_eq!(
+                [dec[i * 3], dec[i * 3 + 1], dec[i * 3 + 2]],
+                img[i],
+                "pixel {i} mismatch"
+            );
+        }
+
+        // Verify Samsung-style 12-entry (2x2x3) BlackLevel and mono 4-entry (2x2x1) BlackLevel parsing.
+        let mut dng_12bl =
+            build_synthetic_linear_raw_dng(8, 8, 3, 12, 1, &[0u8; 8 * 8 * 3 * 3 / 2]);
+        // Patch tag 50714 (BlackLevel) in IFD0 to point to 12 u32 entries:
+        // 4 cells of [10, 20, 30], [14, 24, 34], [10, 20, 30], [14, 24, 34] => avg [12.0, 22.0, 32.0]
+        let bl12_off = dng_12bl.len() as u32;
+        for &v in &[10u32, 20, 30, 14, 24, 34, 10, 20, 30, 14, 24, 34] {
+            dng_12bl.extend_from_slice(&v.to_le_bytes());
+        }
+        let n_entries = u16::from_le_bytes([dng_12bl[8], dng_12bl[9]]) as usize;
+        for i in 0..n_entries {
+            let p = 10 + i * 12;
+            let tag = u16::from_le_bytes([dng_12bl[p], dng_12bl[p + 1]]);
+            if tag == 50714 {
+                dng_12bl[p + 4..p + 8].copy_from_slice(&12u32.to_le_bytes());
+                dng_12bl[p + 8..p + 12].copy_from_slice(&bl12_off.to_le_bytes());
+            }
+        }
+        let m12 = parse_dng(&dng_12bl).expect("parse 12-entry LinearRaw BlackLevel");
+        assert_eq!(m12.black_level, [12.0, 22.0, 32.0, 0.0]);
+
+        let mut dng_mono4 = build_synthetic_linear_raw_dng(8, 8, 1, 16, 1, &[0u8; 8 * 8 * 2]);
+        let bl4_off = dng_mono4.len() as u32;
+        for &v in &[60u32, 64, 68, 64] {
+            dng_mono4.extend_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..n_entries {
+            let p = 10 + i * 12;
+            let tag = u16::from_le_bytes([dng_mono4[p], dng_mono4[p + 1]]);
+            if tag == 50714 {
+                dng_mono4[p + 4..p + 8].copy_from_slice(&4u32.to_le_bytes());
+                dng_mono4[p + 8..p + 12].copy_from_slice(&bl4_off.to_le_bytes());
+            }
+        }
+        let mm4 = parse_dng(&dng_mono4).expect("parse mono 4-entry LinearRaw BlackLevel");
+        assert_eq!(mm4.black_level, [64.0, 64.0, 64.0, 0.0]);
     }
 }

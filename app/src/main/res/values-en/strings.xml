@@ -262,7 +262,7 @@
     <string name="settings_logs_title">Diagnostic logs (app.log)</string>
     <string name="settings_logs_sub">Inspect or share recent FFmpeg / native logs</string>
     <string name="btn_share_logs">Share log files</string>
-    <string name="settings_licenses_sub">MIT source · GPL-3.0 APK · FFmpeg 6.1 · LibRaw</string>
+    <string name="settings_licenses_sub">MIT source · GPL-3.0 APK · FFmpeg 6.1 · Rust</string>
     <string name="settings_privacy_footer">No INTERNET permission · 100% offline · Zero-copy SAF IO</string>
 
 </resources>

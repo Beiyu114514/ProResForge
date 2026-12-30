@@ -12,7 +12,8 @@ use crate::tiff_dng::{CfaPattern, DngMetadata};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 /// Per-frame 2D optical lens-shading (vignette & color-cast) gain map parsed from
 /// Android Camera2 / MotionCam `.mcraw` `lensShadingMap`.
@@ -163,6 +164,19 @@ impl LensShadingMap {
 }
 
 const MAX_LUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHED_LUTS: usize = 2;
+
+struct CachedCubeLut {
+    path: String,
+    file_len: u64,
+    mtime_nanos: Option<u128>,
+    lut: Arc<CubeLut3D>,
+}
+
+fn lut_cache() -> &'static Mutex<Vec<CachedCubeLut>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedCubeLut>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_CACHED_LUTS)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DngColorMode {
@@ -226,6 +240,59 @@ pub struct CubeLut3D {
 }
 
 impl CubeLut3D {
+    /// Load a `.cube` 3D LUT from disk with process-wide LRU caching (capacity = 2, keyed by
+    /// `(path, file_len, mtime)`). Eliminates repeated ~7.5 MiB 65³ ASCII parses when dragging
+    /// the preview intensity slider or running consecutive jobs with the same LUT.
+    pub fn from_file_cached(path: &str) -> Result<Arc<Self>> {
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".cube") {
+            return Err(EngineError::unsupported(
+                "Only .cube 3D LUT is supported on Rust fast path (fallback to FFmpeg lut3d)",
+            ));
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|e| EngineError::invalid(format!("Failed to stat LUT '{path}': {e}")))?;
+        let file_len = meta.len();
+        if file_len > MAX_LUT_FILE_BYTES {
+            return Err(EngineError::invalid("LUT file exceeds 16 MiB limit"));
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+
+        if let Ok(mut guard) = lut_cache().lock() {
+            if let Some(pos) = guard.iter().position(|e| {
+                e.path == path && e.file_len == file_len && e.mtime_nanos == mtime_nanos
+            }) {
+                // Move to back as most-recently-used.
+                let last = guard.len() - 1;
+                if pos != last {
+                    let item = guard.remove(pos);
+                    guard.push(item);
+                }
+                return Ok(Arc::clone(&guard[last].lut));
+            }
+        }
+
+        // Parse outside the cache mutex so concurrent callers never block on file I/O.
+        let parsed = Arc::new(Self::from_file(path)?);
+        if let Ok(mut guard) = lut_cache().lock() {
+            guard.retain(|e| e.path != path);
+            if guard.len() >= MAX_CACHED_LUTS {
+                guard.remove(0);
+            }
+            guard.push(CachedCubeLut {
+                path: path.to_owned(),
+                file_len,
+                mtime_nanos,
+                lut: Arc::clone(&parsed),
+            });
+        }
+        Ok(parsed)
+    }
+
     pub fn from_file(path: &str) -> Result<Self> {
         let lower = path.to_ascii_lowercase();
         if !lower.ends_with(".cube") {
@@ -414,7 +481,7 @@ impl CubeLut3D {
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn eval_tetrahedral_4_neon(
+    pub(crate) unsafe fn eval_tetrahedral_4_neon(
         &self,
         r: std::arch::aarch64::float32x4_t,
         g: std::arch::aarch64::float32x4_t,
@@ -677,13 +744,15 @@ pub struct FrameColorParams {
 }
 
 impl FrameColorParams {
-    /// Derive white-balance & camera-to-target color matrix from DNG metadata and Bayer samples.
+    /// Derive white-balance & camera-to-target color matrix from DNG metadata and raw samples
+    /// (supports both Bayer CFA single-channel and LinearRaw 3-channel interleaved RGB buffers).
     pub fn from_dng(
         meta: &DngMetadata,
-        bayer: &[u16],
+        raw_samples: &[u16],
         color_mode: DngColorMode,
         dng_map: DngMap,
     ) -> Self {
+        let linear_raw = meta.is_linear_raw();
         // 1. Channel WB gains [R, G, B].
         let raw_wb: [f64; 3] = match color_mode {
             DngColorMode::D65 => [1.0, 1.0, 1.0],
@@ -696,7 +765,13 @@ impl FrameColorParams {
                     [1.0, 1.0, 1.0]
                 }
             }
-            DngColorMode::Auto => estimate_auto_wb(meta, bayer),
+            DngColorMode::Auto => {
+                if linear_raw {
+                    estimate_auto_wb_linear_rgb(meta, raw_samples)
+                } else {
+                    estimate_auto_wb(meta, raw_samples)
+                }
+            }
         };
         // Normalize so minimum channel gain == 1.0 (matches LibRaw `no_auto_bright=1` exposure).
         let min_g = raw_wb[0].min(raw_wb[1]).min(raw_wb[2]).max(1e-6);
@@ -706,18 +781,26 @@ impl FrameColorParams {
             (raw_wb[2] / min_g) as f32,
         ];
 
-        // 2. LibRaw 0.21.4 `adjust_maximum(thr = 0.75)` parity:
+        // 2. Highlight ceiling adjustment (`adjust_maximum(thr = 0.75)`):
         //    Real camera sensors often saturate below nominal `WhiteLevel - BlackLevel`
-        //    (e.g. 0.76-0.85 of nominal full scale). Without adjusting the ceiling down
-        //    to `data_max` when `0.75 * nom < data_max < nom`, blown-out highlights clip
-        //    green below 1.0 while R/B clip at 1.0 -> pink/magenta cast + ~0.4 EV darker!
-        let nom_min_black = meta
-            .black_level
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min);
+        //    (e.g. 0.76-0.85 of nominal full scale). Scaling the ceiling down to `data_max`
+        //    when `0.75 * nom < data_max < nom` guarantees neutral highlight clipping.
+        let nom_min_black = if linear_raw {
+            meta.black_level[0]
+                .min(meta.black_level[1])
+                .min(meta.black_level[2])
+        } else {
+            meta.black_level
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min)
+        };
         let nom_range = (meta.white_level - nom_min_black).max(1.0);
-        let data_max = compute_bayer_data_max(bayer, meta.crop_w as usize, &meta.black_level);
+        let data_max = if linear_raw {
+            compute_linear_rgb_data_max(raw_samples, &meta.black_level)
+        } else {
+            compute_bayer_data_max(raw_samples, meta.crop_w as usize, &meta.black_level)
+        };
         let adjusted_max = if data_max > 0.0 && data_max < nom_range && data_max > nom_range * 0.75
         {
             Some(data_max)
@@ -725,16 +808,27 @@ impl FrameColorParams {
             None
         };
 
-        // 3. Per-2x2 cell `(black, scale)` fusing black-level subtraction, full-scale norm, and WB!
+        // 3. Per-cell (Bayer) or per-RGB-channel (LinearRaw) `(black, scale)`.
         let mut scale = [0.0f32; 4];
-        for cell in 0..4 {
-            let cell_nom = (meta.white_level - meta.black_level[cell]).max(1.0);
-            let range = match adjusted_max {
-                Some(adj) => adj.min(cell_nom).max(1.0),
-                None => cell_nom,
-            };
-            let ch = meta.crop_cfa.0[cell] as usize;
-            scale[cell] = wb[ch] / range;
+        if linear_raw {
+            for ch in 0..3 {
+                let ch_nom = (meta.white_level - meta.black_level[ch]).max(1.0);
+                let range = match adjusted_max {
+                    Some(adj) => adj.min(ch_nom).max(1.0),
+                    None => ch_nom,
+                };
+                scale[ch] = wb[ch] / range;
+            }
+        } else {
+            for cell in 0..4 {
+                let cell_nom = (meta.white_level - meta.black_level[cell]).max(1.0);
+                let range = match adjusted_max {
+                    Some(adj) => adj.min(cell_nom).max(1.0),
+                    None => cell_nom,
+                };
+                let ch = meta.crop_cfa.0[cell] as usize;
+                scale[cell] = wb[ch] / range;
+            }
         }
 
         // 4. Camera -> Target Linear RGB 3x3 matrix (exact LibRaw `cam_xyz_coeff()` parity).
@@ -1064,6 +1158,457 @@ impl FrameColorParams {
         }
         pad_yuv_right_edge(w, pairs, y_dst, u_dst, v_dst);
     }
+
+    /// Fused per-row 3x3 ColorMatrix + optional Apple Log OETF + optional `.cube` 3D LUT +
+    /// 10-bit limited-range centered **YUV 4:4:4** pack + right-edge macroblock padding
+    /// (for native ProRes 4444 `ap4h`, zero horizontal chroma subsampling).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn grade_and_pack_yuv444_row(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        y_dst: &mut [f32],
+        u_dst: &mut [f32],
+        v_dst: &mut [f32],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON (ASIMD) is mandatory on all AArch64 CPUs (Android arm64-v8a).
+            unsafe {
+                self.grade_and_pack_yuv444_row_neon(
+                    cam_rgb_row,
+                    apple_lut,
+                    cube_lut,
+                    lut_intensity,
+                    y_dst,
+                    u_dst,
+                    v_dst,
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.grade_and_pack_yuv444_row_scalar(
+                cam_rgb_row,
+                apple_lut,
+                cube_lut,
+                lut_intensity,
+                y_dst,
+                u_dst,
+                v_dst,
+            );
+        }
+    }
+
+    #[cfg(any(not(target_arch = "aarch64"), test))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn grade_and_pack_yuv444_row_scalar(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        y_dst: &mut [f32],
+        u_dst: &mut [f32],
+        v_dst: &mut [f32],
+    ) {
+        let w = cam_rgb_row.len();
+        assert!(y_dst.len() >= w && u_dst.len() >= w && v_dst.len() >= w);
+        let [kr, kg, kb] = self.yuv_kr_kg_kb;
+        let cb_scale = 896.0 / (2.0 * (1.0 - kb));
+        let cr_scale = 896.0 / (2.0 * (1.0 - kr));
+        for (x, &px) in cam_rgb_row.iter().enumerate() {
+            let g = self.grade_pixel(px, apple_lut, cube_lut, lut_intensity);
+            let yn = kr * g[0] + kg * g[1] + kb * g[2];
+            y_dst[x] = (64.0 + 876.0 * yn).clamp(64.0, 940.0) - 512.0;
+            u_dst[x] = ((g[2] - yn) * cb_scale).clamp(-448.0, 448.0);
+            v_dst[x] = ((g[0] - yn) * cr_scale).clamp(-448.0, 448.0);
+        }
+        pad_yuv_right_edge(w, w, y_dst, u_dst, v_dst);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    unsafe fn grade_and_pack_yuv444_row_neon(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        y_dst: &mut [f32],
+        u_dst: &mut [f32],
+        v_dst: &mut [f32],
+    ) {
+        use std::arch::aarch64::*;
+
+        let w = cam_rgb_row.len();
+        assert!(y_dst.len() >= w && u_dst.len() >= w && v_dst.len() >= w);
+
+        let m = &self.cam_to_target;
+        let m0 = vdupq_n_f32(m[0]);
+        let m1 = vdupq_n_f32(m[1]);
+        let m2 = vdupq_n_f32(m[2]);
+        let m3 = vdupq_n_f32(m[3]);
+        let m4 = vdupq_n_f32(m[4]);
+        let m5 = vdupq_n_f32(m[5]);
+        let m6 = vdupq_n_f32(m[6]);
+        let m7 = vdupq_n_f32(m[7]);
+        let m8 = vdupq_n_f32(m[8]);
+
+        let [kr, kg, kb] = self.yuv_kr_kg_kb;
+        let v_kr = vdupq_n_f32(kr);
+        let v_kg = vdupq_n_f32(kg);
+        let v_kb = vdupq_n_f32(kb);
+        let cb_scale = 896.0 / (2.0 * (1.0 - kb));
+        let cr_scale = 896.0 / (2.0 * (1.0 - kr));
+        let v_cb = vdupq_n_f32(cb_scale);
+        let v_cr = vdupq_n_f32(cr_scale);
+
+        let v_zero = vdupq_n_f32(0.0);
+        let v_one = vdupq_n_f32(1.0);
+        let v_876 = vdupq_n_f32(876.0);
+        let v_neg448 = vdupq_n_f32(-448.0);
+        let v_428 = vdupq_n_f32(428.0);
+        let v_pos448 = vdupq_n_f32(448.0);
+
+        let do_apple = apple_lut.is_some();
+        let active_lut = if lut_intensity > 0.0 { cube_lut } else { None };
+
+        let src_f32 = cam_rgb_row.as_ptr() as *const f32;
+        let y_ptr = y_dst.as_mut_ptr();
+        let u_ptr = u_dst.as_mut_ptr();
+        let v_ptr = v_dst.as_mut_ptr();
+
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let rgb0 = vld3q_f32(src_f32.add(x * 3));
+            let rgb1 = vld3q_f32(src_f32.add((x + 4) * 3));
+
+            let mut r0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m0, rgb0.0), m1, rgb0.1), m2, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut g0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m3, rgb0.0), m4, rgb0.1), m5, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut b0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m6, rgb0.0), m7, rgb0.1), m8, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+
+            let mut r1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m0, rgb1.0), m1, rgb1.1), m2, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut g1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m3, rgb1.0), m4, rgb1.1), m5, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut b1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m6, rgb1.0), m7, rgb1.1), m8, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+
+            if do_apple {
+                r0 = apple_log_4_neon(r0);
+                g0 = apple_log_4_neon(g0);
+                b0 = apple_log_4_neon(b0);
+                r1 = apple_log_4_neon(r1);
+                g1 = apple_log_4_neon(g1);
+                b1 = apple_log_4_neon(b1);
+            }
+
+            if let Some(lut) = active_lut {
+                (r0, g0, b0) = lut.eval_tetrahedral_4_neon(r0, g0, b0, lut_intensity);
+                (r1, g1, b1) = lut.eval_tetrahedral_4_neon(r1, g1, b1, lut_intensity);
+            }
+
+            let y0_n = vfmaq_f32(vfmaq_f32(vmulq_f32(v_kr, r0), v_kg, g0), v_kb, b0);
+            let y1_n = vfmaq_f32(vfmaq_f32(vmulq_f32(v_kr, r1), v_kg, g1), v_kb, b1);
+
+            let y0 = vminq_f32(vmaxq_f32(vfmaq_f32(v_neg448, v_876, y0_n), v_neg448), v_428);
+            let y1 = vminq_f32(vmaxq_f32(vfmaq_f32(v_neg448, v_876, y1_n), v_neg448), v_428);
+            let u0 = vminq_f32(
+                vmaxq_f32(vmulq_f32(vsubq_f32(b0, y0_n), v_cb), v_neg448),
+                v_pos448,
+            );
+            let u1 = vminq_f32(
+                vmaxq_f32(vmulq_f32(vsubq_f32(b1, y1_n), v_cb), v_neg448),
+                v_pos448,
+            );
+            let v0 = vminq_f32(
+                vmaxq_f32(vmulq_f32(vsubq_f32(r0, y0_n), v_cr), v_neg448),
+                v_pos448,
+            );
+            let v1 = vminq_f32(
+                vmaxq_f32(vmulq_f32(vsubq_f32(r1, y1_n), v_cr), v_neg448),
+                v_pos448,
+            );
+
+            vst1q_f32(y_ptr.add(x), y0);
+            vst1q_f32(y_ptr.add(x + 4), y1);
+            vst1q_f32(u_ptr.add(x), u0);
+            vst1q_f32(u_ptr.add(x + 4), u1);
+            vst1q_f32(v_ptr.add(x), v0);
+            vst1q_f32(v_ptr.add(x + 4), v1);
+
+            x += 8;
+        }
+
+        for (xi, &px) in cam_rgb_row.iter().enumerate().take(w).skip(x) {
+            let g = self.grade_pixel(px, apple_lut, cube_lut, lut_intensity);
+            let yn = kr * g[0] + kg * g[1] + kb * g[2];
+            y_dst[xi] = (64.0 + 876.0 * yn).clamp(64.0, 940.0) - 512.0;
+            u_dst[xi] = ((g[2] - yn) * cb_scale).clamp(-448.0, 448.0);
+            v_dst[xi] = ((g[0] - yn) * cr_scale).clamp(-448.0, 448.0);
+        }
+        pad_yuv_right_edge(w, w, y_dst, u_dst, v_dst);
+    }
+
+    /// Fused per-row 3x3 ColorMatrix + optional Apple Log OETF + optional `.cube` 3D LUT +
+    /// direct planar `AV_PIX_FMT_GBRP16LE` pack (`g_dst`, `b_dst`, `r_dst`, each `>= w * 2` bytes).
+    ///
+    /// On `aarch64`, runs an 8-pixel/iter NEON kernel using `vld3q_f32`, `vfmaq_f32`,
+    /// branchless `apple_log_4_neon`, compact `u16x4` `eval_tetrahedral_4_neon`, and
+    /// vectorized 16-bit LE planar stores so preview & ProRes 4444 match transcode color
+    /// identically at NEON speed.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn grade_and_pack_gbrp16_row(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        g_dst: &mut [u8],
+        b_dst: &mut [u8],
+        r_dst: &mut [u8],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON (ASIMD) is mandatory on all AArch64 CPUs (Android arm64-v8a).
+            unsafe {
+                self.grade_and_pack_gbrp16_row_neon(
+                    cam_rgb_row,
+                    apple_lut,
+                    cube_lut,
+                    lut_intensity,
+                    g_dst,
+                    b_dst,
+                    r_dst,
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.grade_and_pack_gbrp16_row_scalar(
+                cam_rgb_row,
+                apple_lut,
+                cube_lut,
+                lut_intensity,
+                g_dst,
+                b_dst,
+                r_dst,
+            );
+        }
+    }
+
+    #[cfg(any(not(target_arch = "aarch64"), test))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn grade_and_pack_gbrp16_row_scalar(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        g_dst: &mut [u8],
+        b_dst: &mut [u8],
+        r_dst: &mut [u8],
+    ) {
+        let w = cam_rgb_row.len();
+        assert!(g_dst.len() >= w * 2 && b_dst.len() >= w * 2 && r_dst.len() >= w * 2);
+        for (x, &px) in cam_rgb_row.iter().enumerate() {
+            let graded = self.grade_pixel(px, apple_lut, cube_lut, lut_intensity);
+            let rv = (graded[0] * 65535.0 + 0.5) as u16;
+            let gv = (graded[1] * 65535.0 + 0.5) as u16;
+            let bv = (graded[2] * 65535.0 + 0.5) as u16;
+            let off = x * 2;
+            g_dst[off..off + 2].copy_from_slice(&gv.to_le_bytes());
+            b_dst[off..off + 2].copy_from_slice(&bv.to_le_bytes());
+            r_dst[off..off + 2].copy_from_slice(&rv.to_le_bytes());
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    unsafe fn grade_and_pack_gbrp16_row_neon(
+        &self,
+        cam_rgb_row: &[[f32; 3]],
+        apple_lut: Option<&[u16; 65536]>,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        g_dst: &mut [u8],
+        b_dst: &mut [u8],
+        r_dst: &mut [u8],
+    ) {
+        use std::arch::aarch64::*;
+
+        let w = cam_rgb_row.len();
+        assert!(g_dst.len() >= w * 2 && b_dst.len() >= w * 2 && r_dst.len() >= w * 2);
+
+        let m = &self.cam_to_target;
+        let m0 = vdupq_n_f32(m[0]);
+        let m1 = vdupq_n_f32(m[1]);
+        let m2 = vdupq_n_f32(m[2]);
+        let m3 = vdupq_n_f32(m[3]);
+        let m4 = vdupq_n_f32(m[4]);
+        let m5 = vdupq_n_f32(m[5]);
+        let m6 = vdupq_n_f32(m[6]);
+        let m7 = vdupq_n_f32(m[7]);
+        let m8 = vdupq_n_f32(m[8]);
+
+        let v_zero = vdupq_n_f32(0.0);
+        let v_one = vdupq_n_f32(1.0);
+        let v_65535 = vdupq_n_f32(65535.0);
+        let v_05 = vdupq_n_f32(0.5);
+
+        let do_apple = apple_lut.is_some();
+        let active_lut = if lut_intensity > 0.0 { cube_lut } else { None };
+
+        let src_f32 = cam_rgb_row.as_ptr() as *const f32;
+        let g_ptr = g_dst.as_mut_ptr();
+        let b_ptr = b_dst.as_mut_ptr();
+        let r_ptr = r_dst.as_mut_ptr();
+
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let rgb0 = vld3q_f32(src_f32.add(x * 3));
+            let rgb1 = vld3q_f32(src_f32.add((x + 4) * 3));
+
+            let mut r0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m0, rgb0.0), m1, rgb0.1), m2, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut g0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m3, rgb0.0), m4, rgb0.1), m5, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut b0 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m6, rgb0.0), m7, rgb0.1), m8, rgb0.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+
+            let mut r1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m0, rgb1.0), m1, rgb1.1), m2, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut g1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m3, rgb1.0), m4, rgb1.1), m5, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+            let mut b1 = vminq_f32(
+                vmaxq_f32(
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(m6, rgb1.0), m7, rgb1.1), m8, rgb1.2),
+                    v_zero,
+                ),
+                v_one,
+            );
+
+            if do_apple {
+                r0 = apple_log_4_neon(r0);
+                g0 = apple_log_4_neon(g0);
+                b0 = apple_log_4_neon(b0);
+                r1 = apple_log_4_neon(r1);
+                g1 = apple_log_4_neon(g1);
+                b1 = apple_log_4_neon(b1);
+            }
+
+            if let Some(lut) = active_lut {
+                (r0, g0, b0) = lut.eval_tetrahedral_4_neon(r0, g0, b0, lut_intensity);
+                (r1, g1, b1) = lut.eval_tetrahedral_4_neon(r1, g1, b1, lut_intensity);
+            }
+
+            r0 = vminq_f32(vmaxq_f32(r0, v_zero), v_one);
+            g0 = vminq_f32(vmaxq_f32(g0, v_zero), v_one);
+            b0 = vminq_f32(vmaxq_f32(b0, v_zero), v_one);
+            r1 = vminq_f32(vmaxq_f32(r1, v_zero), v_one);
+            g1 = vminq_f32(vmaxq_f32(g1, v_zero), v_one);
+            b1 = vminq_f32(vmaxq_f32(b1, v_zero), v_one);
+
+            let r16 = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, r0))),
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, r1))),
+            );
+            let g16 = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, g0))),
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, g1))),
+            );
+            let b16 = vcombine_u16(
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, b0))),
+                vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(v_05, v_65535, b1))),
+            );
+
+            let off = x * 2;
+            vst1q_u8(g_ptr.add(off), vreinterpretq_u8_u16(g16));
+            vst1q_u8(b_ptr.add(off), vreinterpretq_u8_u16(b16));
+            vst1q_u8(r_ptr.add(off), vreinterpretq_u8_u16(r16));
+
+            x += 8;
+        }
+
+        // Scalar tail for remaining 0..7 pixels.
+        for (xi, &px) in cam_rgb_row.iter().enumerate().take(w).skip(x) {
+            let graded = self.grade_pixel(px, apple_lut, cube_lut, lut_intensity);
+            let rv = (graded[0] * 65535.0 + 0.5) as u16;
+            let gv = (graded[1] * 65535.0 + 0.5) as u16;
+            let bv = (graded[2] * 65535.0 + 0.5) as u16;
+            let off = xi * 2;
+            g_dst[off..off + 2].copy_from_slice(&gv.to_le_bytes());
+            b_dst[off..off + 2].copy_from_slice(&bv.to_le_bytes());
+            r_dst[off..off + 2].copy_from_slice(&rv.to_le_bytes());
+        }
+    }
 }
 
 #[inline(always)]
@@ -1273,6 +1818,78 @@ fn compute_bayer_data_max(bayer: &[u16], w: usize, black: &[f32; 4]) -> f32 {
     let mut data_max = 0.0f32;
     for cell in 0..4 {
         let v = (cell_max[cell] as f32 - black[cell]).max(0.0);
+        if v > data_max {
+            data_max = v;
+        }
+    }
+    data_max
+}
+
+fn estimate_auto_wb_linear_rgb(meta: &DngMetadata, rgb: &[u16]) -> [f64; 3] {
+    let w = meta.crop_w as usize;
+    let h = meta.crop_h as usize;
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        return [1.0, 1.0, 1.0];
+    }
+    let step = ((w.min(h) / 128).max(1)) * 2;
+    let mut sum = [0.0f64; 3];
+    let mut cnt = 0u64;
+    let hi = (meta.white_level * 0.98) as f64;
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let base = (y * w + x) * 3;
+            let r = (rgb[base] as f64 - meta.black_level[0] as f64).max(0.0);
+            let g = (rgb[base + 1] as f64 - meta.black_level[1] as f64).max(0.0);
+            let b = (rgb[base + 2] as f64 - meta.black_level[2] as f64).max(0.0);
+            if r < hi && g < hi && b < hi {
+                sum[0] += r;
+                sum[1] += g;
+                sum[2] += b;
+                cnt += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if cnt == 0 || sum[0] <= 1e-6 || sum[1] <= 1e-6 || sum[2] <= 1e-6 {
+        [1.0, 1.0, 1.0]
+    } else {
+        [sum[1] / sum[0], 1.0, sum[1] / sum[2]]
+    }
+}
+
+fn compute_linear_rgb_data_max(rgb: &[u16], black: &[f32; 4]) -> f32 {
+    if rgb.len() < 3 {
+        return 0.0;
+    }
+    let scan = |slice: &[u16]| -> [u16; 3] {
+        let mut m = [0u16; 3];
+        for px in slice.chunks_exact(3) {
+            if px[0] > m[0] {
+                m[0] = px[0];
+            }
+            if px[1] > m[1] {
+                m[1] = px[1];
+            }
+            if px[2] > m[2] {
+                m[2] = px[2];
+            }
+        }
+        m
+    };
+    let ch_max = if rgb.len() >= 196_608 {
+        rgb.par_chunks(3 * 32_768).map(scan).reduce(
+            || [0u16; 3],
+            |a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+        )
+    } else {
+        scan(rgb)
+    };
+    let mut data_max = 0.0f32;
+    for ch in 0..3 {
+        let v = (ch_max[ch] as f32 - black[ch]).max(0.0);
         if v > data_max {
             data_max = v;
         }

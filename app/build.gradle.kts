@@ -2,7 +2,6 @@
 // 版本/插件别名全部来自 gradle/libs.versions.toml,勿在此处写死版本号。
 // 注意:下面的 prf* 门禁工具函数用了 java.security/java.time —— Gradle Kotlin DSL
 // 脚本里 `java.*` 全限定名解析不到(2026-10-06 实测 5 个编译错误),必须显式 import。
-import java.security.MessageDigest
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -60,29 +59,14 @@ val syncFfmpegJniLibs by tasks.registering(Sync::class) {
 }
 
 // ---------------------------------------------------------------------------
-// 段A/段D:release 变体 native 门禁(纯 Kotlin,Windows 上不依赖 bash)
+// release 变体 native 门禁(纯 Kotlin,Windows 上不依赖 bash)
 //
-// 背景(audit P0/P1-01、P2-01):旧逻辑只查 prebuilt/<abi>/lib/libraw.a「存在」就跳过
-// LibRaw 重建,一个用 LIBRAW_NOTHREADS 编出来的单线程产物(甚至手工拷来的)也能过检;
-// Release 侧 `if(CMAKE_CXX_FLAGS_RELEASE MATCHES "-O")` 又连 -O0 都当"已优化"放行。
-// 现有三层防线:
-//   1. scripts/build-ffmpeg-android.sh:按 provenance manifest 决定复用还是强制重建;
-//   2. app/src/main/cpp/CMakeLists.txt:configure 时按 ABI 校验同一份 manifest;
-//   3. 这里(release 变体构建前):manifest 必填字段非空 / manual=false / abi 对齐 /
-//      libraw.a 实际 SHA-256 对账,并清掉会污染 Release flags 的旧 .cxx 缓存,
-//      再把 PRF_* 宏与优化级别落到 app/build/native-flags-manifest.txt。
+// 防线:
+//   1. 清掉会污染 Release flags 的旧 .cxx 缓存(防止 -O0/-O1/-O2 残留);
+//   2. 校验每个目标 ABI 的 FFmpeg 7 个运行时 .so + Rust 引擎 libprf_dng_engine.a 就位;
+//   3. 把 PRF_* 宏与优化级别落到 app/build/native-flags-manifest.txt。
 // ---------------------------------------------------------------------------
 val PRF_NATIVE_ABIS = listOf("arm64-v8a", "armeabi-v7a")
-
-// per-ABI provenance manifest 必填字段。必须与 scripts/build-ffmpeg-android.sh 的
-// write_libraw_manifest()、scripts/verify-prebuilt.sh(16 必填)、CMakeLists.txt 的
-// prf-libraw-gate 段四处保持一致(B-06:此前 gradle 漏 threads_lib、CMake 只查 11 键)。
-val PRF_LIBRAW_MANIFEST_REQUIRED_FIELDS = listOf(
-    "abi", "api_level", "ndk_revision", "libraw_tag", "libraw_cmake_sha",
-    "raw_r_target", "libraw_nothreads", "raw_r_cmake_flags", "threads_lib",
-    "libraw_sha256", "symbols_sha256", "members_sha256",
-    "script_sha256", "build_time_utc", "manual", "tls_probe",
-)
 
 // release 块里一个都不许出现的 cmake 参数(会把 Release 打回 -O0/Debug,或直接覆盖
 // CMakeLists.txt 段D 归一化后的优化 flags)
@@ -93,39 +77,6 @@ val PRF_FORBIDDEN_CMAKE_ARGS = listOf(
 )
 
 // --- 纯函数 helpers(不碰 Project,便于阅读与单测) ---
-
-/** 解析 key=value manifest;返回值 = (键值表, 重复键列表(重复键按"不可信"处理)。 */
-fun prfReadKeyValueManifest(file: File): Pair<Map<String, String>, List<String>> {
-    val kv = LinkedHashMap<String, String>()
-    val duplicated = mutableListOf<String>()
-    file.forEachLine { raw ->
-        val line = raw.trim()
-        if (line.isEmpty() || line.startsWith("#")) return@forEachLine
-        val idx = line.indexOf('=')
-        if (idx <= 0) return@forEachLine
-        val key = line.substring(0, idx).trim()
-        if (kv.containsKey(key)) {
-            duplicated += key
-        } else {
-            kv[key] = line.substring(idx + 1).trim()
-        }
-    }
-    return kv to duplicated
-}
-
-/** 小写 hex SHA-256(Java 里 byte 是有符号的,必须 & 0xFF,否则会出现 ffffffXX)。 */
-fun prfSha256Hex(file: File): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().use { ins ->
-        val buf = ByteArray(1 shl 16)
-        while (true) {
-            val n = ins.read(buf)
-            if (n <= 0) break
-            digest.update(buf, 0, n)
-        }
-    }
-    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-}
 
 /** 从 C++ 源码里解析 `#define <macro> <n>` 的取值(拿不到就返回 null,不猜)。 */
 fun prfParseMacro(sourceFile: File, macro: String): String? {
@@ -247,82 +198,36 @@ val prfCleanStaleNativeCxx = tasks.register("prfCleanStaleNativeCxx") {
     }
 }
 
-// --- 门禁任务 2:per-ABI LibRaw provenance manifest 校验(段A) ---
-val prfVerifyLibRawManifests = tasks.register("prfVerifyLibRawManifests") {
+// --- 门禁任务 2:per-ABI FFmpeg + Rust prebuilt 就位校验 ---
+val prfVerifyNativePrebuilts = tasks.register("prfVerifyNativePrebuilts") {
     group = "verification"
-    description = "校验 prebuilt/<abi>/libraw-manifest-<abi> 与 lib/libraw.a 的实际 SHA-256(manual=true 一律拒绝)"
+    description = "校验 prebuilt/<abi> 下 FFmpeg 7 个运行时 .so 与 Rust 静态库 libprf_dng_engine.a 就位"
     outputs.upToDateWhen { false }
     doLast {
         val prebuiltBase = layout.projectDirectory.dir("src/main/cpp/prebuilt")
-        val report = mutableListOf<String>()
         val problems = mutableListOf<String>()
         for (abi in PRF_NATIVE_ABIS) {
             val abiDir = prebuiltBase.dir(abi).asFile
-            val manifestFile = File(abiDir, "libraw-manifest-$abi")
-            val librawA = File(abiDir, "lib/libraw.a")
-            val rel = manifestFile.relativeTo(projectDir).path.replace('\\', '/')
-            if (!manifestFile.isFile) {
-                problems += "缺 ${abi} 的 provenance manifest(${rel})"
-                report += "FAIL ${abi}:manifest 不存在(${rel})"
-                continue
+            val rustA = File(abiDir, "lib/libprf_dng_engine.a")
+            if (!rustA.isFile || rustA.length() == 0L) {
+                problems += "$abi 缺少 Rust 引擎静态库 lib/libprf_dng_engine.a (请先运行 scripts/build-rust-android.sh)"
             }
-            val (kv, duplicated) = prfReadKeyValueManifest(manifestFile)
-            if (duplicated.isNotEmpty()) problems += "${abi} manifest 重复键:${duplicated.joinToString()}"
-            val missing = PRF_LIBRAW_MANIFEST_REQUIRED_FIELDS.filter { kv[it].isNullOrEmpty() }
-            if (missing.isNotEmpty()) problems += "${abi} manifest 缺字段:${missing.joinToString()}"
-
-            val manual = kv["manual"]?.lowercase()
-            when (manual) {
-                null, "" -> problems += "${abi} manifest 没有 manual 字段"
-                "true" -> problems +=
-                    "${abi} manifest manual=true:BUILDINFO 不再允许手工替换,必须重跑 scripts/build-ffmpeg-android.sh"
-                "false" -> {}
-                else -> problems += "${abi} manifest manual=${kv["manual"]}(既不是 true 也不是 false,无法判定)"
-            }
-            if (kv["abi"] != null && kv["abi"] != abi) {
-                problems += "${abi} manifest 的 abi=${kv["abi"]} 与目录/ANDROID_ABI 不一致"
-            }
-            if (kv["raw_r_target"] != null && kv["raw_r_target"] != "raw_r") {
-                problems += "${abi} manifest raw_r_target=${kv["raw_r_target"]}(必须是 raw_r)"
-            }
-            if (kv["libraw_nothreads"] != null && kv["libraw_nothreads"] != "absent") {
-                problems += "${abi} manifest libraw_nothreads=${kv["libraw_nothreads"]}(单线程构建产物)"
-            }
-            if ((kv["raw_r_cmake_flags"] ?: "").contains("LIBRAW_NOTHREADS")) {
-                problems += "${abi} manifest raw_r_cmake_flags 含 LIBRAW_NOTHREADS(单线程构建)"
-            }
-            if (!librawA.isFile) {
-                problems += "${abi} 找不到 lib/libraw.a"
-                report += "FAIL ${abi}:lib/libraw.a 不存在"
-                continue
-            }
-            val actual = prfSha256Hex(librawA)
-            val recorded = kv["libraw_sha256"]
-            if (recorded.isNullOrEmpty()) {
-                problems += "${abi} manifest 没有 libraw_sha256"
-            } else if (!recorded.equals(actual, ignoreCase = true)) {
-                problems += "${abi} libraw.a 实际 SHA-256 与 manifest 不符(manifest=${recorded}, 实际=${actual})"
-            }
-            val symbolsOk = (kv["symbols_sha256"]?.length == 64) && (kv["members_sha256"]?.isNotEmpty() == true)
-            if (!symbolsOk) problems += "${abi} manifest 的 symbols_sha256/members_sha256 不合格(需 scripts/verify-prebuilt.sh 复算)"
-            if (problems.none { it.startsWith("$abi ") }) {
-                report += "PASS ${abi}:manifest 字段齐全,manual=false,libraw_sha256=${actual.take(16)}…"
+            for (lib in ffmpegRuntimeLibs) {
+                val so = File(abiDir, "lib/lib$lib.so")
+                if (!so.isFile || so.length() == 0L) {
+                    problems += "$abi 缺少 FFmpeg 动态库 lib/lib$lib.so (请先运行 scripts/build-ffmpeg-android.sh)"
+                }
             }
         }
-        report.forEach { logger.lifecycle("[prf] $it") }
         if (problems.isNotEmpty()) {
             throw GradleException(
                 buildString {
-                    appendLine("LibRaw provenance 门禁失败(release 变体,${problems.size} 项):")
+                    appendLine("Release native prebuilt 门禁失败(${problems.size} 项):")
                     problems.forEach { appendLine("  × $it") }
-                    appendLine()
-                    appendLine("provenance manifest 必须由脚本自动生成(manual=false),手工替换的产物一律拒绝。")
-                    appendLine("修复:重跑 scripts/build-ffmpeg-android.sh 生成 per-ABI manifest 与 libraw.a;")
-                    appendLine("      接着可用 scripts/verify-prebuilt.sh app/src/main/cpp/prebuilt/<abi> 复算符号/成员 sha。")
                 }
             )
         }
-        logger.lifecycle("[prf] LibRaw provenance 门禁通过(${PRF_NATIVE_ABIS.joinToString()})")
+        logger.lifecycle("[prf] FFmpeg + Rust native prebuilt 门禁通过(${PRF_NATIVE_ABIS.joinToString()})")
     }
 }
 
@@ -375,8 +280,8 @@ val prfWriteNativeFlagsManifest = tasks.register("prfWriteNativeFlagsManifest") 
 // --- 总入口:release 构建前依次执行上面三个任务 ---
 val prfReleaseNativeGate by tasks.registering {
     group = "verification"
-    description = "release native 门禁:清旧 .cxx → 校验 LibRaw manifest → 写 flags manifest"
-    dependsOn(prfCleanStaleNativeCxx, prfVerifyLibRawManifests, prfWriteNativeFlagsManifest)
+    description = "release native 门禁:清旧 .cxx → 校验 FFmpeg+Rust prebuilt → 写 flags manifest"
+    dependsOn(prfCleanStaleNativeCxx, prfVerifyNativePrebuilts, prfWriteNativeFlagsManifest)
 }
 
 // 挂到 release 变体的 native 构建路径上(configure/build/merge),debug 完全不受影响。

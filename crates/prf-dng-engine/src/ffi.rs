@@ -2,10 +2,13 @@
 
 use crate::color::{CubeLut3D, DngColorMode, DngMap};
 use crate::demosaic::DngQuality;
+use crate::dngzip::{is_zip_magic, DngZipReader};
 use crate::error::EngineError;
 use crate::mcraw::{is_mcraw_magic, McrawProbeInfo, McrawReader};
 use crate::pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
-use crate::prores::ProresProfile;
+use crate::prores::{ProresColorTags, ProresProfile};
+use crate::tiff_dng::{parse_dng, validate_dng_payload};
+use crate::video_lut::{VideoColorSpace, VideoLutSession};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -138,7 +141,7 @@ pub unsafe extern "C" fn prf_rs_session_create(
             let c = &*cfg;
             let prores_profile = ProresProfile::from_i32(c.prores_profile).ok_or_else(|| {
                 EngineError::unsupported(
-                    "Unsupported ProRes profile (only 422 Proxy/LT/Standard/HQ)",
+                    "Unsupported ProRes profile (only 422 Proxy/LT/Standard/HQ and 4444)",
                 )
             })?;
             let dng_quality = match c.dng_quality {
@@ -165,7 +168,7 @@ pub unsafe extern "C" fn prf_rs_session_create(
                 if s.is_empty() {
                     None
                 } else {
-                    Some(CubeLut3D::from_file(s)?)
+                    Some(CubeLut3D::from_file_cached(s)?)
                 }
             } else {
                 None
@@ -213,6 +216,57 @@ pub unsafe extern "C" fn prf_rs_session_destroy(sess: *mut PrfRsSession) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(Box::from_raw(sess));
         }));
+    }
+}
+
+/// Lightweight session-free DNG header & payload-bounds probe (for `nativeInfo`).
+///
+/// Validates TIFF/IFD geometry and strip/tile byte ranges without spawning a rayon thread
+/// pool or unpacking pixels. Returns `PRF_RS_OK` with active `(raw_w, raw_h)`,
+/// `PRF_RS_UNSUPPORTED` for non-fast-path DNG variants (LinearRaw / baseline JPEG / non-2x2 CFA)
+/// so the caller can fall back to LibRaw, or `PRF_RS_INVALID` for truncated/corrupt frames.
+///
+/// # Safety
+/// `dng_bytes` must be valid for `dng_len` readable bytes; non-null output pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_probe_dng_header(
+    dng_bytes: *const u8,
+    dng_len: usize,
+    out_raw_w: *mut u32,
+    out_raw_h: *mut u32,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<(u32, u32)> {
+        if dng_bytes.is_null() || dng_len == 0 {
+            return Err(EngineError::invalid(
+                "null/empty argument to prf_rs_probe_dng_header",
+            ));
+        }
+        let bytes = std::slice::from_raw_parts(dng_bytes, dng_len);
+        let meta = parse_dng(bytes)?;
+        validate_dng_payload(bytes, &meta)?;
+        Ok((meta.crop_w, meta.crop_h))
+    }));
+
+    match res {
+        Ok(Ok((rw, rh))) => {
+            if !out_raw_w.is_null() {
+                *out_raw_w = rw;
+            }
+            if !out_raw_h.is_null() {
+                *out_raw_h = rh;
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_probe_dng_header");
+            2
+        }
     }
 }
 
@@ -368,7 +422,7 @@ pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
         let probe = (*sess).inner.probe(bytes)?;
         let out_h = probe.out_h as usize;
         let ch = match fmt {
-            YuvPixFmt::Yuv422p10le => out_h,
+            YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => out_h,
             _ => out_h / 2,
         };
         let y_len = out_h
@@ -406,6 +460,79 @@ pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
         }
         Err(_) => {
             write_err(err_buf, err_cap, "panic in prf_rs_decode_dng_yuv");
+            2
+        }
+    }
+}
+
+/// Decode one raw DNG frame directly into planar `AV_PIX_FMT_GBRP16LE`
+/// (`dst_g`, `dst_b`, `dst_r`) using the NEON strip-fused color/AppleLog/LUT pipeline
+/// for `preview.cpp` thumbnails and FFmpeg ProRes 4444 paths.
+///
+/// # Safety
+/// `sess` must be exclusively borrowed; `dng_bytes[..dng_len]` and plane buffers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_decode_dng_gbrp16(
+    sess: *mut PrfRsSession,
+    dng_bytes: *const u8,
+    dng_len: usize,
+    force_half_size: c_int,
+    dst_g: *mut u8,
+    stride_g: usize,
+    dst_b: *mut u8,
+    stride_b: usize,
+    dst_r: *mut u8,
+    stride_r: usize,
+    out_meta: *mut PrfRsFrameMeta,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<FrameMeta> {
+        if sess.is_null()
+            || dng_bytes.is_null()
+            || dng_len == 0
+            || dst_g.is_null()
+            || dst_b.is_null()
+            || dst_r.is_null()
+        {
+            return Err(EngineError::invalid(
+                "null/empty argument to prf_rs_decode_dng_gbrp16",
+            ));
+        }
+        let half = force_half_size != 0;
+        let bytes = std::slice::from_raw_parts(dng_bytes, dng_len);
+        let probe = (*sess).inner.probe(bytes)?;
+        let (_, dec_h_u32) = (*sess).inner.gbrp16_dims(probe.raw_w, probe.raw_h, half);
+        let dec_h = dec_h_u32 as usize;
+        let g_len = dec_h
+            .checked_mul(stride_g)
+            .ok_or_else(|| EngineError::invalid("G plane size overflow"))?;
+        let b_len = dec_h
+            .checked_mul(stride_b)
+            .ok_or_else(|| EngineError::invalid("B plane size overflow"))?;
+        let r_len = dec_h
+            .checked_mul(stride_r)
+            .ok_or_else(|| EngineError::invalid("R plane size overflow"))?;
+        let g_slice = std::slice::from_raw_parts_mut(dst_g, g_len);
+        let b_slice = std::slice::from_raw_parts_mut(dst_b, b_len);
+        let r_slice = std::slice::from_raw_parts_mut(dst_r, r_len);
+        (*sess).inner.decode_dng_to_gbrp16(
+            bytes, half, g_slice, stride_g, b_slice, stride_b, r_slice, stride_r,
+        )
+    }));
+    match res {
+        Ok(Ok(meta)) => {
+            if !out_meta.is_null() {
+                *out_meta = meta.into();
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_decode_dng_gbrp16");
             2
         }
     }
@@ -765,7 +892,7 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_yuv(
         let probe = (*sess).inner.probe_mcraw_blob(&(*mc).inner, bytes, false)?;
         let out_h = probe.out_h as usize;
         let ch = match fmt {
-            YuvPixFmt::Yuv422p10le => out_h,
+            YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => out_h,
             _ => out_h / 2,
         };
         let y_len = out_h
@@ -853,7 +980,8 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_gbrp16(
         let half = force_half_size != 0;
         let bytes = std::slice::from_raw_parts(blob, blob_len);
         let probe = (*sess).inner.probe_mcraw_blob(&(*mc).inner, bytes, half)?;
-        let dec_h = probe.out_h as usize;
+        let (_, dec_h_u32) = (*sess).inner.gbrp16_dims(probe.raw_w, probe.raw_h, half);
+        let dec_h = dec_h_u32 as usize;
         let g_len = dec_h
             .checked_mul(stride_g)
             .ok_or_else(|| EngineError::invalid("G plane size overflow"))?;
@@ -891,6 +1019,484 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_gbrp16(
         }
         Err(_) => {
             write_err(err_buf, err_cap, "panic in prf_rs_decode_mcraw_gbrp16");
+            2
+        }
+    }
+}
+
+// ===========================================================================
+// Standard video (MP4/MOV/MKV/MXF) NEON `.cube` 3D LUT & direct YUV -> ProRes
+// ===========================================================================
+
+pub struct PrfRsLut {
+    inner: VideoLutSession,
+}
+
+/// Create a reusable parallel NEON `.cube` 3D LUT video session (backed by the global LUT cache).
+///
+/// # Safety
+/// `lut_path` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_lut_create(
+    lut_path: *const c_char,
+    intensity: f32,
+    threads: u32,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut PrfRsLut {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<PrfRsLut> {
+        if lut_path.is_null() {
+            return Err(EngineError::invalid("lut_path is null"));
+        }
+        let s = CStr::from_ptr(lut_path)
+            .to_str()
+            .map_err(|_| EngineError::invalid("lut_path is not valid UTF-8"))?;
+        if s.is_empty() {
+            return Err(EngineError::invalid("lut_path is empty"));
+        }
+        let inner = VideoLutSession::from_file(s, intensity, threads as usize)?;
+        Ok(PrfRsLut { inner })
+    }));
+    match res {
+        Ok(Ok(lut)) => Box::into_raw(Box::new(lut)),
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            ptr::null_mut()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_lut_create");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Destroy a handle created by [`prf_rs_lut_create`]. Passing null is a no-op.
+///
+/// # Safety
+/// `lut` must be null or a live pointer returned by [`prf_rs_lut_create`].
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_lut_destroy(lut: *mut PrfRsLut) {
+    if !lut.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(lut));
+        }));
+    }
+}
+
+/// Apply a `.cube` 3D LUT in-place onto caller-owned YUV planes (`YUV420P` / `NV12` /
+/// `YUV420P10LE` / `YUV422P10LE` / `YUV444P10LE`) in parallel with AArch64 NEON SIMD.
+///
+/// # Safety
+/// `lut` must be live; plane pointers must be writable for `height * stride_y` / `chroma_h * stride_{u,v}` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_lut_apply_yuv(
+    lut: *const PrfRsLut,
+    pix_fmt: i32,
+    width: u32,
+    height: u32,
+    color_space: i32,
+    full_range: c_int,
+    plane_y: *mut u8,
+    stride_y: usize,
+    plane_u: *mut u8,
+    stride_u: usize,
+    plane_v: *mut u8,
+    stride_v: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<()> {
+        if lut.is_null() || plane_y.is_null() || plane_u.is_null() {
+            return Err(EngineError::invalid(
+                "null argument to prf_rs_lut_apply_yuv",
+            ));
+        }
+        let fmt = YuvPixFmt::from_i32(pix_fmt).ok_or_else(|| {
+            EngineError::unsupported(format!("Unsupported Rust LUT pix_fmt {pix_fmt}"))
+        })?;
+        let need_v = fmt != YuvPixFmt::Nv12;
+        if need_v && plane_v.is_null() {
+            return Err(EngineError::invalid("plane_v is null for 3-plane YUV"));
+        }
+        let h = height as usize;
+        let ch = match fmt {
+            YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => h,
+            _ => h.div_ceil(2),
+        };
+        let y_len = h
+            .checked_mul(stride_y)
+            .ok_or_else(|| EngineError::invalid("Y plane size overflow"))?;
+        let u_len = ch
+            .checked_mul(stride_u)
+            .ok_or_else(|| EngineError::invalid("U plane size overflow"))?;
+        let y_slice = std::slice::from_raw_parts_mut(plane_y, y_len);
+        let u_slice = std::slice::from_raw_parts_mut(plane_u, u_len);
+        let mut empty_v: [u8; 0] = [];
+        let v_slice: &mut [u8] = if need_v {
+            let v_len = ch
+                .checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane size overflow"))?;
+            std::slice::from_raw_parts_mut(plane_v, v_len)
+        } else {
+            &mut empty_v
+        };
+        (*lut).inner.apply_yuv_in_place(
+            fmt,
+            width,
+            height,
+            VideoColorSpace::from_i32(color_space),
+            full_range != 0,
+            y_slice,
+            stride_y,
+            u_slice,
+            stride_u,
+            v_slice,
+            stride_v,
+        )
+    }));
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_lut_apply_yuv");
+            2
+        }
+    }
+}
+
+/// Encode one planar 10-bit YUV frame (`YUV422P10LE` for ProRes 422, or `YUV444P10LE` for
+/// ProRes 4444 `ap4h`) directly into a SMPTE RDD 36 `icpf` packet (replaces `prores_ks`).
+///
+/// # Safety
+/// `sess` must be exclusively borrowed; plane buffers must be readable for `height * stride` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_encode_yuv_prores(
+    sess: *mut PrfRsSession,
+    pix_fmt: i32,
+    width: u32,
+    height: u32,
+    color_primaries: u8,
+    color_trc: u8,
+    color_space: u8,
+    plane_y: *const u8,
+    stride_y: usize,
+    plane_u: *const u8,
+    stride_u: usize,
+    plane_v: *const u8,
+    stride_v: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+    out_meta: *mut PrfRsFrameMeta,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    if !out_ptr.is_null() {
+        *out_ptr = ptr::null();
+    }
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let res = catch_unwind(AssertUnwindSafe(
+        || -> crate::error::Result<(*const u8, usize, FrameMeta)> {
+            if sess.is_null()
+                || plane_y.is_null()
+                || plane_u.is_null()
+                || plane_v.is_null()
+                || out_ptr.is_null()
+                || out_len.is_null()
+            {
+                return Err(EngineError::invalid(
+                    "null argument to prf_rs_encode_yuv_prores",
+                ));
+            }
+            let fmt = YuvPixFmt::from_i32(pix_fmt).ok_or_else(|| {
+                EngineError::unsupported(format!("Unsupported Rust ProRes pix_fmt {pix_fmt}"))
+            })?;
+            let h = height as usize;
+            let y_len = h
+                .checked_mul(stride_y)
+                .ok_or_else(|| EngineError::invalid("Y plane size overflow"))?;
+            let u_len = h
+                .checked_mul(stride_u)
+                .ok_or_else(|| EngineError::invalid("U plane size overflow"))?;
+            let v_len = h
+                .checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane size overflow"))?;
+            let y_slice = std::slice::from_raw_parts(plane_y, y_len);
+            let u_slice = std::slice::from_raw_parts(plane_u, u_len);
+            let v_slice = std::slice::from_raw_parts(plane_v, v_len);
+            let tags = ProresColorTags {
+                primaries: color_primaries,
+                transfer: color_trc,
+                matrix: color_space,
+            };
+            let (pkt, meta) = (*sess).inner.encode_yuv10_frame(
+                fmt, width, height, tags, y_slice, stride_y, u_slice, stride_u, v_slice, stride_v,
+            )?;
+            Ok((pkt.as_ptr(), pkt.len(), meta))
+        },
+    ));
+    match res {
+        Ok(Ok((ptr_val, len_val, meta))) => {
+            *out_ptr = ptr_val;
+            *out_len = len_val;
+            if !out_meta.is_null() {
+                *out_meta = meta.into();
+            }
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_encode_yuv_prores");
+            2
+        }
+    }
+}
+
+// ===========================================================================
+// Pure-Rust ZIP64 `dngzip` container reader FFI (replaces `dngzip.cpp` + zlib)
+// ===========================================================================
+
+#[repr(C)]
+pub struct PrfRsDngZipInfo {
+    pub frame_count: u64,
+    pub has_audio: i32,
+    pub used_fallback: i32,
+}
+
+pub struct PrfRsDngZip {
+    inner: DngZipReader,
+}
+
+/// Return `1` if `magic[..len]` begins with ZIP local header magic `PK\x03\x04`, else `0`.
+///
+/// # Safety
+/// If `len > 0`, `magic` must be valid for `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_is_magic(magic: *const u8, len: usize) -> c_int {
+    if magic.is_null() || len < 4 {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(magic, len);
+    if is_zip_magic(slice) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Open a DNG sequence ZIP / ZIP64 archive on a borrowed POSIX `fd` (caller retains close).
+///
+/// # Safety
+/// `fd` must stay open until [`prf_rs_dngzip_close`] is called.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_open_fd(
+    fd: c_int,
+    file_len: i64,
+    out_info: *mut PrfRsDngZipInfo,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut PrfRsDngZip {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<PrfRsDngZip> {
+        let reader = DngZipReader::open_borrowed_fd(fd, file_len)?;
+        Ok(PrfRsDngZip { inner: reader })
+    }));
+    match res {
+        Ok(Ok(zip)) => {
+            if !out_info.is_null() {
+                *out_info = PrfRsDngZipInfo {
+                    frame_count: zip.inner.frame_count() as u64,
+                    has_audio: if zip.inner.has_audio() { 1 } else { 0 },
+                    used_fallback: if zip.inner.used_fallback_dng_match {
+                        1
+                    } else {
+                        0
+                    },
+                };
+            }
+            if zip.inner.frame_count() == 0 && !zip.inner.diag_sample_names.is_empty() {
+                let msg = format!(
+                    "no .dng entries matched; sample entries: {}",
+                    zip.inner.diag_sample_names.join(", ")
+                );
+                write_err(err_buf, err_cap, &msg);
+            }
+            Box::into_raw(Box::new(zip))
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            ptr::null_mut()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_dngzip_open_fd");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Close a DNG ZIP reader handle (does NOT close the underlying borrowed `fd`).
+///
+/// # Safety
+/// `zip` must be NULL or returned by [`prf_rs_dngzip_open_fd`] and not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_close(zip: *mut PrfRsDngZip) {
+    if !zip.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(zip));
+        }));
+    }
+}
+
+/// Return uncompressed byte length of frame `frame_idx` (enforcing the 512 MiB cap).
+///
+/// # Safety
+/// `zip` must be a live handle; concurrent calls across worker threads are safe.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_frame_size(
+    zip: *const PrfRsDngZip,
+    frame_idx: usize,
+    out_size: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<usize> {
+        if zip.is_null() || out_size.is_null() {
+            return Err(EngineError::invalid(
+                "null argument to prf_rs_dngzip_frame_size",
+            ));
+        }
+        (*zip).inner.frame_usize(frame_idx)
+    }));
+    match res {
+        Ok(Ok(sz)) => {
+            *out_size = sz;
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_dngzip_frame_size");
+            2
+        }
+    }
+}
+
+/// Thread-safe read & decompress (STORE / raw DEFLATE + IEEE CRC-32 check) of frame `frame_idx`
+/// into caller-reused buffer `dst[..dst_cap]`.
+///
+/// # Safety
+/// `zip` must be live; `dst` must be writable for `dst_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_read_frame_into(
+    zip: *const PrfRsDngZip,
+    frame_idx: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<usize> {
+        if zip.is_null() || dst.is_null() || out_len.is_null() {
+            return Err(EngineError::invalid(
+                "null argument to prf_rs_dngzip_read_frame_into",
+            ));
+        }
+        let slice = std::slice::from_raw_parts_mut(dst, dst_cap);
+        (*zip).inner.read_frame_into(frame_idx, slice)
+    }));
+    match res {
+        Ok(Ok(written)) => {
+            *out_len = written;
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_dngzip_read_frame_into");
+            2
+        }
+    }
+}
+
+/// Return uncompressed byte length of embedded `audio.wav`.
+///
+/// # Safety
+/// `zip` must be live; `out_size` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_audio_size(
+    zip: *const PrfRsDngZip,
+    out_size: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<usize> {
+        if zip.is_null() || out_size.is_null() {
+            return Err(EngineError::invalid(
+                "null argument to prf_rs_dngzip_audio_size",
+            ));
+        }
+        (*zip).inner.audio_usize()
+    }));
+    match res {
+        Ok(Ok(sz)) => {
+            *out_size = sz;
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_dngzip_audio_size");
+            2
+        }
+    }
+}
+
+/// Thread-safe read & decompress of embedded `audio.wav` into `dst[..dst_cap]`.
+///
+/// # Safety
+/// `zip` must be live; `dst` must be writable for `dst_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn prf_rs_dngzip_read_audio_into(
+    zip: *const PrfRsDngZip,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> crate::error::Result<usize> {
+        if zip.is_null() || dst.is_null() || out_len.is_null() {
+            return Err(EngineError::invalid(
+                "null argument to prf_rs_dngzip_read_audio_into",
+            ));
+        }
+        let slice = std::slice::from_raw_parts_mut(dst, dst_cap);
+        (*zip).inner.read_audio_into(slice)
+    }));
+    match res {
+        Ok(Ok(written)) => {
+            *out_len = written;
+            0
+        }
+        Ok(Err(e)) => {
+            write_err(err_buf, err_cap, &e.to_string());
+            e.ffi_code()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in prf_rs_dngzip_read_audio_into");
             2
         }
     }

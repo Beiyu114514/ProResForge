@@ -1083,7 +1083,8 @@ int64_t estimate_mc_bitrate(int64_t src_bps, int crf, int w, int h, int fps)
 // ---------------------------------------------------------------------------
 std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
                         enum AVPixelFormat out_fmt, int rotation,
-                        bool need_scale, int out_w, int out_h)
+                        bool need_scale, int out_w, int out_h,
+                        bool skip_lut = false)
 {
     // [in]/[out] 标签把解析出的链连到手动创建的 buffersrc("in")/buffersink("out"):
     // 没有标签时 parse_ptr 不会自动连线,avfilter_graph_config 会报 pad 未连接。
@@ -1114,7 +1115,7 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
 
     const std::string lut = spec.get(SpecKeys::kLut);
     const double intensity = spec.get_d(SpecKeys::kLutIntensity, 1.0);
-    const bool use_lut = !lut.empty() && intensity > 0.0;
+    const bool use_lut = !skip_lut && !lut.empty() && intensity > 0.0;
 
     if (zip_src) {
         if (use_lut) {
@@ -1157,6 +1158,22 @@ bool container_takes_audio(const AVOutputFormat *ofmt, enum AVCodecID id)
     return avformat_query_codec(ofmt, id, FF_COMPLIANCE_NORMAL) == 1;
 }
 
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+static int32_t resolve_rs_color_space(enum AVColorSpace cs)
+{
+    switch (cs) {
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            return PRF_RS_CS_BT2020;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            return PRF_RS_CS_BT601;
+        default:
+            return PRF_RS_CS_BT709;
+    }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 管线上下文(把解码→filter→编码→写盘这段收拢成小函数,冲刷与常规路径复用)
 // ---------------------------------------------------------------------------
@@ -1169,6 +1186,7 @@ struct Pipe {
     AVFilterContext *fsrc = nullptr;
     AVFilterContext *fsink = nullptr;
     AVRational sink_tb{0, 1};
+    AVRational enc_tb{1, 25};
     AVStream *vost = nullptr;
     AVFrame *dframe = nullptr;
     AVFrame *sframe = nullptr;
@@ -1181,6 +1199,16 @@ struct Pipe {
     int fps_num = 25;
     int fps_den = 1;
     Reporter rep;
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    PrfRsLut *rs_lut = nullptr;
+    int32_t rs_lut_pix_fmt = PRF_RS_PIXFMT_YUV420P;
+    int32_t rs_lut_default_cs = PRF_RS_CS_BT709;
+    PrfRsSession *rs_prores_sess = nullptr;
+    int32_t rs_prores_pix_fmt = PRF_RS_PIXFMT_YUV422P10LE;
+    uint8_t rs_prores_cprim = 2;
+    uint8_t rs_prores_ctrc = 2;
+    uint8_t rs_prores_cspace = 2;
+#endif
 };
 
 // sframe 里的帧 → 编码 → 写盘(内含 pts 单调化;泵控核心见 pf_encpump.h)
@@ -1196,6 +1224,45 @@ int encode_out(Pipe *p)
     }
     p->last_pts = pts;
     f->pts = pts;
+
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    if (p->rs_prores_sess) {
+        const uint8_t *rs_ptr = nullptr;
+        size_t rs_len = 0;
+        char rerr[256] = {0};
+        const int32_t erc = prf_rs_encode_yuv_prores(
+            p->rs_prores_sess, p->rs_prores_pix_fmt,
+            (uint32_t)f->width, (uint32_t)f->height,
+            p->rs_prores_cprim, p->rs_prores_ctrc, p->rs_prores_cspace,
+            f->data[0], (size_t)f->linesize[0],
+            f->data[1], (size_t)f->linesize[1],
+            f->data[2], (size_t)f->linesize[2],
+            &rs_ptr, &rs_len, nullptr, rerr, sizeof(rerr));
+        if (erc != PRF_RS_OK || !rs_ptr || rs_len == 0) {
+            av_log(nullptr, AV_LOG_ERROR,
+                   "transcode: Rust video->ProRes encode failed (rc=%d): %s\n",
+                   erc, rerr[0] ? rerr : "unknown");
+            return AVERROR(EINVAL);
+        }
+        av_packet_unref(p->pkt);
+        int ret = av_new_packet(p->pkt, (int)rs_len);
+        if (ret < 0) return ret;
+        std::memcpy(p->pkt->data, rs_ptr, rs_len);
+        p->pkt->stream_index = p->vost->index;
+        p->pkt->flags = AV_PKT_FLAG_KEY;
+        p->pkt->pts = av_rescale_q(pts, p->enc_tb, p->vost->time_base);
+        p->pkt->dts = p->pkt->pts;
+        p->pkt->duration = av_rescale_q(1, p->enc_tb, p->vost->time_base);
+        ret = av_interleaved_write_frame(p->oc, p->pkt);
+        av_packet_unref(p->pkt);
+        if (ret < 0) {
+            av_log(nullptr, AV_LOG_ERROR,
+                   "transcode: video mux write failed ret=%d (%s)\n", ret, err_str(ret));
+        }
+        return ret;
+    }
+#endif
+
     f->time_base = p->enc->time_base;
 
     const char *codec_name = (p->enc->codec && p->enc->codec->name)
@@ -1267,8 +1334,40 @@ int drain_graph(Pipe *p)
         if (pct < 0.0) pct = 0.0;
         if (pct > 100.0) pct = 100.0;
 
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        if (p->rs_lut) {
+            ret = av_frame_make_writable(p->sframe);
+            if (ret < 0) {
+                av_frame_unref(p->sframe);
+                return ret;
+            }
+            const int32_t fcs = (p->sframe->colorspace != AVCOL_SPC_UNSPECIFIED)
+                                    ? resolve_rs_color_space(p->sframe->colorspace)
+                                    : p->rs_lut_default_cs;
+            const int32_t ffull = (p->sframe->color_range == AVCOL_RANGE_JPEG ||
+                                   p->sframe->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
+            char lerr[256] = {0};
+            const int32_t lrc = prf_rs_lut_apply_yuv(
+                p->rs_lut, p->rs_lut_pix_fmt,
+                (uint32_t)p->sframe->width, (uint32_t)p->sframe->height,
+                fcs, ffull,
+                p->sframe->data[0], (size_t)p->sframe->linesize[0],
+                p->sframe->data[1], (size_t)p->sframe->linesize[1],
+                p->sframe->data[2], (size_t)p->sframe->linesize[2],
+                lerr, sizeof(lerr));
+            if (lrc != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_ERROR,
+                       "transcode: Rust NEON video LUT failed (rc=%d): %s\n",
+                       lrc, lerr[0] ? lerr : "unknown");
+                av_frame_unref(p->sframe);
+                return AVERROR(EINVAL);
+            }
+        }
+#endif
+
         // sink 输出的 pts 已在 sink_tb,转成编码器 time_base
-        p->sframe->pts = av_rescale_q(p->sframe->pts, p->sink_tb, p->enc->time_base);
+        const AVRational dst_tb = p->enc ? p->enc->time_base : p->enc_tb;
+        p->sframe->pts = av_rescale_q(p->sframe->pts, p->sink_tb, dst_tb);
         ret = encode_out(p);
         av_frame_unref(p->sframe);
         if (ret < 0) return ret;
@@ -1487,6 +1586,17 @@ struct PrfRsMcrawGuard {
     }
 };
 
+struct PrfRsLutGuard {
+    PrfRsLut *lut = nullptr;
+    ~PrfRsLutGuard() { reset(); }
+    void reset() {
+        if (lut) {
+            prf_rs_lut_destroy(lut);
+            lut = nullptr;
+        }
+    }
+};
+
 static int mcraw_read_frame_blob(const PrfRsMcraw *mc, size_t idx,
                                  std::vector<uint8_t> &out, std::string &err)
 {
@@ -1504,6 +1614,54 @@ static int mcraw_read_frame_blob(const PrfRsMcraw *mc, size_t idx,
         return -1;
     }
     out.resize(written);
+    return 0;
+}
+
+static int dng_decode_to_gbrp16_frame_rs(PrfRsSession *sess,
+                                         const uint8_t *dng_bytes, size_t dng_len,
+                                         DngQuality dngq, AVFrame *avf,
+                                         int &out_w, int &out_h, std::string &err,
+                                         std::atomic<int64_t> *pool_hits,
+                                         std::atomic<int64_t> *pool_misses)
+{
+    char derr[256] = {0};
+    PrfRsFrameMeta pmeta{};
+    if (prf_rs_probe_dng(sess, dng_bytes, dng_len, &pmeta, derr, sizeof(derr)) != PRF_RS_OK) {
+        err = derr[0] ? derr : "dng probe failed";
+        return -1;
+    }
+    const int dw = (dngq == DngQuality::FAST)
+                       ? (int)std::max<uint32_t>(2, pmeta.raw_w / 2)
+                       : (int)pmeta.raw_w;
+    const int dh = (dngq == DngQuality::FAST)
+                       ? (int)std::max<uint32_t>(2, pmeta.raw_h / 2)
+                       : (int)pmeta.raw_h;
+    if (avf->buf[0] && av_frame_is_writable(avf) &&
+        avf->format == AV_PIX_FMT_GBRP16LE && avf->width == dw && avf->height == dh) {
+        if (pool_hits) pool_hits->fetch_add(1, std::memory_order_relaxed);
+    } else {
+        av_frame_unref(avf);
+        avf->format = AV_PIX_FMT_GBRP16LE;
+        avf->width = dw;
+        avf->height = dh;
+        if (av_frame_get_buffer(avf, 32) < 0) {
+            err = "dng: av_frame_get_buffer failed";
+            return -1;
+        }
+        if (pool_misses) pool_misses->fetch_add(1, std::memory_order_relaxed);
+    }
+    PrfRsFrameMeta dmeta{};
+    if (prf_rs_decode_dng_gbrp16(
+            sess, dng_bytes, dng_len, 0,
+            avf->data[0], (size_t)avf->linesize[0],
+            avf->data[1], (size_t)avf->linesize[1],
+            avf->data[2], (size_t)avf->linesize[2],
+            &dmeta, derr, sizeof(derr)) != PRF_RS_OK) {
+        err = derr[0] ? derr : "dng gbrp16 decode failed";
+        return -1;
+    }
+    out_w = (int)dmeta.out_w;
+    out_h = (int)dmeta.out_h;
     return 0;
 }
 
@@ -1560,10 +1718,16 @@ static bool map_rust_prores_profile(const std::string &profile,
                                     int32_t &rs_profile,
                                     int &av_profile)
 {
-    // Rust 条带融合引擎处理 ProRes 422(yuv422p10le):Proxy / LT / Standard / HQ;
-    // ProRes 4444 / 4444 XQ 或显式 444 像素格式自动回退 FFmpeg prores_ks。
-    if (want_fmt == AV_PIX_FMT_YUV444P10LE || want_fmt == AV_PIX_FMT_YUVA444P10LE) {
+    // Rust 条带融合引擎处理 ProRes 422(Proxy/LT/Standard/HQ) 与 ProRes 4444(ap4h 无 Alpha);
+    // 仅带 Alpha 通道的 yuva444p10le 或 4444 XQ 回退 FFmpeg prores_ks。
+    if (want_fmt == AV_PIX_FMT_YUVA444P10LE) {
         return false;
+    }
+    if (profile == "4444" || profile == "4" ||
+        (profile.empty() && want_fmt == AV_PIX_FMT_YUV444P10LE)) {
+        rs_profile = PRF_RS_PRORES_4444;
+        av_profile = 4;
+        return true;
     }
     if (profile.empty() || profile == "hq" || profile == "3") {
         rs_profile = PRF_RS_PRORES_HQ;
@@ -1595,6 +1759,7 @@ static bool map_rust_pix_fmt(enum AVPixelFormat fmt, int32_t &out_rs_fmt)
         case AV_PIX_FMT_NV12:        out_rs_fmt = PRF_RS_PIXFMT_NV12; return true;
         case AV_PIX_FMT_YUV420P10LE: out_rs_fmt = PRF_RS_PIXFMT_YUV420P10LE; return true;
         case AV_PIX_FMT_YUV422P10LE: out_rs_fmt = PRF_RS_PIXFMT_YUV422P10LE; return true;
+        case AV_PIX_FMT_YUV444P10LE: out_rs_fmt = PRF_RS_PIXFMT_YUV444P10LE; return true;
         default: return false;
     }
 }
@@ -1684,8 +1849,8 @@ int run_transcode(const TranscodeParams &params)
     bool audio_aac = false;
     std::string audio_mode;
 
-    // DNG 序列 zip(契约 §10):src=dngzip 时整条视频链换成「ZIP 中央目录 + zlib inflate
-    // + LibRaw 直写 gbrp16le AVFrame」,不走 avformat/avcodec 解码。zip_w/zip_h 是首帧真实尺寸。
+    // DNG 序列 zip / MotionCam .mcraw(契约 §10/§12):不走 FFmpeg 视频 demuxer，
+    // 全程由 Rust 引擎负责 ZIP64/mcraw 容器读取 + Bayer/LinearRaw 解码。
     DngZip dngzip;
     size_t raw_frame_count = 0;
     int zip_w = 0, zip_h = 0;
@@ -1700,10 +1865,13 @@ int run_transcode(const TranscodeParams &params)
     DngMap dngmap = DngMap::NONE;
     bool use_rust_prores = false;
     bool use_rust_yuv = false;
+    bool use_rust_video_prores = false;
+    bool use_rust_video_lut = false;
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
     PrfRsGuard rs_guard;
-    PrfRsGuard mcraw_gbrp_guard;
+    PrfRsGuard raw_gbrp_guard;
     PrfRsMcrawGuard mcraw_guard;
+    PrfRsLutGuard rs_lut_guard;
     PrfRsMcrawInfo mcraw_info{};
     PrfRsFrameMeta rs_meta{};
     std::vector<uint8_t> seed_rs_pkt;
@@ -1711,6 +1879,7 @@ int run_transcode(const TranscodeParams &params)
     int32_t rs_prores_profile = PRF_RS_PRORES_HQ;
     bool rs_yuv_candidate = false;
     int32_t rs_pix_fmt = PRF_RS_PIXFMT_YUV420P;
+    int32_t rs_lut_pix_fmt = PRF_RS_PIXFMT_YUV420P;
 #endif
 
     // ---------------- spec ----------------
@@ -1885,9 +2054,10 @@ int run_transcode(const TranscodeParams &params)
                         seed_frame.raw.clear();
                         seed_frame.raw.shrink_to_fit();
                         av_log(nullptr, AV_LOG_INFO,
-                               "transcode: Rust strip-fused %s->ProRes 422 enabled "
+                               "transcode: Rust strip-fused %s->ProRes %s enabled "
                                "(ver=%s fourcc=%.4s profile=%d raw=%ux%u out=%ux%u map=%s pkt=%zuB)\n",
                                mcraw_src ? "MCRAW" : "DNG",
+                               rs_prores_profile == PRF_RS_PRORES_4444 ? "4444" : "422",
                                prf_rs_version(), rs_meta.fourcc, rs_av_profile,
                                rs_meta.raw_w, rs_meta.raw_h, rs_meta.out_w, rs_meta.out_h,
                                dngmap == DngMap::APPLE_LOG ? "applelog" : "none",
@@ -1940,49 +2110,46 @@ int run_transcode(const TranscodeParams &params)
             && !rs_yuv_candidate
 #endif
         ) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
             seed_frame.avf = av_frame_alloc();
             if (!seed_frame.avf) {
                 result = AVERROR(ENOMEM);
                 goto done;
             }
-            if (mcraw_src) {
-#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-                int rs_threads = (int)spec.get_l(SpecKeys::kDngThreads, 0LL);
-                if (rs_threads < 0) rs_threads = 0;
-                PrfRsConfig gcfg{};
-                gcfg.out_w = 0;
-                gcfg.out_h = 0;
-                gcfg.prores_profile = PRF_RS_PRORES_HQ;
-                gcfg.dng_quality = (int32_t)dngq;
-                gcfg.dng_color = (int32_t)dngcm;
-                gcfg.dng_map = (dngmap == DngMap::APPLE_LOG)
-                                   ? PRF_RS_DNGMAP_APPLE_LOG
-                                   : PRF_RS_DNGMAP_NONE;
-                gcfg.lut_path = nullptr; // filtergraph 负责 LUT 与缩放
-                gcfg.lut_intensity = 0.0f;
-                gcfg.threads = (uint32_t)rs_threads;
-                gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
-                char gerr[256] = {0};
-                mcraw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
-                if (!mcraw_gbrp_guard.sess ||
-                    mcraw_decode_to_gbrp16_frame(
-                        mcraw_gbrp_guard.sess, mcraw_guard.mc,
-                        seed_frame.raw.data(), seed_frame.raw.size(),
-                        dngq, seed_frame.avf, zip_w, zip_h, zerr,
-                        &dng_pool_hits, &dng_pool_misses) != 0) {
-                    av_log(nullptr, AV_LOG_ERROR, "transcode: mcraw 首帧 GBRP16 解码失败: %s\n",
-                           !zerr.empty() ? zerr.c_str() : gerr);
-                    zip_w = 0;
-                    zip_h = 0;
-                    result = kTranscodeInvalidInput;
-                    goto done;
-                }
-#endif
-            } else if (dng_decode_to_gbrp16_frame(seed_frame.raw.data(), seed_frame.raw.size(),
-                                           dngq, dngcm, seed_frame.avf,
-                                           zip_w, zip_h, zerr, nullptr, nullptr, dngmap,
-                                           false, &dng_pool_hits, &dng_pool_misses) != 0) {
-                av_log(nullptr, AV_LOG_ERROR, "transcode: dngzip 首帧解码失败: %s\n", zerr.c_str());
+            int rs_threads = (int)spec.get_l(SpecKeys::kDngThreads, 0LL);
+            if (rs_threads < 0) rs_threads = 0;
+            PrfRsConfig gcfg{};
+            gcfg.out_w = 0;
+            gcfg.out_h = 0;
+            gcfg.prores_profile = PRF_RS_PRORES_HQ;
+            gcfg.dng_quality = (int32_t)dngq;
+            gcfg.dng_color = (int32_t)dngcm;
+            gcfg.dng_map = (dngmap == DngMap::APPLE_LOG)
+                               ? PRF_RS_DNGMAP_APPLE_LOG
+                               : PRF_RS_DNGMAP_NONE;
+            gcfg.lut_path = nullptr; // filtergraph 负责 .3dl LUT 与缩放
+            gcfg.lut_intensity = 0.0f;
+            gcfg.threads = (uint32_t)rs_threads;
+            gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
+            char gerr[256] = {0};
+            raw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
+            const int dec_rc = !raw_gbrp_guard.sess
+                ? -1
+                : (mcraw_src
+                       ? mcraw_decode_to_gbrp16_frame(
+                             raw_gbrp_guard.sess, mcraw_guard.mc,
+                             seed_frame.raw.data(), seed_frame.raw.size(),
+                             dngq, seed_frame.avf, zip_w, zip_h, zerr,
+                             &dng_pool_hits, &dng_pool_misses)
+                       : dng_decode_to_gbrp16_frame_rs(
+                             raw_gbrp_guard.sess,
+                             seed_frame.raw.data(), seed_frame.raw.size(),
+                             dngq, seed_frame.avf, zip_w, zip_h, zerr,
+                             &dng_pool_hits, &dng_pool_misses));
+            if (dec_rc != 0) {
+                av_log(nullptr, AV_LOG_ERROR, "transcode: %s 首帧 GBRP16 解码失败: %s\n",
+                       mcraw_src ? "mcraw" : "dngzip",
+                       !zerr.empty() ? zerr.c_str() : gerr);
                 zip_w = 0;
                 zip_h = 0;
                 result = kTranscodeInvalidInput;
@@ -1991,6 +2158,12 @@ int run_transcode(const TranscodeParams &params)
             seed_frame.w = zip_w;
             seed_frame.h = zip_h;
             have_seed = true;
+#else
+            av_log(nullptr, AV_LOG_ERROR,
+                   "transcode: RAW 解码需要 Rust 引擎(未启用 PRF_HAS_RUST_DNG_ENGINE)\n");
+            result = kTranscodeInvalidInput;
+            goto done;
+#endif
         }
         bool has_raw_audio = false;
         if (mcraw_src) {
@@ -2285,11 +2458,53 @@ int run_transcode(const TranscodeParams &params)
 #endif
         }
 
-        // 编码器(fallback chain)或 Rust Strip-Fused ProRes 422 直通流配置
+        // 编码器(fallback chain)或 Rust Strip-Fused ProRes 422/4444 直通流配置
         enum AVPixelFormat enc_fmt = AV_PIX_FMT_NONE;
-        if (use_rust_prores) {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-            enc_fmt = AV_PIX_FMT_YUV422P10LE;
+        if (!zip_src && !use_rust_prores &&
+            fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
+            out_w >= 2 && out_h >= 2 && out_w <= 8192 && out_h <= 8192 &&
+            map_rust_prores_profile(profile, want_fmt, rs_prores_profile, rs_av_profile) &&
+            (((out_w & 1) == 0) || rs_prores_profile == PRF_RS_PRORES_4444)) {
+            PrfRsConfig rcfg{};
+            rcfg.out_w = (uint32_t)out_w;
+            rcfg.out_h = (uint32_t)out_h;
+            rcfg.prores_profile = rs_prores_profile;
+            rcfg.dng_quality = PRF_RS_DNGQ_BALANCED;
+            rcfg.dng_color = PRF_RS_DNGCOLOR_CAMERA;
+            rcfg.dng_map = PRF_RS_DNGMAP_NONE;
+            rcfg.lut_path = nullptr;
+            rcfg.lut_intensity = 0.0f;
+            rcfg.threads = 0;
+            rcfg.disable_lens_shading = 0;
+            char rerr[256] = {0};
+            rs_guard.sess = prf_rs_session_create(&rcfg, rerr, sizeof(rerr));
+            if (rs_guard.sess) {
+                use_rust_video_prores = true;
+                static const uint8_t kFourccs[5][4] = {
+                    {'a','p','c','o'}, {'a','p','c','s'}, {'a','p','c','n'},
+                    {'a','p','c','h'}, {'a','p','4','h'}
+                };
+                const int idx = (rs_prores_profile >= 0 && rs_prores_profile <= 4)
+                                    ? rs_prores_profile : 3;
+                std::memcpy(rs_meta.fourcc, kFourccs[idx], 4);
+                av_log(nullptr, AV_LOG_INFO,
+                       "transcode: Rust NEON video->ProRes %s enabled "
+                       "(ver=%s fourcc=%.4s profile=%d out=%dx%d)\n",
+                       rs_prores_profile == PRF_RS_PRORES_4444 ? "4444" : "422",
+                       prf_rs_version(), rs_meta.fourcc, rs_av_profile, out_w, out_h);
+            } else {
+                av_log(nullptr, AV_LOG_INFO,
+                       "transcode: Rust video->ProRes fallback (%s)\n",
+                       rerr[0] ? rerr : "init failed");
+            }
+        }
+#endif
+        if (use_rust_prores || use_rust_video_prores) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+            enc_fmt = (rs_prores_profile == PRF_RS_PRORES_4444)
+                          ? AV_PIX_FMT_YUV444P10LE
+                          : AV_PIX_FMT_YUV422P10LE;
             v_ost = avformat_new_stream(oc, nullptr);
             if (!v_ost) {
                 result = AVERROR(ENOMEM);
@@ -2299,7 +2514,7 @@ int run_transcode(const TranscodeParams &params)
             v_ost->codecpar->codec_id = AV_CODEC_ID_PRORES;
             v_ost->codecpar->codec_tag = MKTAG(rs_meta.fourcc[0], rs_meta.fourcc[1],
                                                rs_meta.fourcc[2], rs_meta.fourcc[3]);
-            v_ost->codecpar->format = AV_PIX_FMT_YUV422P10LE;
+            v_ost->codecpar->format = enc_fmt;
             v_ost->codecpar->profile = rs_av_profile;
             v_ost->codecpar->width = out_w;
             v_ost->codecpar->height = out_h;
@@ -2309,6 +2524,11 @@ int run_transcode(const TranscodeParams &params)
             v_ost->codecpar->bits_per_coded_sample = 24;
             v_ost->time_base = (AVRational){fps_den, fps_num};
             v_ost->avg_frame_rate = (AVRational){fps_num, fps_den};
+            if (use_rust_video_prores && v_ist && v_ist->codecpar) {
+                v_ost->codecpar->color_space = v_ist->codecpar->color_space;
+                v_ost->codecpar->color_primaries = v_ist->codecpar->color_primaries;
+                v_ost->codecpar->color_trc = v_ist->codecpar->color_trc;
+            }
 #endif
         } else {
         // 候选顺序保持契约语义：先满足请求像素格式，
@@ -2899,41 +3119,40 @@ int run_transcode(const TranscodeParams &params)
                     goto done;
                 }
                 std::string zerr;
-                if (mcraw_src) {
-                    int rs_threads = (int)spec.get_l(SpecKeys::kDngThreads, 0LL);
-                    if (rs_threads < 0) rs_threads = 0;
-                    PrfRsConfig gcfg{};
-                    gcfg.out_w = 0;
-                    gcfg.out_h = 0;
-                    gcfg.prores_profile = PRF_RS_PRORES_HQ;
-                    gcfg.dng_quality = (int32_t)dngq;
-                    gcfg.dng_color = (int32_t)dngcm;
-                    gcfg.dng_map = (dngmap == DngMap::APPLE_LOG)
-                                       ? PRF_RS_DNGMAP_APPLE_LOG
-                                       : PRF_RS_DNGMAP_NONE;
-                    gcfg.lut_path = nullptr;
-                    gcfg.lut_intensity = 0.0f;
-                    gcfg.threads = (uint32_t)rs_threads;
-                    gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
-                    char gerr[256] = {0};
-                    mcraw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
-                    if (!mcraw_gbrp_guard.sess ||
-                        mcraw_decode_to_gbrp16_frame(
-                            mcraw_gbrp_guard.sess, mcraw_guard.mc,
-                            seed_frame.raw.data(), seed_frame.raw.size(),
-                            dngq, seed_frame.avf, zip_w, zip_h, zerr,
-                            &dng_pool_hits, &dng_pool_misses) != 0) {
-                        av_log(nullptr, AV_LOG_ERROR, "transcode: mcraw 首帧 GBRP16 解码失败: %s\n",
-                               !zerr.empty() ? zerr.c_str() : gerr);
-                        result = kTranscodeInvalidInput;
-                        goto done;
-                    }
-                } else if (dng_decode_to_gbrp16_frame(seed_frame.raw.data(), seed_frame.raw.size(),
-                                               dngq, dngcm, seed_frame.avf,
-                                               zip_w, zip_h, zerr, nullptr, nullptr, dngmap,
-                                               false, &dng_pool_hits, &dng_pool_misses) != 0) {
-                    av_log(nullptr, AV_LOG_ERROR, "transcode: dngzip 首帧解码失败: %s\n",
-                           zerr.c_str());
+                int rs_threads = (int)spec.get_l(SpecKeys::kDngThreads, 0LL);
+                if (rs_threads < 0) rs_threads = 0;
+                PrfRsConfig gcfg{};
+                gcfg.out_w = 0;
+                gcfg.out_h = 0;
+                gcfg.prores_profile = PRF_RS_PRORES_HQ;
+                gcfg.dng_quality = (int32_t)dngq;
+                gcfg.dng_color = (int32_t)dngcm;
+                gcfg.dng_map = (dngmap == DngMap::APPLE_LOG)
+                                   ? PRF_RS_DNGMAP_APPLE_LOG
+                                   : PRF_RS_DNGMAP_NONE;
+                gcfg.lut_path = nullptr;
+                gcfg.lut_intensity = 0.0f;
+                gcfg.threads = (uint32_t)rs_threads;
+                gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
+                char gerr[256] = {0};
+                raw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
+                const int dec_rc = !raw_gbrp_guard.sess
+                    ? -1
+                    : (mcraw_src
+                           ? mcraw_decode_to_gbrp16_frame(
+                                 raw_gbrp_guard.sess, mcraw_guard.mc,
+                                 seed_frame.raw.data(), seed_frame.raw.size(),
+                                 dngq, seed_frame.avf, zip_w, zip_h, zerr,
+                                 &dng_pool_hits, &dng_pool_misses)
+                           : dng_decode_to_gbrp16_frame_rs(
+                                 raw_gbrp_guard.sess,
+                                 seed_frame.raw.data(), seed_frame.raw.size(),
+                                 dngq, seed_frame.avf, zip_w, zip_h, zerr,
+                                 &dng_pool_hits, &dng_pool_misses));
+                if (dec_rc != 0) {
+                    av_log(nullptr, AV_LOG_ERROR, "transcode: %s 首帧 GBRP16 解码失败: %s\n",
+                           mcraw_src ? "mcraw" : "dngzip",
+                           !zerr.empty() ? zerr.c_str() : gerr);
                     result = kTranscodeInvalidInput;
                     goto done;
                 }
@@ -2946,6 +3165,37 @@ int run_transcode(const TranscodeParams &params)
 #endif
 
         if (!use_rust_prores && !use_rust_yuv) {
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+            if (!zip_src) {
+                const std::string lut_path = spec.get(SpecKeys::kLut);
+                double lut_int = spec.get_d(SpecKeys::kLutIntensity, 1.0);
+                if (lut_int < 0.0) lut_int = 0.0;
+                if (lut_int > 1.0) lut_int = 1.0;
+                const bool want_vlut = !lut_path.empty() && lut_int > 0.0;
+                bool fmt_ok = map_rust_pix_fmt(enc_fmt, rs_lut_pix_fmt);
+                if (!fmt_ok && enc_fmt == AV_PIX_FMT_YUVJ420P) {
+                    rs_lut_pix_fmt = PRF_RS_PIXFMT_YUV420P;
+                    fmt_ok = true;
+                }
+                if (want_vlut && fmt_ok) {
+                    char lerr[256] = {0};
+                    rs_lut_guard.lut = prf_rs_lut_create(
+                        lut_path.c_str(), (float)lut_int, 0, lerr, sizeof(lerr));
+                    if (rs_lut_guard.lut) {
+                        use_rust_video_lut = true;
+                        const char *epf = av_get_pix_fmt_name(enc_fmt);
+                        av_log(nullptr, AV_LOG_INFO,
+                               "transcode: Rust NEON video .cube LUT enabled "
+                               "(pix_fmt=%s intensity=%.3f)\n",
+                               epf ? epf : "unknown", lut_int);
+                    } else {
+                        av_log(nullptr, AV_LOG_INFO,
+                               "transcode: Rust video LUT fallback to FFmpeg lut3d (%s)\n",
+                               lerr[0] ? lerr : "unsupported");
+                    }
+                }
+            }
+#endif
             const AVFilter *buffersrc = avfilter_get_by_name("buffer");
             const AVFilter *buffersink = avfilter_get_by_name("buffersink");
             if (!buffersrc || !buffersink) {
@@ -2981,7 +3231,7 @@ int run_transcode(const TranscodeParams &params)
                 goto done;
             }
             std::string descr = build_descr(spec, fps_num, fps_den, enc_fmt, rotation, need_scale,
-                                            out_w, out_h);
+                                            out_w, out_h, use_rust_video_lut);
             AVFilterInOut *inputs = avfilter_inout_alloc();
             AVFilterInOut *outputs = avfilter_inout_alloc();
             if (!inputs || !outputs) {
@@ -3022,6 +3272,30 @@ int run_transcode(const TranscodeParams &params)
         vp.dframe = dframe;
         vp.sframe = sframe;
         vp.pkt = pkt;
+        vp.enc_tb = (AVRational){fps_den, fps_num};
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        if (use_rust_video_lut) {
+            vp.rs_lut = rs_lut_guard.lut;
+            vp.rs_lut_pix_fmt = rs_lut_pix_fmt;
+            const enum AVColorSpace dcs =
+                (dec && dec->colorspace != AVCOL_SPC_UNSPECIFIED)
+                    ? dec->colorspace
+                    : v_ost->codecpar->color_space;
+            vp.rs_lut_default_cs = resolve_rs_color_space(dcs);
+        }
+        if (use_rust_video_prores) {
+            vp.rs_prores_sess = rs_guard.sess;
+            vp.rs_prores_pix_fmt = (rs_prores_profile == PRF_RS_PRORES_4444)
+                                       ? PRF_RS_PIXFMT_YUV444P10LE
+                                       : PRF_RS_PIXFMT_YUV422P10LE;
+            auto h273_or_unspec = [](int v) -> uint8_t {
+                return (v > 0 && v < 255) ? (uint8_t)v : (uint8_t)2;
+            };
+            vp.rs_prores_cprim = h273_or_unspec((int)v_ost->codecpar->color_primaries);
+            vp.rs_prores_ctrc = h273_or_unspec((int)v_ost->codecpar->color_trc);
+            vp.rs_prores_cspace = h273_or_unspec((int)v_ost->codecpar->color_space);
+        }
+#endif
         vp.duration_us = (ic && ic->duration > 0) ? ic->duration : 0;
         vp.fps_num = fps_num;
         vp.fps_den = fps_den;
@@ -3474,11 +3748,11 @@ int run_transcode(const TranscodeParams &params)
             if (spec_dng_depth < 0) spec_dng_depth = 0;
             const DngParallel par =
                 dng_parallel_params(spec_dng_threads, spec_dng_depth, zip_w, zip_h);
-            // mcraw GBRP16 路径内部已用 Rust Rayon 全核并行,外部 FrameQueue 固定 1 worker 避免争用单 Session。
-            const int gbrp_workers = mcraw_src ? 1 : par.nthreads;
+            // Rust GBRP16 路径内部已用 Rayon 全核并行，外部 FrameQueue 固定 1 worker 避免争用单 Session。
+            const int gbrp_workers = 1;
             av_log(nullptr, AV_LOG_INFO,
-                   "transcode: %s 并行解码 %zu 帧:%d 线程 / 预取深度 %d(源 %dx%d, MemAvailable=%lldMiB, 预算=%lldMiB, specThreads=%d)",
-                   mcraw_src ? "mcraw(GBRP16)" : "dngzip",
+                   "transcode: %s Rust GBRP16 解码 %zu 帧:%d 队列线程 / 预取深度 %d(源 %dx%d, MemAvailable=%lldMiB, 预算=%lldMiB, specThreads=%d)",
+                   mcraw_src ? "mcraw(GBRP16)" : "dngzip(GBRP16)",
                    total_frames, gbrp_workers, par.depth, zip_w, zip_h,
                    (long long)(par.mem_avail_bytes / (1024LL * 1024LL)),
                    (long long)(par.budget_bytes / (1024LL * 1024LL)),
@@ -3494,24 +3768,25 @@ int run_transcode(const TranscodeParams &params)
                 }
                 if (read_raw_frame(i, out.raw, e) != 0) return -1;
                 int fw = 0, fh = 0;
-                if (mcraw_src) {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-                    if (!mcraw_gbrp_guard.sess ||
-                        mcraw_decode_to_gbrp16_frame(
-                            mcraw_gbrp_guard.sess, mcraw_guard.mc,
-                            out.raw.data(), out.raw.size(), dngq, out.avf,
-                            fw, fh, e, &dng_pool_hits, &dng_pool_misses) != 0) {
-                        return -1;
-                    }
-#else
-                    e = "mcraw not built";
-                    return -1;
-#endif
-                } else if (dng_decode_to_gbrp16_frame(out.raw.data(), out.raw.size(), dngq, dngcm,
-                                               out.avf, fw, fh, e, nullptr, nullptr, dngmap,
-                                               false, &dng_pool_hits, &dng_pool_misses) != 0) {
+                if (!raw_gbrp_guard.sess) {
+                    e = "RAW Rust GBRP16 session not initialized";
                     return -1;
                 }
+                const int rc = mcraw_src
+                    ? mcraw_decode_to_gbrp16_frame(
+                          raw_gbrp_guard.sess, mcraw_guard.mc,
+                          out.raw.data(), out.raw.size(), dngq, out.avf,
+                          fw, fh, e, &dng_pool_hits, &dng_pool_misses)
+                    : dng_decode_to_gbrp16_frame_rs(
+                          raw_gbrp_guard.sess,
+                          out.raw.data(), out.raw.size(), dngq, out.avf,
+                          fw, fh, e, &dng_pool_hits, &dng_pool_misses);
+                if (rc != 0) return -1;
+#else
+                e = "RAW decoding requires Rust engine (PRF_HAS_RUST_DNG_ENGINE=1)";
+                return -1;
+#endif
                 if (fw != zip_w || fh != zip_h) {
                     e = "第 " + std::to_string(i + 1) + " 帧尺寸与首帧不一致(" +
                         std::to_string(fw) + "x" + std::to_string(fh) + " vs " +
@@ -3932,7 +4207,7 @@ done:
     // 先释放依赖借用 fd_in 的 Rust 句柄,再 close(fd_in)。
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
     rs_guard.reset();
-    mcraw_gbrp_guard.reset();
+    raw_gbrp_guard.reset();
     mcraw_guard.reset();
 #endif
     // fd 是 Kotlin detachFd() 移交过来的所有权(契约 §2),native 用完必须 close;

@@ -964,6 +964,8 @@ fn build_dng_metadata(
     };
     Ok(DngMetadata {
         little_endian: true,
+        photometric: crate::tiff_dng::RawPhotometric::BayerCfa,
+        samples_per_pixel: 1,
         raw_w: frame.width,
         raw_h: frame.height,
         crop_x: 0,

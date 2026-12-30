@@ -273,7 +273,7 @@
     <string name="settings_logs_title">运行日志 (app.log)</string>
     <string name="settings_logs_sub">查看或分享最近 FFmpeg / Native 排障日志</string>
     <string name="btn_share_logs">分享日志文件</string>
-    <string name="settings_licenses_sub">MIT 源码 · GPL-3.0 APK · FFmpeg 6.1 · LibRaw</string>
+    <string name="settings_licenses_sub">MIT 源码 · GPL-3.0 APK · FFmpeg 6.1 · Rust</string>
     <string name="settings_privacy_footer">零网络权限 · 100% 离线本地处理 · SAF 零拷贝读写</string>
 
 </resources>

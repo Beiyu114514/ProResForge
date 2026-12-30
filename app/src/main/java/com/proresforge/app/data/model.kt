@@ -80,9 +80,9 @@ enum class FpsMode(val labelRes: Int, val fps: Int) {
 }
 
 /**
- * DNG 解raw 档位(契约 §10.4):LibRaw user_qual / half_size。
- * FAST = half_size + PPG 之前的最快档(预览/试转);
- * BALANCED = PPG(默认);FINE = AHD(最慢、细节最好)。
+ * DNG / .mcraw 解 RAW 档位(契约 §10.4 / §12):
+ * FAST = 2x2 半尺寸(预览/高速试转);
+ * BALANCED = 5x5 Malvar-He-Cutler 全尺寸(默认);FINE = 全尺寸精细档。
  */
 enum class DngQuality(val labelRes: Int) {
     FAST(R.string.dngq_fast),

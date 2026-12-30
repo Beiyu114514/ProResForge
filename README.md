@@ -38,7 +38,7 @@
 | 能力 | 说明 |
 |---|---|
 | 输入 | ProRes 422 / 422 HQ / 422 LT / 422 Proxy / 4444 / 4444 XQ(.mov / .mxf / .mp4 通用) |
-| 输入 | **DNG 序列 zip(MotionCam 导出,~900 帧 frame-NNNNN.dng)** → LibRaw 单帧解码;可输出线性或 Apple Log / Rec.2020 |
+| 输入 | **MotionCam `.mcraw` 原生直读 / DNG 序列 zip(Bayer CFA & LinearRaw)** → Rust NEON 条带融合解码;可选线性或 Apple Log / Rec.2020 |
 | 输出 | MP4·H.264 · MP4·H.265(可选 10bit) · WebM·VP9 · MOV·ProRes 422(HQ) 母版 |
 | 质量 | 三档预设(高/中/低)→ CRF/CQ;约 20 种分辨率/帧率选项(原始、1080p、720p、50%、25%、60/30/24fps) |
 | LUT | `.cube`(3D,任意点数)、`.3dl`;强度 0–100%;自动识别 `LUT_3D_SIZE`;前后对比预览 |
@@ -95,9 +95,8 @@ bash scripts/build-ffmpeg-android.sh arm64
 
 脚本会交叉编译 x264 / x265 / vpx,再构建 FFmpeg 6.1(`--enable-gpl --enable-version3
 --enable-libx264 --enable-libx265 --enable-libvpx --enable-mediacodec --enable-avfilter`),
-最后用 NDK toolchain 的 cmake 构建 **LibRaw 0.21.4**(DNG 序列 zip 解码,依赖 NDK sysroot 的
-zlib;`LIBRAW_JPEG=1` 才另编 libjpeg-turbo,默认关),按 ABI 装到
-`app/src/main/cpp/prebuilt/`。CMakeLists.txt 检测不到产物会给出明确 `FATAL_ERROR` 提示。
+再配合 `bash scripts/build-rust-android.sh` 交叉编译 Rust 静态引擎 `libprf_dng_engine.a`,
+按 ABI 装到 `app/src/main/cpp/prebuilt/`。CMakeLists.txt 检测不到产物会给出明确 `FATAL_ERROR` 提示。
 
 ### 3.3 构建 APK
 
@@ -147,7 +146,8 @@ ProResForge/
 │  └─ store-media/                # 应用界面截图
 ├─ sample-luts/                   # identity/teal-orange/golden-hour 示例 LUT
 ├─ scripts/
-│  ├─ build-ffmpeg-android.sh     # NDK 交叉编译 FFmpeg 6.1 + x264/x265/vpx/LibRaw
+│  ├─ build-ffmpeg-android.sh     # NDK 交叉编译 FFmpeg 6.1 + x264/x265/vpx
+│  ├─ build-rust-android.sh       # NDK 交叉编译 Rust 引擎 (libprf_dng_engine.a)
 │  ├─ check-contracts.sh          # 契约自检:JNI 数/源清单/runtime 库/spec 键 vs INTERFACES
 │  ├─ gen_sample_luts.py          # 重新生成示例 LUT
 │  ├─ applelog-curve-check.sh     # Apple Log 曲线核对
@@ -158,14 +158,15 @@ ProResForge/
    └─ src/main/
       ├─ AndroidManifest.xml
       ├─ cpp/
-      │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg/LibRaw 链接;详见契约 §6/§10
+      │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
       │  ├─ native-lib.cpp        # JNI 入口(6 个函数,契约 §2)
       │  ├─ transcode.cpp/.h      # 转码管线 + CUSTOM_IO(M-1)
       │  ├─ preview.cpp/.h        # 预览/缩略图
+      │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
       │  ├─ strspec.h             # spec k=v 解析 + 27 键清单(契约 §3)
-      │  ├─ dngzip.cpp/.h         # DNG 序列 zip 解码(zlib,封帧+回退)
+      │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/ProRes C ABI
       │  ├─ dngframeq.h           # 跨线程帧队列
-      │  └─ prebuilt/             # FFmpeg/LibRaw 交叉编译产物(.gitignore 不入库)
+      │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
       │                             #   版本 pin/BUILDINFO 见 prebuilt/README.md
       ├─ java/com/proresforge/app/
       │  ├─ MainActivity.kt · ui/(Home/Jobs/History/ViewModel/theme)
@@ -185,9 +186,9 @@ ProResForge/
   书面 offer,有效期至 2029-10-10;详见 NOTICE.md §6)。
 - 想形成闭源友好构建,仅删除 x264/x265 不够;还需关闭 GPL 选项并重新核对
   FFmpeg、libvpx、libpostproc 与其他依赖的许可证义务。
-- DNG 序列 zip 解码器静态链接 **LibRaw 0.21.4**(LGPL-2.1-or-later / CDDL-1.0
-  双许可,本分发选用 LGPL-2.1);zlib 来自 NDK sysroot(Zlib);libvpx 为
-  BSD-3-Clause。许可证全文随 APK 的 `assets/licenses/` 分发。
+- DNG 序列 ZIP64、MotionCam `.mcraw`、Bayer/LinearRaw 解码、NEON `.cube` 3D LUT 与 ProRes 422/4444
+  编码由仓库内置 Rust 引擎 `crates/prf-dng-engine`(MIT + rayon MIT/Apache-2.0)承担,不再依赖
+  LibRaw;libvpx 为 BSD-3-Clause;zlib 来自 NDK sysroot(Zlib)。许可证全文随 APK 的 `assets/licenses/` 分发。
 - ProRes 解码器 `prores` 由 FFmpeg 原生提供(LGPL/BSD 视版本),不再依赖 Apple 许可条款。
 - 隐私:`PRIVACY.md` —— 无 INTERNET 权限、不收集、不上传任何数据。
 

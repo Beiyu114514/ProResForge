@@ -11,8 +11,6 @@
 #
 #   依赖(host 侧):git make yasm perl python3 cmake pkg-config
 #     * x265 只能用 cmake 构建,所以 cmake(>= 3.15)必需;
-#     * LibRaw 只能用 cmake 构建(LibRaw/LibRaw.git 源码 + LibRaw/LibRaw-cmake.git
-#       脚本),依赖 NDK sysroot 自带的 zlib(不自建);
 #     * libx264 / libx265 / libvpx 的探测走 pkg-config,产物装到同一 prefix 后用
 #       PKG_CONFIG_PATH 找到(所以编译顺序必须是 x264 → x265 → libvpx → FFmpeg);
 #     * yasm / perl / python3 / nasm 只在编 x86_64 时硬性需要,ARM 构建缺失仅告警。
@@ -27,12 +25,10 @@
 #   构建结束后在 prebuilt/ 根写一份 BUILDINFO(pin 的 commit / NDK / 脚本 sha256),
 #   便于核对这份产物到底由什么版本构建。
 #
-#   耗时:8 核机器全量(arm64 + armeabi-v7a)约 20~40 分钟。
+#   耗时:8 核机器全量(arm64 + armeabi-v7a)约 15~30 分钟。
 #
-#   幂等:源码目录已存在则跳过 clone;LibRaw 侧「产物存在且 per-ABI provenance
-#        manifest 全部命中」才跳过该 ABI(见 4b.1 段A 门禁 —— 修订前的"文件在就
-#        跳"挡不住单线程 raw / 手工拷库);想强制重建可只删
-#        app/src/main/cpp/prebuilt/<abi>/lib/libraw.a。
+#   幂等:源码目录与 FFmpeg 产物(含 prf-prores-fast-rc 标记)已存在则跳过;
+#        想强制重建请删除 app/src/main/cpp/prebuilt/<abi>/。
 #
 set -euo pipefail
 
@@ -72,7 +68,6 @@ X265_TAG="${X265_TAG:-4.2}"          # X265_BUILD 216(4.1 是 215,与产物不�
 X265_SHA="${X265_SHA:-e444744c03978c1fb4e037168967020cf2648427}"
 VPX_TAG="${VPX_TAG:-v1.17.0}"        # 2026-08-21,与产物 vpx.pc 1.17.0 一致
 VPX_SHA="${VPX_SHA:-6df3ec34557879fff673706f4a1d9fbd0f3a6f0e}"
-LIBRAW_CMAKE_SHA="${LIBRAW_CMAKE_SHA:-eb98e4325aef2ce85d2eb031c2ff18640ca616d3}"  # master head 2024-04-15
 
 # 源码地址(可用环境变量覆盖,便于内网镜像)
 FFMPEG_REPO="${FFMPEG_REPO:-https://git.ffmpeg.org/ffmpeg.git}"
@@ -83,21 +78,6 @@ X265_REPO="${X265_REPO:-https://bitbucket.org/multicoreware/x265_git.git}"
 X265_MIRROR="${X265_MIRROR:-https://github.com/videolan/x265.git}"
 VPX_REPO="${VPX_REPO:-https://chromium.googlesource.com/webm/libvpx}"
 VPX_MIRROR="${VPX_MIRROR:-}"
-# LibRaw(DNG 解码:解马赛克 + 相机 WB + 色彩矩阵)。TAG 建议不动,升级前先跑
-# M0 样本核对:拿一个真实 MotionCam DNG zip 核对 zipinfo/unzip/exiftool 六项
-# (ZIP64? 帧名模式与数量? 单帧压缩方式 Stored/Deflate? CFA 还是 LinearRaw?
-# WB/色彩 tag? 帧率来源?),确认新版本行为不变再换 —— 升级属独立变更。
-#   主源: LibRaw/LibRaw.git(库源码);LibRaw 官方 README.cmake 里说明 git 快照
-#   不带 CMakeLists(只有发行包有),CMake 脚本在 LibRaw-cmake.git,所以要两个仓库
-#   配合: -S 指向 LibRaw-cmake,-D LIBRAW_PATH 指向 LibRaw 源码。
-LIBRAW_REPO="${LIBRAW_REPO:-https://github.com/LibRaw/LibRaw.git}"
-LIBRAW_MIRROR="${LIBRAW_MIRROR:-https://github.com/LibRaw/LibRaw.git}"
-LIBRAW_TAG="${LIBRAW_TAG:-0.21.4}"
-LIBRAW_CMAKE_REPO="${LIBRAW_CMAKE_REPO:-https://github.com/LibRaw/LibRaw-cmake.git}"
-LIBRAW_CMAKE_MIRROR="${LIBRAW_CMAKE_MIRROR:-https://github.com/LibRaw/LibRaw-cmake.git}"
-# Compression=8 的老基线 JPEG DNG 才需要 libjpeg-turbo(默认关;MotionCam 实测
-# Compression=7 无损 JPEG,LibRaw 内置 LJpeg 解码器,不依赖 libjpeg)。
-LIBRAW_JPEG="${LIBRAW_JPEG:-OFF}"
 
 log()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[warn] %s\033[0m\n' "$*" >&2; }
@@ -263,234 +243,6 @@ verify_pin() {
             || die "pin 校验失败: ${dir} HEAD=${got},期望 pin ${want}(换机请先同步 pin)"
     fi
 }
-
-# ---------------------------------------------------------------------------
-# LibRaw provenance(来源)manifest —— 2026-10-06 审计后的加固
-#
-#   背景:prebuilt/<abi>/lib/libraw.a 以前只看"文件在不在"。存在性检查挡不住两种情况:
-#     a) 单线程版(LibRaw-cmake target raw,带 LIBRAW_NOTHREADS)被当成 libraw.a 装上;
-#     b) 有人手工把 lib/ 拷进来(prebuilt/BUILDINFO 就记录过一次 manual 替换,
-#        没有任何 pin/NDK/脚本脚本记录能证明它是线程安全版)。
-#   两种都会在设备上表现为"多 worker 并发解同一帧,输出每次都不一样"(函数内 static
-#   位缓冲被互踩),而存在性检查一句抱怨都没有。
-#
-#   现在:每个 ABI 一个 manifest
-#       prebuilt/<abi>/libraw-manifest-<abi>   (key=value 文本,允许 # 注释行)
-#   本段写它,install 成功之后立刻写;scripts/verify-prebuilt.sh 读它,CMake / Gradle
-#   (app/src/main/cpp/CMakeLists.txt、app/build.gradle.kts)在消费 prebuilt 之前读它。
-#   字段含义/生成方式/门禁行为见 app/src/main/cpp/prebuilt/README.md。
-#
-#   注意:本段函数独立于 build_abi() 的局部变量,方便 stub / 单测直接调用
-#   (tmp/ad-stub/ 的验收就是这么跑的)。
-# >>> prf-libraw-manifest-begin
-
-# ndk_revision —— NDK 的 Pkg.Revision(记进 manifest;换 NDK 时必须能发现)
-ndk_revision() {
-    local rev=""
-    [[ -f "${NDK}/source.properties" ]] \
-        && rev="$(sed -n 's/^Pkg.Revision *= *//p' "${NDK}/source.properties" | head -1)"
-    printf '%s\n' "${rev:-unknown}"
-}
-
-# nm_symbols_sha <lib> <llvm-nm> —— 存档内全量 defined symbol 规范化 sha256
-#   归一化流水线(nm → 第3列 → sort -u → sha256)必须与
-#   scripts/verify-prebuilt.sh:normalize_symbols_sha() 一致,否则"复算一致"
-#   这句话没有意义。llvm-nm 的存档输出是
-#     canon_600.cpp.o:            <- 成员头行(第 3 列取不到,NF<3,被过滤)
-#     000000000000a000 T __Z7...   <- 符号行:第 3 列就是 mangled 名
-#   排序 + `sort -u` 让符号顺序不影响 sha;符号集合变化(换源码/换参数/换工具链/
-#   单线程版把 TLS 换成函数内 static 也会改变符号)必然改变 sha。
-nm_symbols_sha() {
-    local lib="$1" nm="$2"
-    "${nm}" --defined-only "${lib}" 2>/dev/null \
-        | awk 'NF>=3 {print $3}' | LC_ALL=C sort -u | sha256_stdin
-}
-
-# ar_members_sha <lib> <llvm-ar> —— 存档成员清单排序去重后 sha256
-#   (混入 / 漏掉一个 .o 都会变;`raw` 与 `raw_r` 的成员目录不同、名字相同,靠
-#    members sha 只能看成员清单,真正区分 raw/raw_r 的是下面 libraw_nothreads
-#    与 symbols_sha256(_TLS 相关符号与函数内 static 版本不同)。)
-ar_members_sha() {
-    local lib="$1" ar="$2"
-    "${ar}" t "${lib}" 2>/dev/null | LC_ALL=C sort -u | sha256_stdin
-}
-
-# mget <manifest> <key> —— 读一个 key 的值(键不存在 / 重复出现都返回空)
-#   manifest 是 key=value 文本(# 注释行与空行跳过),CMake file(STRINGS)、bash、
-#   Kotlin 三边都能解析,所以这里刻意不用 jq 之类的额外依赖。
-mget() {
-    local f="$1" k="$2" v n
-    v="$(sed -n "s/^${k}=//p" "${f}" 2>/dev/null | head -1)"
-    n="$(sed -n "s/^${k}=/x/p" "${f}" 2>/dev/null | wc -l)"
-    [[ "${n}" -eq 1 ]] || return 1
-    printf '%s\n' "${v}"
-}
-
-# tls_probe <lib> <llvm-nm> —— 线程安全的旁证(信息性,见 manifest 字段注释)
-#   LibRaw 的 LibRaw_TLS(per-instance 线程状态)只在线程安全编译单元里被引用/
-#   定义:decoders_dcraw.cpp:22-31 在非 NOTHREADS 分支把 bitbuf 换成
-#   tls->getbits.bitbuf。实测 2026-10-06 那份 prebuilt 的 arm64 libraw.a:
-#   2446 条符号里 0 条 LibRaw_TLS、0 条 pthread_* —— 与单线程(LIBRAW_NOTHREADS)
-#   版一致,这正是段A 要挡的东西。
-#   注意:这是旁证,不单独当硬门禁 —— 真凭据是「本脚本构建 + flags 里没有
-#   LIBRAW_NOTHREADS + 存档 sha 一致」三者合一;LibRaw 升级可能改变 TLS 的符号
-#   呈现方式,那时 tls_probe=absent 只提示人工复核,不该把合法的 raw_r 判死。
-tls_probe() {
-    local lib="$1" nm="$2"
-    if "${nm}" "${lib}" 2>/dev/null | grep -q 'LibRaw_TLS'; then echo present; else echo absent; fi
-}
-
-# libraw_provenance_ok —— 段A 门禁判定(纯函数:不删文件、不构建、不 die)
-#   用法: libraw_provenance_ok <prefix> <abi> <api_level> <ndk_revision>
-#             <libraw_tag> <libraw_cmake_sha> <script_sha256> <llvm-nm> <llvm-ar>
-#   stdout:每条不符原因一行(空输出 = 全部命中);返回码 0 = 可复用,1 = 必须重建。
-#   build_abi() 的 install 段据此决定 skip / force-rebuild;tmp/ad-stub 的单测
-#   直接调用本函数验证「删库重建」判定(不真跑 NDK 构建)。
-#   判据(任一不符即强制重建):
-#     1) 库 / 头 / manifest 三样齐全;
-#     2) manual=false、libraw_nothreads=absent、raw_r_target=raw_r;
-#     3) abi / api_level / ndk_revision / libraw_tag / libraw_cmake_sha /
-#        script_sha256 与本次调用方给出的一致(换 NDK、换 pin、改脚本都会触发);
-#     4) raw_r_cmake_flags 里没有 LIBRAW_NOTHREADS(出现即单线程版特征);
-#     5) libraw_sha256 等于 lib/libraw.a 的真实 sha256;
-#     6) symbols_sha256 / members_sha256 复算一致(存档内容被动过就变)。
-#   没有 llvm-nm/llvm-ar 时降级丢掉第 6 条(仅警告),其余照判。
-libraw_provenance_ok() {
-    local prefix="$1" abi="$2" api_level="$3" ndk_rev="$4"
-    local libraw_tag="$5" libraw_cmake_sha="$6" script_sha="$7"
-    local nm_bin="$8" ar_bin="$9"
-    local mfile="${prefix}/libraw-manifest-${abi}"
-    local raw_a="${prefix}/lib/libraw.a"
-    local -a bad=()
-    local pair k want act v cur
-
-    if [[ ! -f "${raw_a}" || ! -f "${prefix}/include/libraw/libraw.h" ]]; then
-        printf '%s\n' "libraw.a / libraw.h 缺失(${raw_a})"
-        return 1
-    fi
-    if [[ ! -f "${mfile}" ]]; then
-        printf '%s\n' "manifest 缺失(${mfile})—— 无法证明该 libraw.a 是线程安全 raw_r 构建的产物"
-        return 1
-    fi
-
-    for pair in "manual:false" \
-                "libraw_nothreads:absent" \
-                "raw_r_target:raw_r" \
-                "abi:${abi}" \
-                "api_level:${api_level}" \
-                "ndk_revision:${ndk_rev}" \
-                "libraw_tag:${libraw_tag}" \
-                "libraw_cmake_sha:${libraw_cmake_sha}" \
-                "script_sha256:${script_sha}"; do
-        k="${pair%%:*}"; want="${pair#*:}"
-        act="$(mget "${mfile}" "${k}" || true)"
-        if [[ -z "${act}" ]]; then
-            bad+=("manifest 缺字段 ${k}(或该键重复出现)")
-        elif [[ "${act}" != "${want}" ]]; then
-            bad+=("${k} 不符: manifest=${act},本次=${want}")
-        fi
-    done
-
-    v="$(mget "${mfile}" raw_r_cmake_flags || true)"
-    if [[ -z "${v}" ]]; then
-        bad+=("manifest 缺字段 raw_r_cmake_flags")
-    elif [[ "${v}" == *LIBRAW_NOTHREADS* ]]; then
-        bad+=("raw_r_cmake_flags 里出现 LIBRAW_NOTHREADS:${v}")
-    fi
-
-    v="$(mget "${mfile}" libraw_sha256 || true)"
-    cur="$(sha256_file "${raw_a}")"
-    if [[ -z "${v}" ]]; then
-        bad+=("manifest 缺字段 libraw_sha256")
-    elif [[ "${v}" != "${cur}" ]]; then
-        bad+=("libraw.a sha256 不符: manifest=${v},实际=${cur}(库文件被换过?)")
-    fi
-
-    if [[ -x "${nm_bin}" && -x "${ar_bin}" ]]; then
-        local want_syms want_mem cur_syms cur_mem
-        want_syms="$(mget "${mfile}" symbols_sha256 || true)"
-        want_mem="$(mget "${mfile}" members_sha256 || true)"
-        cur_syms="$(nm_symbols_sha "${raw_a}" "${nm_bin}")"
-        cur_mem="$(ar_members_sha "${raw_a}" "${ar_bin}")"
-        if [[ -z "${want_syms}" || -z "${want_mem}" ]]; then
-            bad+=("manifest 缺字段 symbols_sha256 / members_sha256")
-        else
-            if [[ "${want_syms}" != "${cur_syms}" ]]; then
-                bad+=("符号集 sha256 不符: manifest=${want_syms},实际=${cur_syms}(存档内容被动过?)")
-            fi
-            if [[ "${want_mem}" != "${cur_mem}" ]]; then
-                bad+=("成员清单 sha256 不符: manifest=${want_mem},实际=${cur_mem}(存档内容被动过?)")
-            fi
-        fi
-    else
-        warn "[${abi}] 宿主没有可用的 llvm-nm / llvm-ar,降级:符号/成员 sha 不复算"
-    fi
-
-    if [[ ${#bad[@]} -eq 0 ]]; then
-        return 0
-    fi
-    printf '%s\n' "${bad[@]}"
-    return 1
-}
-
-# write_libraw_manifest —— 生成 per-ABI provenance manifest
-#   用法: write_libraw_manifest <prefix> <abi> <api_level> <ndk_revision>
-#             <libraw_tag> <libraw_cmake_sha> <raw_r_cmake_flags>
-#             <script_sha256> <llvm-nm> <llvm-ar>
-#   * raw_r_cmake_flags 是「实际使用」的 flags(不含 LIBRAW_NOTHREADS;build_abi 里
-#     拼 raw_r_flags 的地方就是它的出处);
-#   * 只写文件、不碰 libraw.a;调用方负责在 install 校验通过之后才调它。
-write_libraw_manifest() {
-    local prefix="$1" abi="$2" api_level="$3" ndk_rev="$4"
-    local libraw_tag="$5" libraw_cmake_sha="$6" raw_r_flags="$7" script_sha="$8"
-    local nm_bin="$9" ar_bin="${10}"
-    local out="${prefix}/libraw-manifest-${abi}"
-    local raw_a="${prefix}/lib/libraw.a" raw_h="${prefix}/include/libraw/libraw.h"
-    local syms_sha members_sha raw_sha tls
-
-    [[ -f "${raw_a}" ]] || die "write_libraw_manifest: 缺 ${raw_a}(先装好 raw_r 再写 manifest)"
-    [[ -f "${raw_h}" ]] || die "write_libraw_manifest: 缺 ${raw_h}"
-    [[ "${raw_r_flags}" != *LIBRAW_NOTHREADS* ]] \
-        || die "write_libraw_manifest: flags 里出现 LIBRAW_NOTHREADS(${raw_r_flags})"
-    [[ -x "${nm_bin}" && -x "${ar_bin}" ]] \
-        || die "write_libraw_manifest: 需要 NDK llvm-nm / llvm-ar(nm=${nm_bin} ar=${ar_bin})"
-
-    # key=value 行不容忍空白:LIBRAW_PATH 里的源码目录可能带空格,压成一行
-    raw_r_flags="$(printf '%s' "${raw_r_flags}" | tr -d '[:space:]')"
-    raw_sha="$(sha256_file "${raw_a}")"
-    syms_sha="$(nm_symbols_sha "${raw_a}" "${nm_bin}")"
-    members_sha="$(ar_members_sha "${raw_a}" "${ar_bin}")"
-    tls="$(tls_probe "${raw_a}" "${nm_bin}")"
-    [[ -n "${raw_sha}" && -n "${syms_sha}" && -n "${members_sha}" ]] \
-        || die "write_libraw_manifest: sha 探针失败(raw=${raw_sha} syms=${syms_sha} members=${members_sha})"
-    if [[ "${tls}" != "present" && "${tls}" != "absent" ]]; then tls="unknown"; fi
-
-    cat > "${out}" <<EOF
-# ${out} —— 由 scripts/build-ffmpeg-android.sh 自动生成,勿手改
-# 字段含义 / 生成方式 / 门禁行为见 app/src/main/cpp/prebuilt/README.md。
-abi=${abi}
-api_level=${api_level}
-ndk_revision=${ndk_rev}
-libraw_tag=${libraw_tag}
-libraw_cmake_sha=${libraw_cmake_sha}
-raw_r_target=raw_r
-libraw_nothreads=absent
-raw_r_cmake_flags=${raw_r_flags}
-threads_lib=pthread
-script_sha256=${script_sha}
-libraw_sha256=${raw_sha}
-symbols_sha256=${syms_sha}
-members_sha256=${members_sha}
-tls_probe=${tls}
-build_time_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-manual=false
-EOF
-    if [[ "${tls}" == "absent" ]]; then
-        warn "[${abi}] tls_probe=absent:libraw.a 里没有 LibRaw_TLS 符号 —— 请复核这次 raw_r 构建(README「仍需 HOST_TEST 覆盖」)"
-    fi
-    log "${abi} 已写 provenance manifest: ${out}"
-}
-# <<< prf-libraw-manifest-end
 
 # ---------------------------------------------------------------------------
 # 单个 ABI
@@ -827,176 +579,6 @@ EOF
     fi
 
     # -----------------------------------------------------------------------
-    # 4b) LibRaw —— 静态库,DNG 解码(解马赛克/相机 WB/色彩矩阵 → 16bit sRGB)
-    #
-    #   为什么需要它:FFmpeg 6.1 的 tiff.c 只能吐出 CFA Bayer 帧(没有解马赛克、
-    #   没有相机 WB、没有 DNG opcodes),DNG tiled 路径还是 AVERROR_PATCHWELCOME;
-    #   FFmpeg 7.1 的 libraw demuxer 会违反契约 §6 的 6.1 锁定 —— 因此自己链 LibRaw。
-    #
-    #   源码分两个仓库(LibRaw 官方 README.cmake 说明):
-    #     * LibRaw/LibRaw.git        —— 库源码(自带 CMakeLists 只在 0.20+ 的
-    #                                  发行包里有,git 快照里没有,见 README.cmake)
-    #     * LibRaw/LibRaw-cmake.git  —— 社区维护的 CMake 脚本,必须用
-    #                                  LIBRAW_PATH 指向前者源码目录
-    #   CONFIGURE 里的 -S 指向 LibRaw-cmake,-D LIBRAW_PATH 指向 LibRaw 源码。
-    #
-    #   线程安全(重要):
-    #     app/src/main/cpp/dngzip.cpp 的 dng_decode_to_rgb48 由多 worker 并发调用
-    #     (transcode.cpp:130 dng_parallel_params() 默认 nthreads = min(4, cores-1)),
-    #     因此这里必须构建/安装 LibRaw-cmake 的**线程安全 target raw_r**
-    #     (同一个源码、同一套编译参数,唯一差别是不加 LIBRAW_NOTHREADS 这个
-    #      PRIVATE define),装出来的 libraw.a 才是线程安全版。
-    #     LibRaw 0.21.4 的 src/decoders/decoders_dcraw.cpp:22-31:
-    #       #ifdef LIBRAW_NOTHREADS
-    #         static unsigned bitbuf = 0; ...        ← 进程级 static
-    #       #else
-    #       #define bitbuf tls->getbits.bitbuf       ← 每实例 LibRaw_TLS
-    #       #endif
-    #     单线程版把 getbithuff / ph1_bithuff / cielab(cbrt,xyz_cam) /
-    #     pana_data / sony_decrypt / vng_interpolate / AAHD::gammaLUT 全部编成
-    #     函数内 static,两个 worker 同时解同一帧时互踩位缓冲与查表缓存,输出每次
-    #     都不一样(host 侧已用 2/4 线程探针实测 sha 每 run 必变)。
-    #     LibRaw-cmake 的两个 target 产物理所当然都叫 libraw.a / libraw_r.a:
-    #     target raw 加 LIBRAW_NOTHREADS → libraw.a;target raw_r 不加 → libraw_r.a。
-    #     而 app/src/main/cpp/CMakeLists.txt 链接的是固定文件名 libraw.a,所以构建
-    #     完 raw_r 后把它的产物复制成 libraw.a 安装(app 侧契约不变)。
-    # -----------------------------------------------------------------------
-    local raw_dir="${SRC}/libraw"
-    local raw_cmake_dir="${SRC}/libraw-cmake"
-    clone_once "${raw_dir}" "${LIBRAW_REPO}" "${LIBRAW_TAG}" "${LIBRAW_MIRROR}"
-    verify_pin "${raw_dir}" "--ref:${LIBRAW_TAG}"
-    # LibRaw-cmake 上游没有 tag,与 x264 一样只能 pin 提交 SHA(clone_once 见
-    # 完整 SHA 走 init + fetch <sha>;clone -b 只认引用名,吃不下提交值)
-    clone_once "${raw_cmake_dir}" "${LIBRAW_CMAKE_REPO}" "${LIBRAW_CMAKE_SHA}" "${LIBRAW_CMAKE_MIRROR}"
-    verify_pin "${raw_cmake_dir}" "${LIBRAW_CMAKE_SHA}"
-
-    # NDK sysroot 的 zlib:llvm 布局为 <sysroot>/usr/lib/<triplet>/libz.{a,so}
-    # (armeabi-v7a 在 NDK sysroot 下的 lib 目录名是旧式 arm-linux-androideabi)
-    local sysroot_triplet="${triplet}"
-    if [[ "${abi}" == "armeabi-v7a" && -d "${SYSROOT}/usr/lib/arm-linux-androideabi" ]]; then
-        sysroot_triplet="arm-linux-androideabi"
-    fi
-    local zlib_a="${SYSROOT}/usr/lib/${sysroot_triplet}/libz.a"
-    local zlib_so="${SYSROOT}/usr/lib/${sysroot_triplet}/libz.so"
-    local zlib_api_so="${SYSROOT}/usr/lib/${sysroot_triplet}/${API_LEVEL}/libz.so"
-    if [[ ! -f "${zlib_a}" && ! -f "${zlib_so}" && ! -f "${zlib_api_so}" ]]; then
-        die "NDK sysroot 里找不到 libz(${zlib_a});DNG zip 解压需要 zlib"
-    fi
-
-    # -----------------------------------------------------------------------
-    # 4b.1) 段A provenance(来源)门禁 —— 决定「复用」还是「强制重建」
-    #   背景(2026-10-06 审计后的加固):
-    #   修订前只看 ${prefix}/lib/libraw.a 在不在:
-    #     a) 在 → 跳过本 ABI 的 LibRaw 构建。存在 ≠ 线程安全:LibRaw-cmake 的
-    #        target raw(单线程,带 LIBRAW_NOTHREADS)产物也叫 libraw.a,手工把
-    #        lib/ 拷进来同样能过(prebuilt/BUILDINFO 就记录过一次 manual 替换);
-    #     b) 不在 → 重建。
-    #   现在:per-ABI manifest 就是「这个 libraw.a 由哪次构建产生」的证明,
-    #   缺证明 / 证明对不上 → 删掉该 ABI 的 libraw.a + manifest,强制回到源码
-    #   重打线程安全 target raw_r。宁可多编 20 分钟,也不要一份「看起来在、
-    #   其实可能是单线程」的静态库(症状见上面"线程安全(重要)":多 worker 并发
-    #   解同一帧,输出每次都不一样)。一致性检查逐条列在下面,全部命中才复用。
-    #
-    #   行为探针(2T/4T 多轮回合同帧对比)属于真机/宿主机验收,归 HOST_TEST /
-    #   F 段:本脚本不伪造这类证据,README 里写明「仍需 HOST_TEST/F 段覆盖」。
-    #   判定逻辑在 libraw_provenance_ok()(本文件上面的 prf-libraw-manifest 段,
-    #   tmp/ad-stub 单测直接调用它);这里只按返回值决定 skip / force-rebuild。
-    # -----------------------------------------------------------------------
-    local script_sha ndk_rev mfile gate_out gate_rc=0
-    script_sha="$(sha256_file "${BASH_SOURCE[0]}")"
-    ndk_rev="$(ndk_revision)"
-    mfile="${prefix}/libraw-manifest-${abi}"
-
-    gate_out="$(libraw_provenance_ok "${prefix}" "${abi}" "${API_LEVEL}" "${ndk_rev}" \
-        "${LIBRAW_TAG}" "${LIBRAW_CMAKE_SHA}" "${script_sha}" "${NM_BIN}" "${AR_BIN}")" \
-        || gate_rc=$?
-
-    if [[ ${gate_rc} -eq 0 ]]; then
-        log "[skip] ${abi} LibRaw ${LIBRAW_TAG}: provenance manifest 命中(raw_r 线程安全 target),复用 ${prefix}/lib/libraw.a"
-    else
-        local r first=1
-        while IFS= read -r r; do
-            [[ -n "${r}" ]] || continue
-            if [[ ${first} -eq 1 ]]; then reason="${r}"; first=0; fi
-            warn "  · ${r}"
-        done <<EOF
-${gate_out}
-EOF
-        warn "[force-rebuild] ${abi} LibRaw: ${reason}"
-        warn "[force-rebuild] 删掉 ${prefix}/lib/libraw.a 与 manifest,回源码重打线程安全 raw_r —— 不复用「来源说不清」的产物"
-        rm -f "${prefix}/lib/libraw.a" "${mfile}"
-
-        local raw_build="${raw_cmake_dir}/build/${abi}"
-        rm -rf "${raw_build}"
-        mkdir -p "${raw_build}"
-        # LibRaw-cmake 的 target 名叫 raw / raw_r(静态):raw 带 LIBRAW_NOTHREADS
-        # (产物 libraw.a,单线程版),raw_r 不带(产物 libraw_r.a,线程安全版)。
-        # 这里只构建线程安全的 raw_r —— 理由见上面"线程安全(重要)"注释。
-        # ENABLE_JPEG 在 LibRaw-cmake 里不存在(那个脚本只有 ENABLE_JASPER 等),
-        # 所以 JPEG 用 CMAKE_DISABLE_FIND_PACKAGE_JPEG 关;NDK 本身也不带
-        # libjpeg/libjasper,find_package 失败时 CMake 只会警告、不会中止。
-        local jpeg_disable=ON
-        if [[ "${LIBRAW_JPEG}" == "ON" || "${LIBRAW_JPEG}" == "1" ]]; then
-            jpeg_disable=OFF
-        fi
-        # 本次实际使用的构建参数(逐字写进 manifest 的 raw_r_cmake_flags)。
-        # 注意这里**不出现** LIBRAW_NOTHREADS:一旦有人改了上面 cmake 参数加了
-        # 它,verify-prebuilt.sh 立刻 FAIL,CMake / Gradle 门禁同样拦得住。
-        local raw_r_flags
-        raw_r_flags="ANDROID_ABI=${abi};ANDROID_PLATFORM=android-${API_LEVEL};ANDROID_STL=c++_static;CMAKE_BUILD_TYPE=Release;CMAKE_POSITION_INDEPENDENT_CODE=ON;BUILD_SHARED_LIBS=OFF;CMAKE_DISABLE_FIND_PACKAGE_JPEG=${jpeg_disable};CMAKE_DISABLE_FIND_PACKAGE_Jasper=ON;CMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON;ENABLE_EXAMPLES=OFF;ENABLE_OPENMP=OFF;ENABLE_LCMS=OFF;ENABLE_RAWSPEED=OFF;ENABLE_JASPER=OFF;ENABLE_X3FTOOLS=OFF;ENABLE_6BY9RPI=OFF;LIBRAW_PATH=${raw_dir};target=raw_r"
-        cmake -S "${raw_cmake_dir}" -B "${raw_build}" -G "Unix Makefiles" \
-            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI="${abi}" \
-            -DANDROID_PLATFORM="android-${API_LEVEL}" \
-            -DANDROID_STL=c++_static \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="${prefix}" \
-            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DCMAKE_DISABLE_FIND_PACKAGE_JPEG="${jpeg_disable}" \
-            -DCMAKE_DISABLE_FIND_PACKAGE_Jasper=ON \
-            -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON \
-            -DENABLE_EXAMPLES=OFF \
-            -DENABLE_OPENMP=OFF \
-            -DENABLE_LCMS=OFF \
-            -DENABLE_RAWSPEED=OFF \
-            -DENABLE_JASPER=OFF \
-            -DENABLE_X3FTOOLS=OFF \
-            -DENABLE_6BY9RPI=OFF \
-            -DLIBRAW_PATH="${raw_dir}" \
-            > "${raw_build}/config.log" 2>&1 \
-        || { tail -60 "${raw_build}/config.log"; die "LibRaw configure 失败(详见 ${raw_build}/config.log)"; }
-        # 只构线程安全 target:libraw-cmake 的 `all` 会同时构 raw(单线程,无用),
-        # 这里点名 raw_r。raw 与 raw_r 是同一份源码、同一套参数,唯一差别就是
-        # LIBRAW_NOTHREADS 这个 define(目标文件目录 CMakeFiles/raw_r.dir,独立编译,
-        # 不会与 raw 混淆也不会复用 raw 的产物)。
-        cmake --build "${raw_build}" --target raw_r -j"${JOBS}" > "${raw_build}/make.log" 2>&1 \
-        || { tail -60 "${raw_build}/make.log"; die "LibRaw make 失败(详见 ${raw_build}/make.log)"; }
-        # install(TARGETS raw raw_r ...) 会同时装两个 target;raw 未构建时
-        # cmake --install 直接报
-        #   "file INSTALL cannot find ${raw_build}/libraw.a"
-        # 把 raw_r 的产物复制成 raw 期望的文件名即可(同源码同参数,只是 define
-        # 不同;装出来的 ${prefix}/lib/libraw.a 就是线程安全版)。
-        cp -f "${raw_build}/libraw_r.a" "${raw_build}/libraw.a"
-        cmake --install "${raw_build}" > "${raw_build}/install.log" 2>&1 \
-        || { tail -60 "${raw_build}/install.log"; die "LibRaw install 失败(详见 ${raw_build}/install.log)"; }
-        # 上面 cp 出来的这个 libraw.a 就是线程安全版(app/src/main/cpp/CMakeLists.txt
-        # 固定链这个名字,契约不变);rm 掉 raw_r 的同内容副本,避免 prebuilt 里
-        # 留一份没人链的重复静态库、也避免下次 install 踩到陈旧的 raw 产物。
-        sha_ok="$(sha256_file "${prefix}/lib/libraw.a")"
-        want_rawr="$(sha256_file "${raw_build}/libraw_r.a")"
-        if [[ "${sha_ok}" != "${want_rawr}" ]]; then
-            die "LibRaw 安装异常: ${prefix}/lib/libraw.a 与 raw_r 产物不一致(install 未覆盖?)"
-        fi
-        rm -f "${prefix}/lib/libraw_r.a" "${prefix}/lib/libraw_r.pc"
-        log "[${abi}] LibRaw 已按线程安全 target(raw_r,无 LIBRAW_NOTHREADS)安装为 lib/libraw.a"
-        # 装好了 + sha 校验过了,才写 manifest —— 这就是「复用」判据的唯一来源。
-        write_libraw_manifest "${prefix}" "${abi}" "${API_LEVEL}" "${ndk_rev}" \
-            "${LIBRAW_TAG}" "${LIBRAW_CMAKE_SHA}" "${raw_r_flags}" \
-            "${script_sha}" "${NM_BIN}" "${AR_BIN}"
-    fi
-
-    # -----------------------------------------------------------------------
     # 5) 校验产物(Android 下 ffmpeg 装出来的就是 libavcodec.so,不带版本后缀)
     # -----------------------------------------------------------------------
     local missing=0
@@ -1009,26 +591,11 @@ EOF
     if [[ ${missing} -ne 0 ]]; then
         die "${abi} 产物不完整,请检查 ${ff_dir}/ffbuild-config.log"
     fi
-    # 修订前 x264/x265/vpx 缺失只 warn。这个脚本的产出是 proresforge 交叉编译产物的
-    # 唯一来源,四个静态库里:libraw.a 决定 DNG 能不能解,另三个决定 H.264/H.265/VP9
-    # 能不能编 —— 缺任何一个继续跑只会得到一个"一半的产物"再也没人发现。
-    # 因此缺库直接 die(2026-10-06 审计后从 warn 收紧)。
-    for l in x264 x265 vpx raw; do
+    for l in x264 x265 vpx; do
         if [[ ! -f "${prefix}/lib/lib${l}.a" ]]; then
             die "缺少静态库 lib${l}.a: ${prefix}/lib/lib${l}.a —— 编码能力已不完整,终止构建"
         fi
     done
-    if [[ ! -f "${prefix}/lib/libraw.a" ]]; then
-        die "缺少 LibRaw 静态库: ${prefix}/lib/libraw.a"
-    fi
-    # 段A:manifest 与 libraw.a 是一对。只有 manifest 没有库 = 上一次构建死在半路;
-    # 只有库没有 manifest = 来源说不清(Gradle / CMake 门禁也会拒绝消费)。
-    if [[ ! -f "${prefix}/libraw-manifest-${abi}" ]]; then
-        die "缺少 LibRaw provenance manifest: ${prefix}/libraw-manifest-${abi} —— 说明 libraw.a 不是本次脚本构建的产物"
-    fi
-    if [[ ! -f "${prefix}/include/libraw/libraw.h" ]]; then
-        die "缺少 LibRaw 头文件: ${prefix}/include/libraw/libraw.h"
-    fi
 
     log "[${abi}] 产物大小:"
     du -sh "${prefix}/lib"     | sed 's/^/    /'
@@ -1039,13 +606,6 @@ EOF
 
 # ---------------------------------------------------------------------------
 # BUILDINFO —— "这批 prebuilt 到底由什么代码/工具链构建的"
-#   写 DEST 根一份,内容三半:
-#     1) pin 的实际 commit:源码树的 HEAD(验证过与 pin 一致,但记下来供人核对)
-#     2) 装出来的版本头:grep include/ 里的版本宏 —— 这是"实际证据",
-#        与 pin 不一致(比如上游偷偷改了版本号、或者谁动了源码树)会在 diff 时暴露
-#     3) LibRaw per-ABI provenance manifest 摘要(段A):abi / tag / ndk / tls_probe
-#        —— BUILDINFO 是给人看的汇总,机器可读的判据在同目录的
-#        libraw-manifest-<abi>;两者都不允许手改。
 #   每次重跑脚本都会刷新;产物变化时必须连它一起更新。
 # ---------------------------------------------------------------------------
 write_buildinfo() {
@@ -1067,11 +627,9 @@ write_buildinfo() {
         echo "  x264          ${X264_REF} @ $(git -C "${SRC}/x264" rev-parse HEAD 2>/dev/null || echo '-')"
         echo "  x265          tag ${X265_TAG} @ $(git -C "${SRC}/x265" rev-parse HEAD 2>/dev/null || echo '-')"
         echo "  libvpx        tag ${VPX_TAG} @ $(git -C "${SRC}/libvpx" rev-parse HEAD 2>/dev/null || echo '-')"
-        echo "  LibRaw        tag ${LIBRAW_TAG} @ $(git -C "${SRC}/libraw" rev-parse HEAD 2>/dev/null || echo '-')"
-        echo "  LibRaw-cmake  SHA ${LIBRAW_CMAKE_SHA} @ $(git -C "${SRC}/libraw-cmake" rev-parse HEAD 2>/dev/null || echo '-')"
         echo "  FFmpeg 补丁   scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch @ $(sha256_file "${SCRIPT_DIR}/patches/ffmpeg-6.1.6-prores-fast-rc.patch" 2>/dev/null || echo '-')"
         echo "产物实际版本头(自 include/ 读出,非 pin 期望值):"
-        local a inc v1 v2 v3 x264b x265b mf mabi mtag mndk mtls mraw
+        local a inc v1 v2 v3 x264b x265b
         for a in "${ABIS[@]}"; do
             inc="${DEST}/${a}/include"
             v1="$(sed -n 's/^#define LIBAVCODEC_VERSION_MAJOR[[:space:]]*\([0-9]\+\).*/\1/p' "${inc}/libavcodec/version_major.h" 2>/dev/null)"
@@ -1080,18 +638,6 @@ write_buildinfo() {
             x264b="$(sed -n 's/^#define X264_BUILD[[:space:]]*\([0-9]\+\).*/\1/p' "${inc}/x264.h" 2>/dev/null)"
             x265b="$(sed -n 's/^#define X265_BUILD[[:space:]]*\([0-9]\+\).*/\1/p' "${inc}/x265_config.h" 2>/dev/null)"
             echo "  ${a}: libavcodec ${v1:-?}.${v2:-?}.${v3:-?} | X264_BUILD ${x264b:-?} | X265_BUILD ${x265b:-?}"
-        done
-        echo "LibRaw provenance manifest(段A,机器可读判据在 ${DEST}/<abi>/libraw-manifest-<abi>):"
-        for a in "${ABIS[@]}"; do
-            mf="${DEST}/${a}/libraw-manifest-${a}"
-            if [[ -f "${mf}" ]]; then
-                mabi="$(mget "${mf}" abi)"; mtag="$(mget "${mf}" libraw_tag)"
-                mndk="$(mget "${mf}" ndk_revision)"; mtls="$(mget "${mf}" tls_probe)"
-                mraw="$(mget "${mf}" libraw_sha256)"
-                echo "  ${a}: abi=${mabi:-?} tag=${mtag:-?} ndk=${mndk:-?} tls_probe=${mtls:-?} libraw_a_sha256=${mraw:-?}"
-            else
-                echo "  ${a}: 缺 manifest —— 该 ABI 的 libraw.a 不能证明是线程安全 raw_r 构建"
-            fi
         done
     } > "${out}"
     log "BUILDINFO 已写入 ${out}"
@@ -1105,9 +651,7 @@ write_buildinfo
 
 log "全部完成,产物目录: ${DEST}/<abi>/{include,lib}"
 echo "提醒: ${DEST} 是构建产物,不要提交进 git(见 app/src/main/cpp/prebuilt/README.md)。"
-# 段A:一次独立自检 —— manifest / sha / pin / NDK / 脚本一致,才发现把库换掉。
-#   行为探针(2T/4T 多轮回合)不在这里,归 HOST_TEST / F 段(见 README)。
 for a in "${ABIS[@]}"; do
-    bash "${SCRIPT_DIR}/verify-prebuilt.sh" "${DEST}/${a}" --abi "${a}" --ndk-bin "${TC}/bin" \
-        || die "自检失败:${a} 的 LibRaw provenance 校验未通过(见上面的明细)"
+    bash "${SCRIPT_DIR}/verify-prebuilt.sh" "${DEST}/${a}" --abi "${a}" \
+        || die "自检失败:${a} 的 FFmpeg prebuilt 校验未通过(见上面的明细)"
 done

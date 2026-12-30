@@ -474,6 +474,29 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             }
             return Ok((sof_w, sof_h, ncomp, out));
         }
+        if ncomp == 3 {
+            let t0 = tables[comp_tbl[0]].as_ref().unwrap();
+            let t1 = tables[comp_tbl[1]].as_ref().unwrap();
+            let t2 = tables[comp_tbl[2]].as_ref().unwrap();
+            for y in 0..sof_h {
+                let (mut p0, mut p1, mut p2) = if y == 0 {
+                    (init_pred, init_pred, init_pred)
+                } else {
+                    let prev = (y - 1) * row_stride;
+                    (out[prev] as i32, out[prev + 1] as i32, out[prev + 2] as i32)
+                };
+                let row = &mut out[y * row_stride..(y + 1) * row_stride];
+                for tri in row.chunks_exact_mut(3) {
+                    p0 = (p0 + br.decode_diff(t0)?) & 0xFFFF;
+                    tri[0] = p0 as u16;
+                    p1 = (p1 + br.decode_diff(t1)?) & 0xFFFF;
+                    tri[1] = p1 as u16;
+                    p2 = (p2 + br.decode_diff(t2)?) & 0xFFFF;
+                    tri[2] = p2 as u16;
+                }
+            }
+            return Ok((sof_w, sof_h, ncomp, out));
+        }
         if ncomp == 4 {
             let t0 = tables[comp_tbl[0]].as_ref().unwrap();
             let t1 = tables[comp_tbl[1]].as_ref().unwrap();
@@ -505,6 +528,49 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             }
             return Ok((sof_w, sof_h, ncomp, out));
         }
+    }
+
+    // Fast path for Apple ProRAW Lossless JPEG (predictor 7 = (ra + rb) >> 1, 3 interleaved RGB
+    // components, no restart interval, point_transform == 0). Eliminates per-sample branches.
+    if restart_interval == 0 && predictor == 7 && point_transform == 0 && ncomp == 3 {
+        let t0 = tables[comp_tbl[0]].as_ref().unwrap();
+        let t1 = tables[comp_tbl[1]].as_ref().unwrap();
+        let t2 = tables[comp_tbl[2]].as_ref().unwrap();
+        {
+            let (mut p0, mut p1, mut p2) = (init_pred, init_pred, init_pred);
+            let row0 = &mut out[..row_stride];
+            for tri in row0.chunks_exact_mut(3) {
+                p0 = (p0 + br.decode_diff(t0)?) & 0xFFFF;
+                tri[0] = p0 as u16;
+                p1 = (p1 + br.decode_diff(t1)?) & 0xFFFF;
+                tri[1] = p1 as u16;
+                p2 = (p2 + br.decode_diff(t2)?) & 0xFFFF;
+                tri[2] = p2 as u16;
+            }
+        }
+        for y in 1..sof_h {
+            let (head, tail) = out.split_at_mut(y * row_stride);
+            let prev_row = &head[(y - 1) * row_stride..];
+            let cur_row = &mut tail[..row_stride];
+            let mut p0 = (prev_row[0] as i32 + br.decode_diff(t0)?) & 0xFFFF;
+            let mut p1 = (prev_row[1] as i32 + br.decode_diff(t1)?) & 0xFFFF;
+            let mut p2 = (prev_row[2] as i32 + br.decode_diff(t2)?) & 0xFFFF;
+            cur_row[0] = p0 as u16;
+            cur_row[1] = p1 as u16;
+            cur_row[2] = p2 as u16;
+            for (prev_tri, cur_tri) in prev_row[3..]
+                .chunks_exact(3)
+                .zip(cur_row[3..].chunks_exact_mut(3))
+            {
+                p0 = (((p0 + prev_tri[0] as i32) >> 1) + br.decode_diff(t0)?) & 0xFFFF;
+                cur_tri[0] = p0 as u16;
+                p1 = (((p1 + prev_tri[1] as i32) >> 1) + br.decode_diff(t1)?) & 0xFFFF;
+                cur_tri[1] = p1 as u16;
+                p2 = (((p2 + prev_tri[2] as i32) >> 1) + br.decode_diff(t2)?) & 0xFFFF;
+                cur_tri[2] = p2 as u16;
+            }
+        }
+        return Ok((sof_w, sof_h, ncomp, out));
     }
 
     // General lossless JPEG decoder (1..4 components, predictors 1..7, restart intervals, Al).
@@ -974,6 +1040,284 @@ pub fn unpack_dng_bayer(
                 let s_off = (cy + y) * raw_w + cx;
                 dst_row.copy_from_slice(&src[s_off..s_off + cw]);
             });
+    }
+
+    Ok(())
+}
+
+/// Unpack a `LinearRaw` (`Photometric = 34892`, `SamplesPerPixel = 3` or `1`) DNG image
+/// into interleaved 3-channel `[R, G, B]` `u16` samples (`crop_w * crop_h * 3`), applying
+/// `LinearizationTable` and `ActiveArea` crop.
+///
+/// Supports both `Compression = 1` (8/10/12/14/16-bit packed) and `Compression = 7`
+/// (Lossless JPEG, e.g. Apple ProRAW / Samsung Expert RAW / Pixel DNG tiled 3-component LJpeg).
+pub fn unpack_dng_linear_rgb(
+    dng_bytes: &[u8],
+    meta: &DngMetadata,
+    rgb_out: &mut Vec<u16>,
+    raw_scratch: &mut Vec<u16>,
+) -> Result<()> {
+    let raw_w = meta.raw_w as usize;
+    let raw_h = meta.raw_h as usize;
+    let spp = meta.samples_per_pixel as usize;
+    if spp != 3 && spp != 1 {
+        return Err(EngineError::unsupported(format!(
+            "LinearRaw unpack supports spp=3 or spp=1, got {spp}"
+        )));
+    }
+    let need_crop = meta.crop_x != 0
+        || meta.crop_y != 0
+        || meta.crop_w != meta.raw_w
+        || meta.crop_h != meta.raw_h;
+    let need_expand_mono = spp == 1;
+
+    let raw_row_samples = raw_w
+        .checked_mul(spp)
+        .ok_or_else(|| EngineError::nomem("LinearRaw row sample overflow"))?;
+    let raw_len = raw_row_samples
+        .checked_mul(raw_h)
+        .ok_or_else(|| EngineError::nomem("LinearRaw buffer size overflow"))?;
+
+    let target: &mut Vec<u16> = if need_crop || need_expand_mono {
+        raw_scratch.resize(raw_len, 0);
+        raw_scratch
+    } else {
+        rgb_out.resize(raw_len, 0);
+        rgb_out
+    };
+
+    match &meta.layout {
+        DataLayout::Strips {
+            rows_per_strip,
+            offsets,
+            byte_counts,
+        } => {
+            let rps = *rows_per_strip as usize;
+            let nstrips = offsets.len();
+            let row_bytes = (raw_row_samples * meta.bits_per_sample as usize).div_ceil(8);
+
+            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(nstrips);
+            let mut rem = target.as_mut_slice();
+            for s in 0..nstrips {
+                let y0 = s * rps;
+                if y0 >= raw_h {
+                    break;
+                }
+                let sh = rps.min(raw_h - y0);
+                let (head, tail) = rem.split_at_mut(sh * raw_row_samples);
+                strip_slices.push((s, head));
+                rem = tail;
+            }
+
+            strip_slices
+                .into_par_iter()
+                .try_for_each(|(s, dst)| -> Result<()> {
+                    let off = offsets[s] as usize;
+                    let cnt = byte_counts[s] as usize;
+                    let src = dng_bytes
+                        .get(
+                            off..off
+                                .checked_add(cnt)
+                                .ok_or_else(|| EngineError::invalid("Strip offset overflow"))?,
+                        )
+                        .ok_or_else(|| EngineError::invalid("Strip data out of bounds"))?;
+                    let sh = dst.len() / raw_row_samples;
+                    match meta.compression {
+                        DngCompression::Uncompressed => {
+                            let need_bytes = sh
+                                .checked_mul(row_bytes)
+                                .ok_or_else(|| EngineError::invalid("Strip size overflow"))?;
+                            if src.len() < need_bytes {
+                                return Err(EngineError::invalid("LinearRaw strip truncated"));
+                            }
+                            if sh >= 64 {
+                                const ROWS_PER_CHUNK: usize = 32;
+                                dst.par_chunks_mut(raw_row_samples * ROWS_PER_CHUNK)
+                                    .enumerate()
+                                    .try_for_each(|(ci, chunk)| -> Result<()> {
+                                        let r0 = ci * ROWS_PER_CHUNK;
+                                        let chunk_rows = chunk.len() / raw_row_samples;
+                                        for dr in 0..chunk_rows {
+                                            let r = r0 + dr;
+                                            let row_src = &src[r * row_bytes..(r + 1) * row_bytes];
+                                            unpack_raw_row(
+                                                row_src,
+                                                meta.bits_per_sample,
+                                                meta.little_endian,
+                                                &mut chunk[dr * raw_row_samples
+                                                    ..(dr + 1) * raw_row_samples],
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })?;
+                            } else {
+                                for r in 0..sh {
+                                    let row_src = &src[r * row_bytes..(r + 1) * row_bytes];
+                                    unpack_raw_row(
+                                        row_src,
+                                        meta.bits_per_sample,
+                                        meta.little_endian,
+                                        &mut dst[r * raw_row_samples..(r + 1) * raw_row_samples],
+                                    )?;
+                                }
+                            }
+                        }
+                        DngCompression::LosslessJpeg => {
+                            let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                            scatter_ljpeg_to_region(
+                                &samples,
+                                sw,
+                                sh_lj,
+                                nc,
+                                raw_row_samples,
+                                sh,
+                                dst,
+                                raw_row_samples,
+                                raw_row_samples,
+                                sh,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+        DataLayout::Tiles {
+            tile_w,
+            tile_h,
+            offsets,
+            byte_counts,
+        } => {
+            let tw = *tile_w as usize;
+            let th = *tile_h as usize;
+            let tiles_x = raw_w.div_ceil(tw);
+            let tiles_y = raw_h.div_ceil(th);
+            if offsets.len() < tiles_x * tiles_y {
+                return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
+            }
+            let tile_row_samples = tw * spp;
+            let tile_row_bytes = (tile_row_samples * meta.bits_per_sample as usize).div_ceil(8);
+
+            let mut band_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(tiles_y);
+            let mut rem = target.as_mut_slice();
+            for ty in 0..tiles_y {
+                let y0 = ty * th;
+                let bh = th.min(raw_h - y0);
+                let (head, tail) = rem.split_at_mut(bh * raw_row_samples);
+                band_slices.push((ty, head));
+                rem = tail;
+            }
+
+            band_slices
+                .into_par_iter()
+                .try_for_each(|(ty, band)| -> Result<()> {
+                    let bh = band.len() / raw_row_samples;
+                    let decoded_tiles: Vec<(usize, usize, Vec<u16>)> = (0..tiles_x)
+                        .into_par_iter()
+                        .map(|tx| -> Result<(usize, usize, Vec<u16>)> {
+                            let tid = ty * tiles_x + tx;
+                            let off = offsets[tid] as usize;
+                            let cnt = byte_counts[tid] as usize;
+                            let src = dng_bytes
+                                .get(
+                                    off..off.checked_add(cnt).ok_or_else(|| {
+                                        EngineError::invalid("Tile offset overflow")
+                                    })?,
+                                )
+                                .ok_or_else(|| EngineError::invalid("Tile data out of bounds"))?;
+                            let x0 = tx * tw;
+                            let cw = tw.min(raw_w - x0);
+                            let cw_samples = cw * spp;
+                            let mut tile_buf = vec![0u16; cw_samples * bh];
+                            match meta.compression {
+                                DngCompression::Uncompressed => {
+                                    let mut tmp_row = vec![0u16; tile_row_samples];
+                                    for r in 0..bh {
+                                        let row_src = src
+                                            .get(r * tile_row_bytes..(r + 1) * tile_row_bytes)
+                                            .ok_or_else(|| {
+                                                EngineError::invalid("Uncompressed tile truncated")
+                                            })?;
+                                        unpack_raw_row(
+                                            row_src,
+                                            meta.bits_per_sample,
+                                            meta.little_endian,
+                                            &mut tmp_row,
+                                        )?;
+                                        tile_buf[r * cw_samples..(r + 1) * cw_samples]
+                                            .copy_from_slice(&tmp_row[..cw_samples]);
+                                    }
+                                }
+                                DngCompression::LosslessJpeg => {
+                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                                    scatter_ljpeg_to_region(
+                                        &samples,
+                                        sw,
+                                        sh_lj,
+                                        nc,
+                                        tile_row_samples,
+                                        th,
+                                        &mut tile_buf,
+                                        cw_samples,
+                                        cw_samples,
+                                        bh,
+                                    )?;
+                                }
+                            }
+                            Ok((x0 * spp, cw_samples, tile_buf))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    for (x0_s, cw_s, tile_buf) in decoded_tiles {
+                        for r in 0..bh {
+                            band[r * raw_row_samples + x0_s..r * raw_row_samples + x0_s + cw_s]
+                                .copy_from_slice(&tile_buf[r * cw_s..(r + 1) * cw_s]);
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+    }
+
+    // Apply LinearizationTable if present.
+    if let Some(ref lt) = meta.linearization_table {
+        let last = *lt.last().unwrap_or(&65535);
+        target.par_chunks_mut(65536).for_each(|chunk| {
+            for px in chunk.iter_mut() {
+                *px = lt.get(*px as usize).copied().unwrap_or(last);
+            }
+        });
+    }
+
+    // Crop ActiveArea and/or expand 1-channel monochrome LinearRaw -> interleaved 3-channel RGB.
+    if need_crop || need_expand_mono {
+        let cx = meta.crop_x as usize;
+        let cy = meta.crop_y as usize;
+        let cw = meta.crop_w as usize;
+        let ch = meta.crop_h as usize;
+        rgb_out.resize(cw * ch * 3, 0);
+        let src = raw_scratch.as_slice();
+        if need_expand_mono {
+            rgb_out
+                .par_chunks_mut(cw * 3)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let s_off = (cy + y) * raw_w + cx;
+                    let s_row = &src[s_off..s_off + cw];
+                    for (x, &v) in s_row.iter().enumerate() {
+                        dst_row[x * 3] = v;
+                        dst_row[x * 3 + 1] = v;
+                        dst_row[x * 3 + 2] = v;
+                    }
+                });
+        } else {
+            rgb_out
+                .par_chunks_mut(cw * 3)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let s_off = ((cy + y) * raw_w + cx) * 3;
+                    dst_row.copy_from_slice(&src[s_off..s_off + cw * 3]);
+                });
+        }
     }
 
     Ok(())

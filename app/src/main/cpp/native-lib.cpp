@@ -62,7 +62,6 @@ using proresforge::clear_cancel_pending;
 using proresforge::run_transcode;
 using proresforge::render_preview_jpeg;
 using proresforge::DngZip;
-using proresforge::dng_decode_to_rgb48;
 
 namespace {
 
@@ -313,15 +312,13 @@ std::string collect_media_info(int fd, int64_t length)
             const size_t nframes = zip.frame_count();
             if (nframes == 0) {
                 av_log(nullptr, AV_LOG_WARNING,
-                       "nativeInfo: zip 里没有 .dng 帧(共 0 帧),按不可解析处理\n");
+                       "nativeInfo: zip 里没有 .dng 帧(共 0 帧; %s),按不可解析处理\n",
+                       err.empty() ? "empty" : err.c_str());
                 return std::string();   // fd 由 fd_guard 关
             }
-            // 拿宽高:解「第一帧能解开的帧」。首帧可能因为截断/半帧/个别坏帧
-            // 解不动,不能因此把整包判死(真机反馈:整包只有首帧有问题时
-            // App 直接报「无法解析」,但后面 800 帧都是好的)。
+            // 拿宽高:探测「第一帧有效帧」(支持 Bayer CFA 与 LinearRaw)。首帧若截断/损坏,
+            // 向后最多试 8 帧,不把整包健康序列判死。
             std::vector<uint8_t> fbuf;
-            std::vector<uint16_t> rgb;
-            int w = 0, h = 0;
             int raw_w = 0, raw_h = 0;
             bool ok = false;
             const size_t probe_max = nframes < 8 ? nframes : 8;   // 试前 8 帧
@@ -332,16 +329,30 @@ std::string collect_media_info(int fd, int64_t length)
                            i + 1, nframes, derr.c_str());
                     continue;
                 }
-                if (dng_decode_to_rgb48(fbuf.data(), fbuf.size(), proresforge::DngQuality::FAST,
-                                         proresforge::DngColorMode::CAMERA, rgb, w, h,
-                                         derr, &raw_w, &raw_h, proresforge::DngMap::NONE,
-                                         false) != 0) {
-                    av_log(nullptr, AV_LOG_WARNING, "nativeInfo: 探测第 %zu/%zu 帧解码:%s\n",
-                           i + 1, nframes, derr.c_str());
-                    continue;
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+                {
+                    uint32_t rw = 0, rh = 0;
+                    char rerr[256] = {0};
+                    const int32_t rrc = prf_rs_probe_dng_header(
+                        fbuf.data(), fbuf.size(), &rw, &rh, rerr, sizeof(rerr));
+                    if (rrc == PRF_RS_OK && rw >= 2 && rh >= 2) {
+                        raw_w = (int)rw;
+                        raw_h = (int)rh;
+                        ok = true;
+                        av_log(nullptr, AV_LOG_INFO,
+                               "nativeInfo: zip 第 %zu/%zu 帧 Rust 轻量探测成功(%dx%d)\n",
+                               i + 1, nframes, raw_w, raw_h);
+                        break;
+                    }
+                    av_log(nullptr, AV_LOG_WARNING,
+                           "nativeInfo: 第 %zu/%zu 帧 Rust 探测失败(rc=%d: %s)\n",
+                           i + 1, nframes, rrc, rerr[0] ? rerr : "unsupported/invalid");
                 }
-                ok = true;   // 找到首帧能解的
+#else
+                av_log(nullptr, AV_LOG_ERROR,
+                       "nativeInfo: DNG ZIP 需要 Rust 引擎(未启用 PRF_HAS_RUST_DNG_ENGINE)\n");
                 break;
+#endif
             }
             if (!ok) {
                 av_log(nullptr, AV_LOG_ERROR,
@@ -356,10 +367,9 @@ std::string collect_media_info(int fd, int64_t length)
             kv.set("codec", "dng");
             kv.set("codec_tag", "");
             kv.set("profile", "");
-            // FAST 解码会输出 half_size RGB,但媒体尺寸必须使用解包前全尺寸。
-            kv.set_i("w", raw_w > 0 ? raw_w : w);
-            kv.set_i("h", raw_h > 0 ? raw_h : h);
-            kv.set("pixfmt", "rgb48le");           // LibRaw output_bps=16 → sRGB
+            kv.set_i("w", raw_w);
+            kv.set_i("h", raw_h);
+            kv.set("pixfmt", "rgb48le");           // 16-bit 线性 RGB 语义(契约 §4.1)
             kv.set_i("fpsnum", 0);                 // 帧率由用户选(zip 无 fps)
             kv.set_i("fpsden", 0);
             // nframes 上面探测段已声明(同一作用域),这里直接用

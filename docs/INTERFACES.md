@@ -23,16 +23,17 @@ ProResForge/
   docs/, sample-luts/, README.md                             [lead]
 ```
 
-CPP 源文件固定为 5 个 `.cpp`: `native-lib.cpp`(JNI 入口)、
+CPP 源文件固定为 4 个 `.cpp`: `native-lib.cpp`(JNI 入口)、
 `transcode.cpp`+`transcode.h`(转码管线)、`preview.cpp`+`preview.h`(抽帧预览)、
-`dngzip.cpp`+`dngzip.h`(DNG 序列 zip: ZIP 中央目录解析 + zlib inflate + LibRaw
-单帧解码,见 §10)、`hw_encoder.cpp`+`hw_encoder.h`+`hw_encoder_abi.h`(阶段 3
+`hw_encoder.cpp`+`hw_encoder.h`+`hw_encoder_abi.h`(阶段 3
 M3.3 `AMediaCodec` InputSurface 硬件编码器与 EGL 精确 PTS 桥,全量 `dlopen`,见 §11);
-另有 header-only 助手 `dngframeq.h`(§10.7 并行解码帧队列)、`strspec.h`(spec k=v 解析)、
+另有 header-only 助手 `dngzip.h`(DNG 档位枚举 / `apple_log_lut16()` / Rust `prf_rs_dngzip_*` RAII 包装，
+原 `dngzip.cpp` 与 LibRaw 已彻底迁入 Rust 静态库 `crates/prf-dng-engine`，见 §10/§12)、
+`prf_dng_rs.h`(Rust 引擎 C ABI)、`dngframeq.h`(§10.7 预读帧队列)、`strspec.h`(spec k=v 解析)、
 `pf_tuning.h` / `pf_filtergraph.h` / `pf_encpump.h`(阶段 2 调参/滤镜/泵控)、
 `gpu_caps.h` / `gpu_pipeline.h` / `hw_mux_bridge.h` / `pf_color_ref.h`(阶段 3 M3.1–M3.4
 能力探测、零拷贝策略/复用桥与色彩参考实现)。
-CMakeLists.txt `NATIVE_SOURCES` 必须与上述 5 个 `.cpp` 一致(不静态链接 API 26+ 图形/媒体库)。
+CMakeLists.txt `NATIVE_SOURCES` 必须与上述 4 个 `.cpp` 一致(不静态链接 API 26+ 图形/媒体库)。
 
 ## 2. JNI 契约(签名逐字一致,改一处两边同步)
 
@@ -148,13 +149,12 @@ Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
 `frames`(-1 未知;DNG zip = ZIP 内 frame-NNNNN.dng 帧数,容器输入 = nb_frames)
 
 ### 4.1 DNG zip(MotionCam)识别
-`nativeInfo` 读输入前 4 字节,是 ZIP 魔数 `PK\x03\x04` 时走 zip 分支: 按中央目录数
-`frame-NNNNN.dng` 条目,首帧送 LibRaw 取**解包前的原始全尺寸** w/h(`codec=dng`,
-`pixfmt=rgb48le`, `container=zip`,
-`fpsnum=fpsden=0`, `duration_us=0`, `nb_frames=frames=<帧数>`)。
-探测为节省时间仍使用 `dngq=0` 的 `half_size=1` RGB 缓冲,但该半尺寸只属于
-探测内部临时像素缓冲,不得写入 `w`/`h`;转码路径的 `w`/`h` 仍取实际 RGB 缓冲尺寸。
-不是 DNG zip(无匹配条目/首帧解不开)→ 返回空串,Kotlin 侧沿用"不可解析"终态。
+`nativeInfo` 读输入前 8 字节,是 ZIP 魔数 `PK\x03\x04` 时走纯 Rust ZIP64 分支(`prf_rs_dngzip_*`):
+按中央目录数 `frame[_-]?\d+\.dng`(无命中则回退所有 `.dng`)条目,首帧走 Rust `prf_rs_probe_dng_header`
+零像素解压轻量校验 TIFF/IFD(支持 Bayer CFA 与 LinearRaw)与条带/瓦片字节边界,返回原始有效尺寸 w/h
+(`codec=dng`, `pixfmt=rgb48le`, `container=zip`, `fpsnum=fpsden=0`, `duration_us=0`,
+`nb_frames=frames=<帧数>`)。不是 DNG zip(无匹配条目/前 8 帧均损坏或不支持)→ 返回空串,
+Kotlin 侧沿用"不可解析"终态。
 
 ## 5. STAGES(Progress.stage 取值)
 `init`(打开输入/构建 filter)→ `decode`(音视频解码与重编码主循环)→ `audio`(音频阶段)
@@ -186,36 +186,12 @@ Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
 - x264/x265/vpx 用 NDK toolchain 交叉编译;Android API level 24;`-fPIC -O3 -fno-strict-aliasing`
 - 脚本要幂等(存在则跳过下载/编译),输出 7 个库:`libavformat/libavcodec/libavfilter/libavutil/libswscale/libswresample/libpostproc`
   (`libavfilter.so` 的 DT_NEEDED 依赖 `libpostproc.so`,必须进链接图/APK,见 CMakeLists.txt:46-52)
-- **LibRaw(DNG zip 转码必需,M1 起引入)**: 静态库 `libraw.a` + 头文件 `include/libraw/`,
-  由同一脚本构建: `LibRaw/LibRaw.git@0.21.4`(源码)+ `LibRaw/LibRaw-cmake.git`(CMake 脚本,
-  用 `-D LIBRAW_PATH=<源码>` 指向前者),NDK android.toolchain.cmake 交叉编译,
-  `ANDROID_STL=c++_static`, `BUILD_SHARED_LIBS=OFF`, `ENABLE_EXAMPLES/OPENMP/LCMS/RAWSPEED/JASPER=OFF`;
-  zlib 用 NDK sysroot 自带(脚本显式探测 `<sysroot>/usr/lib/<triplet>/libz.{a,so}`),
-  libjpeg 默认关(MotionCam DNG 是 Compression=7 无损 JPEG,LibRaw 内置 LJpeg 可解;
-   仅 Compression=8 的老基线 JPEG DNG 才需要,可用 `LIBRAW_JPEG=ON` 打开)。
-   前提:该开关只有在「自备 libjpeg 能被 find_package 找到」时才可能生效
-   (`build-ffmpeg-android.sh:470` 清掉 `CMAKE_DISABLE_FIND_PACKAGE_JPEG`,NDK sysroot
-   无 libjpeg);单纯 `ON` 也可能因找不到包而静默不支持,别当成「开了就一定有基线 JPEG 解」。
-  产物落在同一 `prebuilt/<abi>/{include,lib}`,CMake 新增静态 IMPORTED target `ffmpeg-raw`,
-  `target_link_libraries(ffmpeg-transcode PRIVATE ffmpeg-raw z)`。
-  app 不重分发 LibRaw 源码,随包发布的二进制须附版权声明:
-  LGPL-2.1(LibRaw/LibRaw-cmake,`COPYING`/`LICENSE.LGPL`)+ dcraw(CDDL-1.0 的双许可,
-  `LICENSE.CDDL`);`app/src/main/cpp/prebuilt/README.md` 已记录,新增 ABI 时同步更新。
-  **LibRaw provenance 门禁(2026-10-06 整改,A 段)**:只看「`libraw.a` 存在」不再足够。
-  脚本为每个 ABI 写 per-ABI manifest(prebuilt/<abi>/libraw-manifest-<abi>,key=value),
-  字段含 abi / api_level / ndk_revision / libraw_tag / libraw_cmake_sha /
-  raw_r_target=raw_r / libraw_nothreads=absent / raw_r_cmake_flags(不含 LIBRAW_NOTHREADS)/
-  threads_lib / script_sha256 / libraw_sha256 / symbols_sha256 / members_sha256 /
-  build_time_utc / manual=false;manifest 缺、字段不符、`libraw.a` SHA-256 不符或脚本自身
-  sha 变化 → 删除该 ABI 的 `lib/libraw.a` + manifest 并从源码强制重建 `raw_r`。
-  CMake configure(`app/src/main/cpp/CMakeLists.txt` L130-262 prf-libraw-gate 段)与
-  Gradle release 门禁(`app/build.gradle.kts` L54-357 门禁 + L349-357 挂 release variants)
-  都会校验 manifest;`manual=true` → GradleException「BUILDINFO 不再允许手工替换,必须重跑
-  scripts/build-ffmpeg-android.sh」。`scripts/verify-prebuilt.sh`(新增)可独立复验。
-  **当前副本状态(2026-10-07 更新,B-07)**:两 ABI 均有脚本生成的有效 manifest
-  (manual=false,`libraw_sha256` 与实测一致),CMake configure / Gradle release 门禁
-  在本副本上**应当通过**;FFmpeg/x264/x265/libvpx 的版本头已与脚本 pin 对齐
-  (见 `prebuilt/BUILDINFO` 的 provenance 说明),commit 级归属以下一次完整重建复核。
+- **Rust 条带融合引擎(必需,`libprf_dng_engine.a`,已全面取代 LibRaw)**:
+  由 `scripts/build-rust-android.sh` 从 `crates/prf-dng-engine` 交叉编译并装到
+  `app/src/main/cpp/prebuilt/<abi>/lib/libprf_dng_engine.a`,承担全部 DNG 序列 ZIP64 容器
+  解析(含纯 Rust RFC 1951 DEFLATE 与 IEEE CRC-32)、MotionCam `.mcraw` 容器直读、Bayer CFA
+  与 LinearRaw DNG 解码、Apple Log OETF、`.cube` 3D LUT(RAW 与普通视频)、以及 Apple ProRes
+  422/4444 编码。`LibRaw` 与 `dngzip.cpp` 已从构建链与 APK 彻底移除。
 - 脚本头部注释写清依赖(NDK、yasm/nasm for x264 arm 不需要;autoconf/pkg-config+python)
 
 ## 7. native 内部实现要点
@@ -346,7 +322,7 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
    `nativeRun` / `nativeCancel` / `nativeInfo` / `nativePreview` / `initNativeLogging` /
    `clearPendingCancel`(`scripts/check-contracts.sh` 每次自动核对)
 2. `app/src/main/java/com/proresforge/app/engine/FFmpeg.kt` 的 external 声明与 §2 一致
-3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp dngzip.cpp hw_encoder.cpp`,链接 prebuilt 同名 abi(且不静态链接 `mediandk`/`vulkan`/`EGL`)
+3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp hw_encoder.cpp`,链接 prebuilt 同名 abi(7 个 FFmpeg `.so` + `libprf_dng_engine.a`,且不静态链接 `mediandk`/`vulkan`/`EGL`)
 4. Manifest service 全限定名 `.engine.TranscodeService` 与 Kotlin 类路径一致
 5. app/build.gradle.kts 的 externalNativeBuild 指向 `src/main/cpp/CMakeLists.txt`
 6. Kotlin 编译单元不引用不存在的类(所有跨文件引用以 §8 为准)
@@ -949,49 +925,45 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - `hw_mux_bridge.h`: 串行化后台 drain 线程与主线程音频写入对 `AVFormatContext` 的并发访问,
   并在收到 `on_config_data` 并完成 `write_header` 前以有界队列缓存首段音视频包。
 
-## 12. Rust 条带融合 CinemaDNG → ProRes 422 引擎契约
+## 12. Rust 条带融合 RAW / ZIP64 / ProRes 422 & 4444 / NEON LUT 引擎契约
 
 ### 12.1 定位与边界
 - 独立 Rust 静态库 crate `crates/prf-dng-engine`(编译产物 `libprf_dng_engine.a`,由
   `scripts/build-rust-android.sh` 交叉编译至 `app/src/main/cpp/prebuilt/<abi>/lib/`),
-  经纯 C ABI 头文件 `app/src/main/cpp/prf_dng_rs.h` 接入 `transcode.cpp`。
-- **零契约破坏**:保持 `CMakeLists.txt` 的 5 个 `.cpp` 源文件清单、7 个 FFmpeg 运行时 `.so`、
-  6 个 JNI 函数(§2)与 27 个 `spec` 键(§3)完全不变,不触碰 `scripts/build-ffmpeg-android.sh`
-  与 LibRaw provenance manifest。
-- 当 `prebuilt/<abi>/lib/libprf_dng_engine.a` 存在时,CMake 自动定义 `PRF_HAS_RUST_DNG_ENGINE=1`
-  并静态链接 `prf-dng-engine`;缺失时默认定义 `0`(保留现有 LibRaw + FFmpeg 回退链路,
-  `-DPRF_REQUIRE_RUST_DNG_ENGINE=ON` 可用于强制门禁)。
+  经纯 C ABI 头文件 `app/src/main/cpp/prf_dng_rs.h` 接入 `native-lib.cpp`、`preview.cpp` 与 `transcode.cpp`。
+- **架构收敛**:`LibRaw` 与 `dngzip.cpp` 已彻底退役;CMakeLists.txt 精简为 4 个 `.cpp`
+  (`native-lib.cpp`/`preview.cpp`/`transcode.cpp`/`hw_encoder.cpp`),强制链接 `libprf_dng_engine.a`
+  (`PRF_REQUIRE_RUST_DNG_ENGINE=ON`, `PRF_HAS_RUST_DNG_ENGINE=1`),同时保持 7 个 FFmpeg 运行时 `.so`、
+  6 个 JNI 函数(§2)与 27 个 `spec` 键(§3)完全不变。
 
-### 12.2 条带融合架构与零大帧缓冲
-- 单帧 DNG 经 TIFF/DNG IFD 解析 → 多线程并行 Lossless JPEG(`Compression=7`) / 未压缩打包
-  (`Compression=1`) Bayer 解包进复用的 `~24 MiB` 单通道缓冲 → rayon 按 16 行宏块条带在
-  L2 缓存内融合执行:
-  1. AArch64 NEON 8 像素并行 Bayer 归一化 + 5×5 Malvar-He-Cutler 去马赛克(`vld2q`/`vfmaq`/`vst3q`,
-     或 `FAST` 档 2×2 半尺寸 NEON 合并)与可选双线性缩放;
-  2. Camera / Auto / D65 白平衡与 3×3 `ColorMatrix`(按 LibRaw `cam_xyz_coeff()` 先行归一化再求逆,
-     实测矩阵误差 `< 0.0001`)→ sRGB / Rec.2020;
-  3. AArch64 NEON 无分支全精度 float32 Apple Log OETF(`max_err = 5.27e-8`,零 128 KiB LUT 缓存未命中,
-     与 §10.4 四锚点精确一致)与可选 `.cube` 3D LUT 四面体插值;
-  4. AArch64 NEON `vpaddq` 成对色度下采样 BT.709 / BT.2020nc limited-range 10-bit YUV422 转换;
-  5. AArch64 NEON / 便携 8×8 FDCT + SMPTE RDD 36 Apple ProRes 422
-     (`proxy` / `lt` / `standard` / `hq`,FourCC `apco`/`apcs`/`apcn`/`apch`) 码流封装。
-- 全程消除 72 MiB 16-bit RGB / 48 MiB YUV422p10 中间帧分配与 `prores_ks` Trellis 搜索,
-  4K 峰值工作集约 40–50 MiB,由 `transcode.cpp` 直接把 `icpf` 帧写入既有 FFmpeg MOV muxer
-  (完整复用 `audio.wav`、`+write_colr` 与单遍 `moov_size` faststart)。
+### 12.2 纯 Rust ZIP64 (`dngzip.rs`) + Bayer CFA & LinearRaw 条带融合
+- **纯 Rust ZIP64 读取器**(`dngzip.rs`, `prf_rs_dngzip_*`):借用 POSIX `fd` 通过 `FileExt::read_at`
+  (`pread64`) 并发零拷贝按帧读取,支持 >4 GiB ZIP64、自然序帧排序、`audio.wav` 提取、STORE 与
+  纯 Rust RFC 1951 raw DEFLATE(9-bit L1 Huffman LUT + 256 KiB 分块流式读)+ Slice-by-4 IEEE CRC-32
+  校验,零外部 crate、零 `libz` 链接依赖。
+- **Bayer CFA & LinearRaw 双支持**:单帧 DNG 经 TIFF/IFD 解析(`Photometric=32803` Bayer CFA 与
+  `Photometric=34892` 3 通道/单通道 LinearRaw,如 Apple ProRAW / Expert RAW / Pixel DNG)→
+  多线程并行 Lossless JPEG(`Compression=7`, 1/2/3/4 分量快路径)或未压缩打包(`Compression=1`,
+  8/10/12/14/16-bit)解包进复用的单帧缓冲 → rayon 按 16 行宏块条带在 L2 缓存内融合执行:
+  1. Bayer 路径:AArch64 NEON 8 像素并行归一化 + 5×5 Malvar-He-Cutler 去马赛克(或 `FAST` 2×2 半尺寸);
+     LinearRaw 路径:直接按通道归一化(或 `FAST` 2×2 盒式降采样),跳过马赛克插值;
+  2. Camera / Auto / D65 白平衡、`adjust_maximum(thr=0.75)` 与 3×3 `ColorMatrix` → sRGB / Rec.2020;
+  3. AArch64 NEON 无分支全精度 float32 Apple Log OETF 与进程级 LRU 缓存的 `.cube` 3D LUT 四面体插值;
+  4. AArch64 NEON 10-bit YUV422 / YUV444 / YUV420 / NV12 / GBRP16LE 转换;
+  5. AArch64 NEON / 便携 8×8 FDCT + SMPTE RDD 36 Apple ProRes 422 (`apco`/`apcs`/`apcn`/`apch`)
+     与 ProRes 4444 (`ap4h`, 4:4:4) 码流封装。
+- 普通视频(MP4/MOV/MKV/MXF)亦共用同一套 Rust 引擎的 NEON 原地 YUV `.cube` 3D LUT (`video_lut.rs`)
+  与 10-bit YUV→ProRes 422/4444 编码器 (`prf_rs_encode_yuv_prores`),彻底告别 `prores_ks` 与 CPU `lut3d`。
 
-### 12.3 无损回退语义与 YUV 直出快路径
-- **ProRes 422 直出**(`use_rust_prores`):在 `src=dngzip` 且目标为 ProRes 422
-  (`proxy`/`lt`/`standard`/`hq`,非 4444)时,于 `avformat_write_header` 前对首帧执行完整
-  `prf_rs_encode_dng` 预检并缓存首帧 `icpf` 包(`seed_rs_pkt`,主循环零重复编码)。
-- **H.265 / H.264 / VP9 YUV 直出**(`use_rust_yuv`):在 `src=dngzip` 且编码器选定
-  `yuv420p` / `nv12` / `yuv420p10le` / `yuv422p10le` 时,经 `prf_rs_decode_dng_yuv` 将
-  同一套 Rust NEON 条带融合解包 + 去马赛克 + Apple Log + 紧凑 `u16x4` NEON `.cube` 3D LUT +
-  缩放后的结果直接写入可复用 `AVFrame` 平面喂给 MediaCodec / FFmpeg 编码器,跳过 LibRaw、
-  `AVFilterGraph`、`lut3d` 与 `libswscale`。
-- 遇 LinearRaw、有损 JPEG、非 2×2 CFA、不支持的 LUT 格式、不支持的像素格式(`yuv444p10le` 等)
-  或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退既有 LibRaw + FFmpeg 管线
-  (TIFF `Orientation` 对齐 `dngzip.cpp` 的 `LibRaw::imgdata.image` 原始方向语义,
-  `3`/`6`/`8` 等 Android 手机传感器标记直接命中快路径)。
+### 12.3 RAW 转码与预览路径
+- **ProRes 422 / 4444 直出**(`use_rust_prores`):`src=dngzip|mcraw` 且目标为 ProRes 422
+  (`proxy`/`lt`/`standard`/`hq`) 或 ProRes 4444 (`4444` 无 Alpha)时,首帧预检并缓存 `seed_rs_pkt`,
+  直出 `icpf` 包写入 FFmpeg MOV muxer。
+- **H.265 / H.264 / VP9 YUV 直出**(`use_rust_yuv`):经 `prf_rs_decode_{dng,mcraw}_yuv` 将条带融合结果
+  直接写入可复用 `AVFrame` 平面喂给 MediaCodec / FFmpeg 编码器。
+- **GBRP16LE 兜底与预览**(`prf_rs_decode_{dng,mcraw}_gbrp16`):单帧预览(`preview.cpp`,内置进程级
+  `.cube` LUT 缓存)与极少数需经 `AVFilterGraph` 的路径(如 `.3dl` LUT 或 `yuva444p10le`)统一由 Rust
+  输出 16-bit `GBRP16LE`,与主路径色彩 100% 同源,彻底零 LibRaw 依赖。
 
 ### 12.4 MotionCam `.mcraw` 原生容器直读契约
 - **容器与压缩支持**:`crates/prf-dng-engine` 内置零外部依赖 `.mcraw` v3 (`"MOTION "\x03`) 容器读取器

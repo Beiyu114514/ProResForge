@@ -22,14 +22,15 @@ use crate::demosaic::{
     DngQuality,
 };
 use crate::error::{EngineError, Result};
-use crate::ljpeg::unpack_dng_bayer;
+use crate::ljpeg::{unpack_dng_bayer, unpack_dng_linear_rgb};
 use crate::mcraw::McrawReader;
 use crate::prores::{
     assemble_icpf_frame, encode_slice_from_strip, row_slice_widths, ProresColorTags, ProresProfile,
     SliceScratch,
 };
-use crate::tiff_dng::{parse_dng, DngMetadata};
+use crate::tiff_dng::{parse_dng, validate_dng_payload, DngMetadata};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YuvPixFmt {
@@ -41,6 +42,8 @@ pub enum YuvPixFmt {
     Yuv420p10le = 2,
     /// 10-bit little-endian limited-range 4:2:2 planar (Y, U, V).
     Yuv422p10le = 3,
+    /// 10-bit little-endian limited-range 4:4:4 planar (Y, U, V).
+    Yuv444p10le = 4,
 }
 
 impl YuvPixFmt {
@@ -50,6 +53,7 @@ impl YuvPixFmt {
             1 => Some(Self::Nv12),
             2 => Some(Self::Yuv420p10le),
             3 => Some(Self::Yuv422p10le),
+            4 => Some(Self::Yuv444p10le),
             _ => None,
         }
     }
@@ -63,7 +67,7 @@ pub struct PipelineConfig {
     pub dng_quality: DngQuality,
     pub dng_color: DngColorMode,
     pub dng_map: DngMap,
-    pub lut: Option<CubeLut3D>,
+    pub lut: Option<Arc<CubeLut3D>>,
     pub lut_intensity: f32,
     pub threads: usize,
     /// When `false`, skip optical `lensShadingMap` correction even if `.mcraw` carries one.
@@ -198,10 +202,23 @@ impl StripFusedSession {
         }
     }
 
-    /// Probe a DNG buffer without full encoding to verify fast-path eligibility and dimensions.
+    /// Probe a DNG buffer without full encoding to verify fast-path eligibility,
+    /// intact payload byte bounds, and output dimensions.
     pub fn probe(&self, dng_bytes: &[u8]) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
+        validate_dng_payload(dng_bytes, &meta)?;
         self.probe_meta(&meta, false)
+    }
+
+    /// Exact decoded `(width, height)` written by `decode_*_to_gbrp16` (preserving odd
+    /// half-resolution heights such as `4000x2250 -> 2000x1125` without even truncation).
+    pub fn gbrp16_dims(&self, raw_w: u32, raw_h: u32, force_half_size: bool) -> (u32, u32) {
+        let half = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
+        if half {
+            ((raw_w / 2).max(2), (raw_h / 2).max(2))
+        } else {
+            (raw_w, raw_h)
+        }
     }
 
     /// Probe a packed `.mcraw` frame blob without decoding pixels.
@@ -227,14 +244,19 @@ impl StripFusedSession {
         })
     }
 
-    /// Encode one raw DNG frame directly into an Apple ProRes 422 `icpf` packet.
+    /// Encode one raw DNG frame (Bayer CFA or LinearRaw) directly into an Apple ProRes 422 / 4444 `icpf` packet.
     /// Returns `(borrowed_icpf_slice, frame_meta)`.
     pub fn encode_dng(&mut self, dng_bytes: &[u8]) -> Result<(&[u8], FrameMeta)> {
         let meta = parse_dng(dng_bytes)?;
-        let bayer_buf = &mut self.bayer_buf;
+        let raw_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
-        self.pool
-            .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
+        self.pool.install(|| {
+            if meta.is_linear_raw() {
+                unpack_dng_linear_rgb(dng_bytes, &meta, raw_buf, raw_scratch)
+            } else {
+                unpack_dng_bayer(dng_bytes, &meta, raw_buf, raw_scratch)
+            }
+        })?;
         self.encode_loaded_bayer(&meta)
     }
 
@@ -273,21 +295,23 @@ impl StripFusedSession {
         let out_h = out_h_u32 as usize;
         let mb_w = out_w.div_ceil(16);
         let mb_h = out_h.div_ceil(16);
+        let profile = self.cfg.prores_profile;
+        let is_444 = profile.is_444();
         let y_stride = mb_w * 16;
-        let c_stride = mb_w * 8;
+        let c_stride = if is_444 { mb_w * 16 } else { mb_w * 8 };
         let slice_widths = row_slice_widths(mb_w);
         let need_scale = out_w != dec_w || out_h != dec_h;
         let half_size = self.cfg.dng_quality == DngQuality::Fast;
 
         let bayer = self.bayer_buf.as_slice();
+        let linear_raw = meta.is_linear_raw();
         let cfa = meta.crop_cfa;
-        let shading = if self.cfg.apply_lens_shading {
+        let shading = if self.cfg.apply_lens_shading && !linear_raw {
             meta.lens_shading.as_ref()
         } else {
             None
         };
-        let profile = self.cfg.prores_profile;
-        let cube_lut = self.cfg.lut.as_ref();
+        let cube_lut = self.cfg.lut.as_deref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
 
         // Reuse per-MB-row slice buffers across frames (zero heap churn after frame 0!).
@@ -307,6 +331,7 @@ impl StripFusedSession {
                 |ws, (mb_y, (sizes, bytes))| {
                     fill_yuv_strip(
                         bayer,
+                        linear_raw,
                         src_w,
                         src_h,
                         dec_w,
@@ -315,6 +340,7 @@ impl StripFusedSession {
                         out_h,
                         y_stride,
                         c_stride,
+                        is_444,
                         mb_y * 16,
                         need_scale,
                         half_size,
@@ -379,6 +405,154 @@ impl StripFusedSession {
         Ok((self.out_buf.as_slice(), fmeta))
     }
 
+    /// Encode one planar 10-bit YUV `AVFrame` (`YUV422P10LE` for ProRes 422 profiles, or
+    /// `YUV444P10LE` for ProRes 4444 `ap4h`) directly into a SMPTE RDD 36 `icpf` packet.
+    /// Used by standard video (MP4/MOV/MKV/MXF) -> ProRes transcode to replace `prores_ks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_yuv10_frame(
+        &mut self,
+        pix_fmt: YuvPixFmt,
+        width: u32,
+        height: u32,
+        color: ProresColorTags,
+        plane_y: &[u8],
+        stride_y: usize,
+        plane_u: &[u8],
+        stride_u: usize,
+        plane_v: &[u8],
+        stride_v: usize,
+    ) -> Result<(&[u8], FrameMeta)> {
+        let profile = self.cfg.prores_profile;
+        let is_444 = profile.is_444();
+        let expected_fmt = if is_444 {
+            YuvPixFmt::Yuv444p10le
+        } else {
+            YuvPixFmt::Yuv422p10le
+        };
+        if pix_fmt != expected_fmt {
+            return Err(EngineError::unsupported(format!(
+                "ProRes profile {:?} expects {:?}, got {:?}",
+                profile, expected_fmt, pix_fmt
+            )));
+        }
+        if !(2..=8192).contains(&width) || !(2..=8192).contains(&height) {
+            return Err(EngineError::invalid(format!(
+                "Invalid ProRes dimensions {width}x{height}"
+            )));
+        }
+        if !is_444 && (width & 1) != 0 {
+            return Err(EngineError::invalid("ProRes 422 requires even width"));
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let cw = if is_444 { w } else { w / 2 };
+        let min_sy = w * 2;
+        let min_sc = cw * 2;
+        if stride_y < min_sy || stride_u < min_sc || stride_v < min_sc {
+            return Err(EngineError::invalid(
+                "Source YUV10 stride smaller than row width",
+            ));
+        }
+        let need_y = h
+            .checked_mul(stride_y)
+            .ok_or_else(|| EngineError::invalid("Y plane size overflow"))?;
+        let need_u = h
+            .checked_mul(stride_u)
+            .ok_or_else(|| EngineError::invalid("U plane size overflow"))?;
+        let need_v = h
+            .checked_mul(stride_v)
+            .ok_or_else(|| EngineError::invalid("V plane size overflow"))?;
+        if plane_y.len() < need_y || plane_u.len() < need_u || plane_v.len() < need_v {
+            return Err(EngineError::invalid("Source YUV10 plane buffer too small"));
+        }
+
+        let mb_w = w.div_ceil(16);
+        let mb_h = h.div_ceil(16);
+        let y_stride = mb_w * 16;
+        let c_stride = if is_444 { mb_w * 16 } else { mb_w * 8 };
+        let slice_widths = row_slice_widths(mb_w);
+        let est_row_bytes = mb_w * (profile.max_bytes_per_mb() + 24);
+
+        if self.row_outputs.len() < mb_h {
+            self.row_outputs
+                .resize_with(mb_h, || (Vec::new(), Vec::new()));
+        } else if self.row_outputs.len() > mb_h {
+            self.row_outputs.truncate(mb_h);
+        }
+
+        let row_outputs = &mut self.row_outputs;
+        self.pool.install(|| {
+            row_outputs.par_iter_mut().enumerate().for_each_init(
+                || {
+                    (
+                        vec![0.0f32; 16 * y_stride],
+                        vec![0.0f32; 16 * c_stride],
+                        vec![0.0f32; 16 * c_stride],
+                        SliceScratch::default(),
+                    )
+                },
+                |(y_strip, u_strip, v_strip, scratch), (mb_y, (sizes, bytes))| {
+                    let y_start = mb_y * 16;
+                    for r in 0..16 {
+                        let sy = (y_start + r).min(h - 1);
+                        unpack_u16le_centered(
+                            &plane_y[sy * stride_y..sy * stride_y + min_sy],
+                            &mut y_strip[r * y_stride..(r + 1) * y_stride],
+                            w,
+                        );
+                        unpack_u16le_centered(
+                            &plane_u[sy * stride_u..sy * stride_u + min_sc],
+                            &mut u_strip[r * c_stride..(r + 1) * c_stride],
+                            cw,
+                        );
+                        unpack_u16le_centered(
+                            &plane_v[sy * stride_v..sy * stride_v + min_sc],
+                            &mut v_strip[r * c_stride..(r + 1) * c_stride],
+                            cw,
+                        );
+                    }
+
+                    sizes.clear();
+                    if sizes.capacity() < slice_widths.len() {
+                        sizes.reserve(slice_widths.len());
+                    }
+                    bytes.clear();
+                    if bytes.capacity() < est_row_bytes {
+                        bytes.reserve(est_row_bytes);
+                    }
+                    let mut mb_x = 0usize;
+                    for &mbs in &slice_widths {
+                        let sz = encode_slice_from_strip(
+                            y_strip, u_strip, v_strip, y_stride, c_stride, mb_x, mbs, profile,
+                            scratch, bytes,
+                        );
+                        sizes.push(sz);
+                        mb_x += mbs;
+                    }
+                },
+            );
+        });
+
+        assemble_icpf_frame(
+            width as u16,
+            height as u16,
+            profile,
+            color,
+            &self.row_outputs,
+            &mut self.out_buf,
+        );
+
+        let fmeta = FrameMeta {
+            raw_w: width,
+            raw_h: height,
+            out_w: width,
+            out_h: height,
+            fourcc: profile.fourcc(),
+            color,
+        };
+        Ok((self.out_buf.as_slice(), fmeta))
+    }
+
     /// Decode, demosaic, color-grade (3x3 ColorMatrix + optional Apple Log + optional `.cube` LUT),
     /// resize, and pack one raw DNG frame **directly** into caller-owned YUV planes (`AVFrame`),
     /// bypassing LibRaw, `AVFilterGraph`, `lut3d`, and `libswscale` for H.265 / H.264 / VP9!
@@ -395,10 +569,15 @@ impl StripFusedSession {
         stride_v: usize,
     ) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
-        let bayer_buf = &mut self.bayer_buf;
+        let raw_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
-        self.pool
-            .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
+        self.pool.install(|| {
+            if meta.is_linear_raw() {
+                unpack_dng_linear_rgb(dng_bytes, &meta, raw_buf, raw_scratch)
+            } else {
+                unpack_dng_bayer(dng_bytes, &meta, raw_buf, raw_scratch)
+            }
+        })?;
         self.decode_loaded_bayer_to_yuv(
             &meta, pix_fmt, dst_y, stride_y, dst_u, stride_u, dst_v, stride_v,
         )
@@ -442,9 +621,10 @@ impl StripFusedSession {
         let (dec_w_u32, dec_h_u32, out_w_u32, out_h_u32) = self.resolve_dims(meta)?;
         let out_w = out_w_u32 as usize;
         let out_h = out_h_u32 as usize;
-        let cw = out_w / 2;
+        let is_444 = pix_fmt == YuvPixFmt::Yuv444p10le;
+        let cw = if is_444 { out_w } else { out_w / 2 };
         let ch = match pix_fmt {
-            YuvPixFmt::Yuv422p10le => out_h,
+            YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => out_h,
             YuvPixFmt::Yuv420p | YuvPixFmt::Nv12 | YuvPixFmt::Yuv420p10le => out_h / 2,
         };
 
@@ -452,7 +632,9 @@ impl StripFusedSession {
         let (min_sy, min_su, min_sv, need_v) = match pix_fmt {
             YuvPixFmt::Yuv420p => (out_w, cw, cw, true),
             YuvPixFmt::Nv12 => (out_w, out_w, 0, false),
-            YuvPixFmt::Yuv420p10le | YuvPixFmt::Yuv422p10le => (out_w * 2, cw * 2, cw * 2, true),
+            YuvPixFmt::Yuv420p10le | YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => {
+                (out_w * 2, cw * 2, cw * 2, true)
+            }
         };
         if stride_y < min_sy || stride_u < min_su || (need_v && stride_v < min_sv) {
             return Err(EngineError::invalid(
@@ -496,22 +678,23 @@ impl StripFusedSession {
         let dec_h = dec_h_u32 as usize;
         let mb_w = out_w.div_ceil(16);
         let y_stride = mb_w * 16;
-        let c_stride = mb_w * 8;
+        let c_stride = if is_444 { mb_w * 16 } else { mb_w * 8 };
         let need_scale = out_w != dec_w || out_h != dec_h;
         let half_size = self.cfg.dng_quality == DngQuality::Fast;
         let bayer = self.bayer_buf.as_slice();
+        let linear_raw = meta.is_linear_raw();
         let cfa = meta.crop_cfa;
-        let shading = if self.cfg.apply_lens_shading {
+        let shading = if self.cfg.apply_lens_shading && !linear_raw {
             meta.lens_shading.as_ref()
         } else {
             None
         };
-        let cube_lut = self.cfg.lut.as_ref();
+        let cube_lut = self.cfg.lut.as_deref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
 
         let y_chunk_bytes = 16 * stride_y;
         let c_rows_per_strip = match pix_fmt {
-            YuvPixFmt::Yuv422p10le => 16,
+            YuvPixFmt::Yuv422p10le | YuvPixFmt::Yuv444p10le => 16,
             _ => 8,
         };
         let u_chunk_bytes = c_rows_per_strip * stride_u;
@@ -534,6 +717,7 @@ impl StripFusedSession {
                             let strip_h = (out_h - y_start).min(16);
                             fill_yuv_strip(
                                 bayer,
+                                linear_raw,
                                 src_w,
                                 src_h,
                                 dec_w,
@@ -542,6 +726,7 @@ impl StripFusedSession {
                                 out_h,
                                 y_stride,
                                 c_stride,
+                                false,
                                 y_start,
                                 need_scale,
                                 half_size,
@@ -569,7 +754,10 @@ impl StripFusedSession {
                         },
                     );
             }
-            YuvPixFmt::Yuv420p | YuvPixFmt::Yuv420p10le | YuvPixFmt::Yuv422p10le => {
+            YuvPixFmt::Yuv420p
+            | YuvPixFmt::Yuv420p10le
+            | YuvPixFmt::Yuv422p10le
+            | YuvPixFmt::Yuv444p10le => {
                 let v_slice = &mut dst_v[..need_v_bytes];
                 y_slice
                     .par_chunks_mut(y_chunk_bytes)
@@ -583,6 +771,7 @@ impl StripFusedSession {
                             let strip_h = (out_h - y_start).min(16);
                             fill_yuv_strip(
                                 bayer,
+                                linear_raw,
                                 src_w,
                                 src_h,
                                 dec_w,
@@ -591,6 +780,7 @@ impl StripFusedSession {
                                 out_h,
                                 y_stride,
                                 c_stride,
+                                is_444,
                                 y_start,
                                 need_scale,
                                 half_size,
@@ -648,6 +838,21 @@ impl StripFusedSession {
                                     v_band,
                                     stride_v,
                                 ),
+                                YuvPixFmt::Yuv444p10le => pack_strip_yuv444p10le(
+                                    &ws.y_strip,
+                                    &ws.u_strip,
+                                    &ws.v_strip,
+                                    y_stride,
+                                    c_stride,
+                                    out_w,
+                                    strip_h,
+                                    y_band,
+                                    stride_y,
+                                    u_band,
+                                    stride_u,
+                                    v_band,
+                                    stride_v,
+                                ),
                                 YuvPixFmt::Nv12 => unreachable!(),
                             }
                         },
@@ -663,6 +868,42 @@ impl StripFusedSession {
             fourcc: self.cfg.prores_profile.fourcc(),
             color: self.color_tags(),
         })
+    }
+
+    /// Decode one raw DNG frame directly into planar `AV_PIX_FMT_GBRP16LE`
+    /// (`dst_g`, `dst_b`, `dst_r`) for `preview.cpp` thumbnails and FFmpeg ProRes 4444 paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_dng_to_gbrp16(
+        &mut self,
+        dng_bytes: &[u8],
+        force_half_size: bool,
+        dst_g: &mut [u8],
+        stride_g: usize,
+        dst_b: &mut [u8],
+        stride_b: usize,
+        dst_r: &mut [u8],
+        stride_r: usize,
+    ) -> Result<FrameMeta> {
+        let meta = parse_dng(dng_bytes)?;
+        let raw_buf = &mut self.bayer_buf;
+        let raw_scratch = &mut self.raw_scratch;
+        self.pool.install(|| {
+            if meta.is_linear_raw() {
+                unpack_dng_linear_rgb(dng_bytes, &meta, raw_buf, raw_scratch)
+            } else {
+                unpack_dng_bayer(dng_bytes, &meta, raw_buf, raw_scratch)
+            }
+        })?;
+        self.decode_loaded_bayer_to_gbrp16(
+            &meta,
+            force_half_size,
+            dst_g,
+            stride_g,
+            dst_b,
+            stride_b,
+            dst_r,
+            stride_r,
+        )
     }
 
     /// Decode one MotionCam `.mcraw` packed frame blob directly into planar `AV_PIX_FMT_GBRP16LE`
@@ -684,8 +925,31 @@ impl StripFusedSession {
         let meta = self
             .pool
             .install(|| mc.decode_frame_blob(blob, bayer_buf))?;
-        let (dec_w_u32, dec_h_u32, _out_w_u32, _out_h_u32) =
-            self.resolve_dims_with_half(&meta, force_half_size)?;
+        self.decode_loaded_bayer_to_gbrp16(
+            &meta,
+            force_half_size,
+            dst_g,
+            stride_g,
+            dst_b,
+            stride_b,
+            dst_r,
+            stride_r,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_loaded_bayer_to_gbrp16(
+        &mut self,
+        meta: &DngMetadata,
+        force_half_size: bool,
+        dst_g: &mut [u8],
+        stride_g: usize,
+        dst_b: &mut [u8],
+        stride_b: usize,
+        dst_r: &mut [u8],
+        stride_r: usize,
+    ) -> Result<FrameMeta> {
+        let (dec_w_u32, dec_h_u32) = self.gbrp16_dims(meta.crop_w, meta.crop_h, force_half_size);
         let dec_w = dec_w_u32 as usize;
         let dec_h = dec_h_u32 as usize;
         let min_stride = dec_w * 2;
@@ -710,7 +974,7 @@ impl StripFusedSession {
         }
 
         let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
         });
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
@@ -722,13 +986,14 @@ impl StripFusedSession {
         let src_h = meta.crop_h as usize;
         let half_size = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
         let bayer = self.bayer_buf.as_slice();
+        let linear_raw = meta.is_linear_raw();
         let cfa = meta.crop_cfa;
-        let shading = if self.cfg.apply_lens_shading {
+        let shading = if self.cfg.apply_lens_shading && !linear_raw {
             meta.lens_shading.as_ref()
         } else {
             None
         };
-        let cube_lut = self.cfg.lut.as_ref();
+        let cube_lut = self.cfg.lut.as_deref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
 
         let g_slice = &mut dst_g[..need_g];
@@ -756,8 +1021,9 @@ impl StripFusedSession {
                         )
                     },
                     |(bayer_rows, rgb_row), (row_y, ((g_row, b_row), r_row))| {
-                        demosaic_any_row(
+                        decode_any_row(
                             bayer,
+                            linear_raw,
                             src_w,
                             src_h,
                             row_y,
@@ -768,16 +1034,15 @@ impl StripFusedSession {
                             bayer_rows,
                             rgb_row,
                         );
-                        for (x, &px) in rgb_row.iter().enumerate().take(dec_w) {
-                            let graded = color_params.grade_pixel(px, apple_lut, cube_lut, lut_int);
-                            let rv = (graded[0] * 65535.0 + 0.5) as u16;
-                            let gv = (graded[1] * 65535.0 + 0.5) as u16;
-                            let bv = (graded[2] * 65535.0 + 0.5) as u16;
-                            let off = x * 2;
-                            g_row[off..off + 2].copy_from_slice(&gv.to_le_bytes());
-                            b_row[off..off + 2].copy_from_slice(&bv.to_le_bytes());
-                            r_row[off..off + 2].copy_from_slice(&rv.to_le_bytes());
-                        }
+                        color_params.grade_and_pack_gbrp16_row(
+                            &rgb_row[..dec_w],
+                            apple_lut,
+                            cube_lut,
+                            lut_int,
+                            &mut g_row[..min_stride],
+                            &mut b_row[..min_stride],
+                            &mut r_row[..min_stride],
+                        );
                     },
                 );
         });
@@ -793,11 +1058,12 @@ impl StripFusedSession {
     }
 }
 
-/// Shared L2-resident 16-row strip demosaic + optional bilinear resize + 3x3 ColorMatrix +
-/// optional Apple Log + optional `.cube` 3D LUT + centered 10-bit YUV422 conversion.
+/// Shared L2-resident 16-row strip demosaic/LinearRaw + optional bilinear resize +
+/// 3x3 ColorMatrix + optional Apple Log + optional `.cube` 3D LUT + centered 10-bit YUV422 / YUV444.
 #[allow(clippy::too_many_arguments)]
 fn fill_yuv_strip(
-    bayer: &[u16],
+    raw: &[u16],
+    linear_raw: bool,
     src_w: usize,
     src_h: usize,
     dec_w: usize,
@@ -806,6 +1072,7 @@ fn fill_yuv_strip(
     out_h: usize,
     y_stride: usize,
     c_stride: usize,
+    is_444: bool,
     y_start: usize,
     need_scale: bool,
     half_size: bool,
@@ -817,13 +1084,42 @@ fn fill_yuv_strip(
     lut_int: f32,
     ws: &mut WorkerStripScratch,
 ) {
+    let pack_row = |rgb: &[[f32; 3]], y_dst: &mut [f32], u_dst: &mut [f32], v_dst: &mut [f32]| {
+        if is_444 {
+            color_params
+                .grade_and_pack_yuv444_row(rgb, apple_lut, cube_lut, lut_int, y_dst, u_dst, v_dst);
+        } else {
+            color_params
+                .grade_and_pack_yuv_row(rgb, apple_lut, cube_lut, lut_int, y_dst, u_dst, v_dst);
+        }
+    };
+
     if !need_scale {
         // === 1:1 Zero-Intermediate Fast Path ===
-        if half_size {
+        if linear_raw {
+            for r in 0..16 {
+                let dy = (y_start + r).min(dec_h - 1);
+                normalize_linear_rgb_row(
+                    raw,
+                    src_w,
+                    src_h,
+                    dy,
+                    half_size,
+                    color_params,
+                    &mut ws.rgb_row0,
+                );
+                pack_row(
+                    &ws.rgb_row0[..out_w],
+                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                );
+            }
+        } else if half_size {
             for r in 0..16 {
                 let dy = (y_start + r).min(dec_h - 1);
                 demosaic_row_half_size_shaded(
-                    bayer,
+                    raw,
                     src_w,
                     src_h,
                     dy,
@@ -832,11 +1128,8 @@ fn fill_yuv_strip(
                     shading,
                     &mut ws.rgb_row0,
                 );
-                color_params.grade_and_pack_yuv_row(
+                pack_row(
                     &ws.rgb_row0[..out_w],
-                    apple_lut,
-                    cube_lut,
-                    lut_int,
                     &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
                     &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
                     &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
@@ -846,7 +1139,7 @@ fn fill_yuv_strip(
             // Prime 5-row sliding Bayer window around `y_start`.
             for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
                 normalize_bayer_row_padded_shaded(
-                    bayer,
+                    raw,
                     src_w,
                     src_h,
                     y_start as isize + k as isize - 2,
@@ -875,11 +1168,8 @@ fn fill_yuv_strip(
                         cfa,
                         &mut ws.rgb_row0,
                     );
-                    color_params.grade_and_pack_yuv_row(
+                    pack_row(
                         &ws.rgb_row0[..out_w],
-                        apple_lut,
-                        cube_lut,
-                        lut_int,
                         &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
                         &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
                         &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
@@ -887,7 +1177,7 @@ fn fill_yuv_strip(
                     // Advance sliding window by 1 row for next iteration.
                     if r < 15 && dy + 1 < dec_h {
                         normalize_bayer_row_padded_shaded(
-                            bayer,
+                            raw,
                             src_w,
                             src_h,
                             (dy + 3) as isize,
@@ -930,8 +1220,9 @@ fn fill_yuv_strip(
                         cached_y0 = sy0;
                         cached_y1 = usize::MAX;
                     } else {
-                        demosaic_any_row(
-                            bayer,
+                        decode_any_row(
+                            raw,
+                            linear_raw,
                             src_w,
                             src_h,
                             sy0,
@@ -949,8 +1240,9 @@ fn fill_yuv_strip(
                     if sy1 == sy0 {
                         ws.rgb_row1.copy_from_slice(&ws.rgb_row0);
                     } else {
-                        demosaic_any_row(
-                            bayer,
+                        decode_any_row(
+                            raw,
+                            linear_raw,
                             src_w,
                             src_h,
                             sy1,
@@ -987,11 +1279,8 @@ fn fill_yuv_strip(
                     ];
                 }
 
-                color_params.grade_and_pack_yuv_row(
+                pack_row(
                     &ws.rgb_scaled[..out_w],
-                    apple_lut,
-                    cube_lut,
-                    lut_int,
                     &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
                     &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
                     &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
@@ -1505,8 +1794,140 @@ fn pack_strip_yuv422p10le(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn demosaic_any_row(
-    bayer: &[u16],
+fn pack_strip_yuv444p10le(
+    y_strip: &[f32],
+    u_strip: &[f32],
+    v_strip: &[f32],
+    y_stride: usize,
+    c_stride: usize,
+    out_w: usize,
+    strip_h: usize,
+    y_band: &mut [u8],
+    stride_y: usize,
+    u_band: &mut [u8],
+    stride_u: usize,
+    v_band: &mut [u8],
+    stride_v: usize,
+) {
+    for r in 0..strip_h {
+        pack_f32_to_u16le(
+            &y_strip[r * y_stride..r * y_stride + out_w],
+            &mut y_band[r * stride_y..r * stride_y + out_w * 2],
+            out_w,
+            64.0,
+            940.0,
+        );
+        pack_f32_to_u16le(
+            &u_strip[r * c_stride..r * c_stride + out_w],
+            &mut u_band[r * stride_u..r * stride_u + out_w * 2],
+            out_w,
+            64.0,
+            960.0,
+        );
+        pack_f32_to_u16le(
+            &v_strip[r * c_stride..r * c_stride + out_w],
+            &mut v_band[r * stride_v..r * stride_v + out_w * 2],
+            out_w,
+            64.0,
+            960.0,
+        );
+    }
+}
+
+/// Unpack one row of 10-bit little-endian samples (`0..=1023`) into centered float (`v - 512.0`)
+/// and pad the right edge up to macroblock width (`dst.len() >= w`).
+#[inline]
+fn unpack_u16le_centered(src: &[u8], dst: &mut [f32], w: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let v_512 = vdupq_n_f32(512.0);
+        let v_max = vdupq_n_u16(1023);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let u16_8 = vminq_u16(vreinterpretq_u16_u8(vld1q_u8(sp.add(x * 2))), v_max);
+            let f0 = vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_8))), v_512);
+            let f1 = vsubq_f32(vcvtq_f32_u32(vmovl_high_u16(u16_8)), v_512);
+            vst1q_f32(dp.add(x), f0);
+            vst1q_f32(dp.add(x + 4), f1);
+            x += 8;
+        }
+        while x < w {
+            let v = u16::from_le_bytes([src[x * 2], src[x * 2 + 1]]).min(1023);
+            dst[x] = v as f32 - 512.0;
+            x += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for x in 0..w {
+            let v = u16::from_le_bytes([src[x * 2], src[x * 2 + 1]]).min(1023);
+            dst[x] = v as f32 - 512.0;
+        }
+    }
+    if w > 0 && w < dst.len() {
+        let last = dst[w - 1];
+        for slot in &mut dst[w..] {
+            *slot = last;
+        }
+    }
+}
+
+#[inline]
+fn normalize_linear_rgb_row(
+    rgb: &[u16],
+    src_w: usize,
+    src_h: usize,
+    row_y: usize,
+    half_size: bool,
+    color: &FrameColorParams,
+    out_rgb: &mut [[f32; 3]],
+) {
+    let bl = color.black;
+    let sc = color.scale;
+    if half_size {
+        let y0 = (row_y * 2).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let r0 = &rgb[y0 * src_w * 3..(y0 + 1) * src_w * 3];
+        let r1 = &rgb[y1 * src_w * 3..(y1 + 1) * src_w * 3];
+        let half_w = out_rgb.len().min(src_w / 2);
+        for (hx, slot) in out_rgb[..half_w].iter_mut().enumerate() {
+            let x0 = hx * 2;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let i0 = x0 * 3;
+            let i1 = x1 * 3;
+            let mut px = [0.0f32; 3];
+            for c in 0..3 {
+                let avg = 0.25
+                    * (r0[i0 + c] as f32
+                        + r0[i1 + c] as f32
+                        + r1[i0 + c] as f32
+                        + r1[i1 + c] as f32);
+                px[c] = ((avg - bl[c]) * sc[c]).clamp(0.0, 1.0);
+            }
+            *slot = px;
+        }
+    } else {
+        let y = row_y.min(src_h - 1);
+        let row = &rgb[y * src_w * 3..(y + 1) * src_w * 3];
+        let w = out_rgb.len().min(src_w);
+        for (x, slot) in out_rgb[..w].iter_mut().enumerate() {
+            let i = x * 3;
+            *slot = [
+                ((row[i] as f32 - bl[0]) * sc[0]).clamp(0.0, 1.0),
+                ((row[i + 1] as f32 - bl[1]) * sc[1]).clamp(0.0, 1.0),
+                ((row[i + 2] as f32 - bl[2]) * sc[2]).clamp(0.0, 1.0),
+            ];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_any_row(
+    raw: &[u16],
+    linear_raw: bool,
     src_w: usize,
     src_h: usize,
     row_y: usize,
@@ -1517,12 +1938,14 @@ fn demosaic_any_row(
     bayer_rows: &mut [Vec<f32>; 5],
     out_rgb: &mut [[f32; 3]],
 ) {
-    if half_size {
-        demosaic_row_half_size_shaded(bayer, src_w, src_h, row_y, cfa, color, shading, out_rgb);
+    if linear_raw {
+        normalize_linear_rgb_row(raw, src_w, src_h, row_y, half_size, color, out_rgb);
+    } else if half_size {
+        demosaic_row_half_size_shaded(raw, src_w, src_h, row_y, cfa, color, shading, out_rgb);
     } else {
         for (k, row_buf) in bayer_rows.iter_mut().enumerate() {
             normalize_bayer_row_padded_shaded(
-                bayer,
+                raw,
                 src_w,
                 src_h,
                 row_y as isize + k as isize - 2,

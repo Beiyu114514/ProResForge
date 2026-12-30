@@ -1,13 +1,12 @@
-// prf_dng_rs.h —— Rust 条带融合 DNG → Apple ProRes 422 引擎的 C ABI 契约。
+// prf_dng_rs.h —— Rust 条带融合 RAW (CinemaDNG / LinearRaw / .mcraw) + ZIP64 +
+// ProRes 422/4444 + NEON 视频 LUT 引擎的 C ABI 契约。
 //
 // 对应静态库: crates/prf-dng-engine → libprf_dng_engine.a
 // 设计原则:
-//   * 仅在「DNG 序列 zip → ProRes 422 (Proxy/LT/Standard/HQ)」快路径启用；
-//   * 任何不支持的 DNG 变体（非 2x2 Bayer CFA、LinearRaw、基线 JPEG 等）
-//     或非 .cube LUT 均在首帧预检阶段返回 PRF_RS_UNSUPPORTED，由 transcode.cpp
-//     无感回落到既有 LibRaw + FFmpeg 管线（Orientation 按 LibRaw imgdata.image
-//     语义保持传感器原始方向，不拒绝 3/6/8）；
-//   * 不改动 6 个 JNI 入口、27 个 spec 键及 MOV/audio.wav/faststart 封装链路。
+//   * 覆盖 DNG 序列 ZIP64 容器解析（STORE + 纯 Rust RFC 1951 DEFLATE + CRC-32）、
+//     MotionCam `.mcraw` 容器直读、Bayer CFA + LinearRaw DNG 条带融合解码、
+//     Apple Log OETF、`.cube` 3D LUT（RAW 与普通视频）、以及 ProRes 422/4444 编码；
+//   * 零 LibRaw / 零外部 zlib 依赖，不改动 6 个 JNI 入口与 27 个 spec 键。
 #ifndef PRORESFORGE_PRF_DNG_RS_H
 #define PRORESFORGE_PRF_DNG_RS_H
 
@@ -30,6 +29,7 @@ enum PrfRsProresProfile {
     PRF_RS_PRORES_LT       = 1,  // apcs
     PRF_RS_PRORES_STANDARD = 2,  // apcn
     PRF_RS_PRORES_HQ       = 3,  // apch
+    PRF_RS_PRORES_4444     = 4,  // ap4h (4:4:4 无 Alpha)
 };
 
 enum PrfRsDngQuality {
@@ -54,6 +54,13 @@ enum PrfRsPixFmt {
     PRF_RS_PIXFMT_NV12        = 1,  // 8-bit 4:2:0 半平面 (Y, 交错 UV)
     PRF_RS_PIXFMT_YUV420P10LE = 2,  // 10-bit LE 4:2:0 平面 (Y, U, V)
     PRF_RS_PIXFMT_YUV422P10LE = 3,  // 10-bit LE 4:2:2 平面 (Y, U, V)
+    PRF_RS_PIXFMT_YUV444P10LE = 4,  // 10-bit LE 4:4:4 平面 (Y, U, V)
+};
+
+enum PrfRsColorSpace {
+    PRF_RS_CS_BT709  = 0,
+    PRF_RS_CS_BT601  = 1,
+    PRF_RS_CS_BT2020 = 2,
 };
 
 typedef struct PrfRsConfig {
@@ -93,6 +100,16 @@ PrfRsSession *prf_rs_session_create(const PrfRsConfig *cfg,
 void prf_rs_session_destroy(PrfRsSession *sess);
 
 /**
+ * 无会话轻量级 DNG 文件头 + payload 边界探测（供 nativeInfo 使用，不创建线程池、不解压像素）。
+ * 返回 PRF_RS_OK 时填入裁剪后有效原始尺寸 (out_raw_w, out_raw_h)；
+ * 返回 PRF_RS_UNSUPPORTED 表示超出快路径（如 LinearRaw），调用方可回落 LibRaw；
+ * 返回 PRF_RS_INVALID 表示帧截断或损坏。
+ */
+int32_t prf_rs_probe_dng_header(const uint8_t *dng_bytes, size_t dng_len,
+                                uint32_t *out_raw_w, uint32_t *out_raw_h,
+                                char *err_buf, size_t err_cap);
+
+/**
  * 探测首帧 DNG 是否命中 Rust 快路径，并填回输出尺寸、FourCC 与色彩标签。
  * 返回 PRF_RS_OK 表示可走快路径；PRF_RS_UNSUPPORTED 表示回落 LibRaw + FFmpeg。
  */
@@ -127,6 +144,19 @@ int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,
                               uint8_t *dst_v, size_t stride_v,
                               PrfRsFrameMeta *out_meta,
                               char *err_buf, size_t err_cap);
+
+/**
+ * 单帧 DNG → GBRP16LE 平面（含 NEON 3x3 色彩矩阵 + 可选 Apple Log + 可选 .cube 3D LUT），
+ * 供 preview.cpp 缩略图预览与 ProRes 4444 使用，与转码主路径色彩 100% 同源。
+ */
+int32_t prf_rs_decode_dng_gbrp16(PrfRsSession *sess,
+                                 const uint8_t *dng_bytes, size_t dng_len,
+                                 int32_t force_half_size,
+                                 uint8_t *dst_g, size_t stride_g,
+                                 uint8_t *dst_b, size_t stride_b,
+                                 uint8_t *dst_r, size_t stride_r,
+                                 PrfRsFrameMeta *out_meta,
+                                 char *err_buf, size_t err_cap);
 
 /** 返回引擎版本与构建特性标识字符串（静态生命周期）。 */
 const char *prf_rs_version(void);
@@ -212,6 +242,93 @@ int32_t prf_rs_decode_mcraw_gbrp16(PrfRsSession *sess, const PrfRsMcraw *mc,
                                    uint8_t *dst_r, size_t stride_r,
                                    PrfRsFrameMeta *out_meta,
                                    char *err_buf, size_t err_cap);
+
+// ===========================================================================
+// 普通视频（MP4/MOV/MKV/MXF）NEON 原地 .cube 3D LUT 与直接 YUV → ProRes 编码
+// ===========================================================================
+
+typedef struct PrfRsLut PrfRsLut;
+
+/** 创建可复用的并行 NEON .cube 3D LUT 视频会话（命中进程级 LUT 解析缓存）。 */
+PrfRsLut *prf_rs_lut_create(const char *lut_path, float intensity, uint32_t threads,
+                            char *err_buf, size_t err_cap);
+
+/** 销毁由 prf_rs_lut_create 创建的句柄。传 NULL 安全。 */
+void prf_rs_lut_destroy(PrfRsLut *lut);
+
+/**
+ * 原地对 YUV AVFrame 平面施加 .cube 3D LUT + 强度混合（支持 YUV420P / NV12 /
+ * YUV420P10LE / YUV422P10LE / YUV444P10LE；跳过 FFmpeg CPU lut3d 与 YUV↔RGB 往返）。
+ * NV12 时 plane_v 可传 NULL、stride_v 传 0。
+ */
+int32_t prf_rs_lut_apply_yuv(const PrfRsLut *lut,
+                             int32_t pix_fmt,
+                             uint32_t width, uint32_t height,
+                             int32_t color_space, int32_t full_range,
+                             uint8_t *plane_y, size_t stride_y,
+                             uint8_t *plane_u, size_t stride_u,
+                             uint8_t *plane_v, size_t stride_v,
+                             char *err_buf, size_t err_cap);
+
+/**
+ * 将 10-bit 平面 YUV 帧（YUV422P10LE 对应 ProRes 422；YUV444P10LE 对应 ProRes 4444 ap4h）
+ * 直接并行 NEON 编码为 SMPTE RDD 36 icpf 包，供普通视频转 ProRes 替代 prores_ks。
+ */
+int32_t prf_rs_encode_yuv_prores(PrfRsSession *sess,
+                                 int32_t pix_fmt,
+                                 uint32_t width, uint32_t height,
+                                 uint8_t color_primaries, uint8_t color_trc,
+                                 uint8_t color_space,
+                                 const uint8_t *plane_y, size_t stride_y,
+                                 const uint8_t *plane_u, size_t stride_u,
+                                 const uint8_t *plane_v, size_t stride_v,
+                                 const uint8_t **out_ptr, size_t *out_len,
+                                 PrfRsFrameMeta *out_meta,
+                                 char *err_buf, size_t err_cap);
+
+// ===========================================================================
+// 纯 Rust DNG 序列 ZIP64 容器读取器（取代 dngzip.cpp + zlib，线程安全 pread64）
+// ===========================================================================
+
+typedef struct PrfRsDngZip PrfRsDngZip;
+
+typedef struct PrfRsDngZipInfo {
+    uint64_t frame_count;
+    int32_t  has_audio;
+    int32_t  used_fallback;
+} PrfRsDngZipInfo;
+
+/** 检查文件头 4 字节是否为 ZIP 本地头魔数 PK\x03\x04。 */
+int32_t prf_rs_dngzip_is_magic(const uint8_t *magic, size_t len);
+
+/** 打开借用 fd 上的 DNG 序列 ZIP/ZIP64 容器（不接管 close，file_len<=0 时自动探测长度）。 */
+PrfRsDngZip *prf_rs_dngzip_open_fd(int32_t fd, int64_t file_len,
+                                   PrfRsDngZipInfo *out_info,
+                                   char *err_buf, size_t err_cap);
+
+/** 关闭 ZIP 句柄（不关闭底层借用 fd）。传 NULL 安全。 */
+void prf_rs_dngzip_close(PrfRsDngZip *zip);
+
+/** 查询第 frame_idx 帧（自然排序）解压后字节数（含 512 MiB 上限检查）；线程安全。 */
+int32_t prf_rs_dngzip_frame_size(const PrfRsDngZip *zip, size_t frame_idx,
+                                 size_t *out_size,
+                                 char *err_buf, size_t err_cap);
+
+/** 线程安全按帧读取并解压（STORE / 纯 Rust DEFLATE + CRC-32 校验）进调用方复用缓冲。 */
+int32_t prf_rs_dngzip_read_frame_into(const PrfRsDngZip *zip, size_t frame_idx,
+                                      uint8_t *dst, size_t dst_cap,
+                                      size_t *out_len,
+                                      char *err_buf, size_t err_cap);
+
+/** 查询内嵌 audio.wav 解压后字节数。 */
+int32_t prf_rs_dngzip_audio_size(const PrfRsDngZip *zip, size_t *out_size,
+                                 char *err_buf, size_t err_cap);
+
+/** 线程安全读取并解压内嵌 audio.wav 到调用方缓冲。 */
+int32_t prf_rs_dngzip_read_audio_into(const PrfRsDngZip *zip,
+                                      uint8_t *dst, size_t dst_cap,
+                                      size_t *out_len,
+                                      char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

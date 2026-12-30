@@ -1,21 +1,22 @@
-//! SMPTE RDD 36 Apple ProRes 422 (Proxy / LT / Standard / HQ) bitstream encoder.
+//! SMPTE RDD 36 Apple ProRes 422 (Proxy / LT / Standard / HQ) & ProRes 4444 (`ap4h`) encoder.
 //!
 //! Designed for maximum throughput with strip-fused parallelism:
 //! * Zero iterative Trellis search (single-pass fixed profile quantizer + automatic
 //!   overflow safety guard if any slice approaches the 65535-byte `u16` header limit).
 //! * Each 16-row macroblock strip encodes its slices independently into thread-local
 //!   scratch buffers, then a tiny final gather writes the contiguous `icpf` frame.
-//! * Verified bit-for-bit against FFmpeg's `prores` decoder (`apco`/`apcs`/`apcn`/`apch`).
+//! * Verified bit-for-bit against FFmpeg's `prores` decoder (`apco`/`apcs`/`apcn`/`apch`/`ap4h`).
 
 use crate::fdct::fdct_8x8;
 
-/// SMPTE RDD 36 Apple ProRes 422 profiles.
+/// SMPTE RDD 36 Apple ProRes profiles (422 family + 4444 no-alpha).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProresProfile {
     Proxy = 0,
     Lt = 1,
     Standard = 2,
     Hq = 3,
+    Prores4444 = 4,
 }
 
 impl ProresProfile {
@@ -25,8 +26,14 @@ impl ProresProfile {
             1 => Some(Self::Lt),
             2 => Some(Self::Standard),
             3 => Some(Self::Hq),
+            4 => Some(Self::Prores4444),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub fn is_444(self) -> bool {
+        matches!(self, Self::Prores4444)
     }
 
     pub fn fourcc(self) -> [u8; 4] {
@@ -35,16 +42,18 @@ impl ProresProfile {
             Self::Lt => *b"apcs",
             Self::Standard => *b"apcn",
             Self::Hq => *b"apch",
+            Self::Prores4444 => *b"ap4h",
         }
     }
 
     /// Official SMPTE RDD 36 / FFmpeg default quantization matrices (8x8 raster order).
+    /// Note: FFmpeg `prores_ks -profile:v 4` (4444) uses the exact same `QMAT_HQ` matrix.
     pub fn qmats(self) -> (&'static [u8; 64], &'static [u8; 64]) {
         match self {
             Self::Proxy => (&QMAT_PROXY_LUMA, &QMAT_PROXY_CHROMA),
             Self::Lt => (&QMAT_LT, &QMAT_LT),
             Self::Standard => (&QMAT_STANDARD, &QMAT_STANDARD),
-            Self::Hq => (&QMAT_HQ, &QMAT_HQ),
+            Self::Hq | Self::Prores4444 => (&QMAT_HQ, &QMAT_HQ),
         }
     }
 
@@ -54,21 +63,19 @@ impl ProresProfile {
             Self::Proxy => 16,
             Self::Lt => 8,
             Self::Standard => 6,
-            Self::Hq => 4,
+            Self::Hq | Self::Prores4444 => 4,
         }
     }
 
     /// Official SMPTE RDD 36 per-macroblock slice bitrate ceiling matching FFmpeg `prores_ks`
-    /// nominal targets (`Proxy ~23`, `LT ~52`, `Standard ~75`, `HQ ~112` bytes/MB).
-    /// Clean/normal scenes finish in 1 pass at `default_qscale()`; high-ISO grain or sharp
-    /// synthetic detail uses an O(1) L1-cache AC-energy estimator so noisy slices converge in
-    /// 1 pass without bloating file size or triggering extra flash writes / thermal throttling.
+    /// nominal targets (`Proxy ~23`, `LT ~52`, `Standard ~75`, `HQ ~112`, `4444 ~168` bytes/MB).
     pub fn max_bytes_per_mb(self) -> usize {
         match self {
             Self::Proxy => 32,
             Self::Lt => 66,
             Self::Standard => 92,
             Self::Hq => 116,
+            Self::Prores4444 => 176,
         }
     }
 
@@ -80,6 +87,7 @@ impl ProresProfile {
             Self::Lt => 32_000,
             Self::Standard => 54_000,
             Self::Hq => 82_000,
+            Self::Prores4444 => 100_000,
         }
     }
 }
@@ -489,11 +497,11 @@ fn encode_plane_vlc(
     bw.flush();
 }
 
-/// Reusable per-thread scratch space for encoding one 16-row macroblock strip (~64 KiB, fits in L1/L2!).
+/// Reusable per-thread scratch space for encoding one 16-row macroblock strip (~80 KiB, fits in L1/L2!).
 pub struct SliceScratch {
     pub y_blocks: [[i32; 64]; 32], // max 8 MBs * 4 Y blocks
-    pub u_blocks: [[i32; 64]; 16], // max 8 MBs * 2 U blocks
-    pub v_blocks: [[i32; 64]; 16], // max 8 MBs * 2 V blocks
+    pub u_blocks: [[i32; 64]; 32], // max 8 MBs * 2 (4:2:2) or 4 (4:4:4) U blocks
+    pub v_blocks: [[i32; 64]; 32], // max 8 MBs * 2 (4:2:2) or 4 (4:4:4) V blocks
     pub q_blocks: [[i32; 64]; 32],
     pub y_bytes: Vec<u8>,
     pub u_bytes: Vec<u8>,
@@ -504,12 +512,12 @@ impl Default for SliceScratch {
     fn default() -> Self {
         Self {
             y_blocks: [[0; 64]; 32],
-            u_blocks: [[0; 64]; 16],
-            v_blocks: [[0; 64]; 16],
+            u_blocks: [[0; 64]; 32],
+            v_blocks: [[0; 64]; 32],
             q_blocks: [[0; 64]; 32],
             y_bytes: Vec::with_capacity(8192),
-            u_bytes: Vec::with_capacity(4096),
-            v_bytes: Vec::with_capacity(4096),
+            u_bytes: Vec::with_capacity(8192),
+            v_bytes: Vec::with_capacity(8192),
         }
     }
 }
@@ -550,13 +558,14 @@ pub fn encode_slice_from_strip(
 ) -> u16 {
     debug_assert!((1..=8).contains(&mbs));
     let mut fblk = [0.0f32; 64];
+    let is_444 = profile.is_444();
+    let chroma_blocks_per_mb = if is_444 { 4usize } else { 2usize };
 
     // 1. Forward 8x8 DCT for all Y, U, V blocks in this slice (only computed ONCE even if qscale bumps!).
     for m in 0..mbs {
         let px = (mb_x + m) * 16;
-        let cx = (mb_x + m) * 8;
 
-        // 4 luma blocks in 4:2:2 MB order: (0,0), (8,0), (0,8), (8,8).
+        // 4 luma blocks in MB order: (0,0), (8,0), (0,8), (8,8).
         for (sb, &(ox, oy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
             .iter()
             .enumerate()
@@ -569,22 +578,48 @@ pub fn encode_slice_from_strip(
             fdct_8x8(&fblk, &mut scratch.y_blocks[m * 4 + sb]);
         }
 
-        // 2 Cb blocks: (0,0), (0,8).
-        for (sb, &oy) in [0usize, 8].iter().enumerate() {
-            for r in 0..8 {
-                let src = &u_strip[(oy + r) * c_stride + cx..(oy + r) * c_stride + cx + 8];
-                fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+        if is_444 {
+            // 4:4:4: 4 Cb & 4 Cr blocks per MB in (0,0), (8,0), (0,8), (8,8) order.
+            for (sb, &(ox, oy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
+                .iter()
+                .enumerate()
+            {
+                for r in 0..8 {
+                    let src = &u_strip
+                        [(oy + r) * c_stride + (px + ox)..(oy + r) * c_stride + (px + ox + 8)];
+                    fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+                }
+                fdct_8x8(&fblk, &mut scratch.u_blocks[m * 4 + sb]);
             }
-            fdct_8x8(&fblk, &mut scratch.u_blocks[m * 2 + sb]);
-        }
-
-        // 2 Cr blocks: (0,0), (0,8).
-        for (sb, &oy) in [0usize, 8].iter().enumerate() {
-            for r in 0..8 {
-                let src = &v_strip[(oy + r) * c_stride + cx..(oy + r) * c_stride + cx + 8];
-                fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+            for (sb, &(ox, oy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
+                .iter()
+                .enumerate()
+            {
+                for r in 0..8 {
+                    let src = &v_strip
+                        [(oy + r) * c_stride + (px + ox)..(oy + r) * c_stride + (px + ox + 8)];
+                    fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+                }
+                fdct_8x8(&fblk, &mut scratch.v_blocks[m * 4 + sb]);
             }
-            fdct_8x8(&fblk, &mut scratch.v_blocks[m * 2 + sb]);
+        } else {
+            let cx = (mb_x + m) * 8;
+            // 4:2:2: 2 Cb blocks: (0,0), (0,8).
+            for (sb, &oy) in [0usize, 8].iter().enumerate() {
+                for r in 0..8 {
+                    let src = &u_strip[(oy + r) * c_stride + cx..(oy + r) * c_stride + cx + 8];
+                    fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+                }
+                fdct_8x8(&fblk, &mut scratch.u_blocks[m * 2 + sb]);
+            }
+            // 4:2:2: 2 Cr blocks: (0,0), (0,8).
+            for (sb, &oy) in [0usize, 8].iter().enumerate() {
+                for r in 0..8 {
+                    let src = &v_strip[(oy + r) * c_stride + cx..(oy + r) * c_stride + cx + 8];
+                    fblk[r * 8..r * 8 + 8].copy_from_slice(src);
+                }
+                fdct_8x8(&fblk, &mut scratch.v_blocks[m * 2 + sb]);
+            }
         }
     }
 
@@ -625,13 +660,13 @@ pub fn encode_slice_from_strip(
             &mut scratch.y_bytes,
         );
         encode_plane_vlc(
-            &scratch.u_blocks[..mbs * 2],
+            &scratch.u_blocks[..mbs * chroma_blocks_per_mb],
             &mut scratch.q_blocks,
             fq_c,
             &mut scratch.u_bytes,
         );
         encode_plane_vlc(
-            &scratch.v_blocks[..mbs * 2],
+            &scratch.v_blocks[..mbs * chroma_blocks_per_mb],
             &mut scratch.q_blocks,
             fq_c,
             &mut scratch.v_bytes,
@@ -640,7 +675,7 @@ pub fn encode_slice_from_strip(
         let total = 6 + scratch.y_bytes.len() + scratch.u_bytes.len() + scratch.v_bytes.len();
         let fits_budget = total <= slice_budget || (pass >= 1 && total <= (slice_budget * 5) / 4);
         if (fits_budget && total <= u16::MAX as usize) || qscale >= 224 {
-            // Write 6-byte SMPTE RDD 36 slice header (4:2:2 without alpha).
+            // Write 6-byte SMPTE RDD 36 slice header (4:2:2 or 4:4:4 without alpha).
             dst_buf.push(6u8 << 3);
             dst_buf.push(qscale);
             dst_buf.extend_from_slice(&(scratch.y_bytes.len() as u16).to_be_bytes());
@@ -693,13 +728,14 @@ pub fn assemble_icpf_frame(
 
     // ---- 2. Frame header (148 bytes) ----
     let (luma_qmat, chroma_qmat) = profile.qmats();
+    let is_444 = profile.is_444();
     out.extend_from_slice(&148u16.to_be_bytes()); // frame_header_size
     out.push(0); // reserved
-    out.push(0); // bitstream_version = 0 (4:2:2)
+    out.push(if is_444 { 1 } else { 0 }); // bitstream_version: 0 (4:2:2), 1 (4:4:4)
     out.extend_from_slice(b"apl0"); // creator_id for widest NLE compatibility
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
-    out.push(0x80); // chroma_format=2 (4:2:2) << 6 | interlace_mode=0 (progressive)
+    out.push(if is_444 { 0xC0 } else { 0x80 }); // chroma_format: 3 (4:4:4) or 2 (4:2:2) << 6 | progressive
     out.push(0x10); // aspect_ratio_code=1 (1:1 square) << 4 | frame_rate_code=0 (container)
     out.push(color.primaries);
     out.push(color.transfer);

@@ -629,7 +629,7 @@ fn all_four_prores_profiles_and_non_mb_aligned_1080p_and_lut_decode_cleanly() {
 
     let lut_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../sample-luts/golden_hour_17.cube");
-    let lut = CubeLut3D::from_file(lut_path.to_str().unwrap()).unwrap();
+    let lut = CubeLut3D::from_file_cached(lut_path.to_str().unwrap()).unwrap();
 
     for profile in [
         ProresProfile::Proxy,
@@ -837,15 +837,15 @@ fn blown_out_window_10bit_dng_decodes_neutral_white_in_ffmpeg() {
 }
 
 #[test]
-fn unsupported_dng_returns_unsupported_for_libraw_fallback() {
-    // LinearRaw (Photometric=34892) -> must return Unsupported so C++ falls back to LibRaw!
+fn unsupported_dng_returns_unsupported() {
+    // Non-RAW standard RGB TIFF (Photometric=2) -> must return Unsupported!
     let (dng, _) = build_dng(
         vec![
             tag_u32(256, &[64]),
             tag_u32(257, &[64]),
             tag_u16(258, &[16]),
             tag_u16(259, &[1]),
-            tag_u16(262, &[34892]), // LinearRaw
+            tag_u16(262, &[2]), // Photometric = RGB (non-RAW)
         ],
         &[],
     );
@@ -1184,4 +1184,458 @@ fn ffi_decode_dng_yuv_all_four_formats_and_non_mb_aligned_dims() {
     }
 
     unsafe { prf_rs_session_destroy(sess) };
+}
+
+#[test]
+fn prores_4444_ap4h_dng_and_direct_yuv_roundtrip_preserve_444_chroma_in_ffmpeg() {
+    use prf_dng_engine::ffi::{
+        prf_rs_encode_yuv_prores, prf_rs_session_create, prf_rs_session_destroy, PrfRsConfig,
+        PrfRsFrameMeta,
+    };
+
+    // 1. DNG -> ProRes 4444 (ap4h) with Apple Log + .cube LUT + non-MB-aligned height (192x108)!
+    let (w, h) = (192usize, 108usize);
+    let mut bayer = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let v = (((x * 13 + y * 7) % 1000) as f32 / 1000.0) * 0.7 + 0.1;
+            bayer[y * w + x] = (v * 65535.0) as u16;
+        }
+    }
+    let dng = make_synthetic_uncompressed_dng(w, h, &bayer);
+    let lut_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sample-luts/golden_hour_17.cube");
+    let lut = CubeLut3D::from_file_cached(lut_path.to_str().unwrap()).unwrap();
+
+    let mut sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Prores4444,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::Camera,
+        dng_map: DngMap::AppleLog,
+        lut: Some(lut),
+        lut_intensity: 0.75,
+        threads: 4,
+        apply_lens_shading: true,
+    })
+    .unwrap();
+    let (pkt, meta) = sess.encode_dng(&dng).expect("encode ProRes 4444");
+    assert_eq!(&meta.fourcc, b"ap4h");
+    let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+    let mov_path = std::env::temp_dir().join(format!("prf_4444_dng_{}.mov", std::process::id()));
+    std::fs::write(&mov_path, &mov).unwrap();
+
+    // Verify ffprobe recognizes FourCC ap4h, profile 4444, native 4:4:4 pix_fmt yuv444p12le,
+    // and bitstream BT.2020nc color tags inside the decoded frame!
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,codec_tag_string,profile,pix_fmt,width,height:frame=color_space,color_primaries",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&mov_path)
+        .output()
+        .expect("ffprobe failed");
+    assert!(probe.status.success());
+    let probe_txt = String::from_utf8_lossy(&probe.stdout);
+    assert!(probe_txt.contains("codec_name=prores"), "{probe_txt}");
+    assert!(probe_txt.contains("codec_tag_string=ap4h"), "{probe_txt}");
+    assert!(probe_txt.contains("profile=4444"), "{probe_txt}");
+    assert!(probe_txt.contains("pix_fmt=yuv444p12le"), "{probe_txt}");
+    assert!(probe_txt.contains("color_space=bt2020nc"), "{probe_txt}");
+    assert!(probe_txt.contains("color_primaries=bt2020"), "{probe_txt}");
+    let _ = std::fs::remove_file(&mov_path);
+
+    // 2. Direct YUV444P10LE -> prf_rs_encode_yuv_prores -> FFmpeg decode with 1-px chroma detail!
+    let (w2, h2) = (128usize, 80usize);
+    let stride = w2 * 2 + 16;
+    let mut y_in = vec![0u8; h2 * stride];
+    let mut u_in = vec![0u8; h2 * stride];
+    let mut v_in = vec![0u8; h2 * stride];
+    let mut y_ref = vec![0u16; w2 * h2];
+    let mut u_ref = vec![0u16; w2 * h2];
+    let mut v_ref = vec![0u16; w2 * h2];
+    for r in 0..h2 {
+        for x in 0..w2 {
+            let yv = (120 + (x * 5 + r * 3) % 700) as u16;
+            // Sharp 2-pixel alternating color stripes (tests true 4:4:4 chroma retention)
+            let uv = if ((x / 2) & 1) == 0 { 260u16 } else { 764u16 };
+            let vv = if ((x / 2) & 1) == 0 { 740u16 } else { 284u16 };
+            y_ref[r * w2 + x] = yv;
+            u_ref[r * w2 + x] = uv;
+            v_ref[r * w2 + x] = vv;
+            y_in[r * stride + x * 2..r * stride + x * 2 + 2].copy_from_slice(&yv.to_le_bytes());
+            u_in[r * stride + x * 2..r * stride + x * 2 + 2].copy_from_slice(&uv.to_le_bytes());
+            v_in[r * stride + x * 2..r * stride + x * 2 + 2].copy_from_slice(&vv.to_le_bytes());
+        }
+    }
+
+    let mut err = [0 as std::os::raw::c_char; 256];
+    let cfg = PrfRsConfig {
+        out_w: w2 as u32,
+        out_h: h2 as u32,
+        prores_profile: 4, // PRF_RS_PRORES_4444
+        dng_quality: 1,
+        dng_color: 0,
+        dng_map: 0,
+        lut_path: std::ptr::null(),
+        lut_intensity: 0.0,
+        threads: 2,
+        disable_lens_shading: 0,
+    };
+    let rs_sess = unsafe { prf_rs_session_create(&cfg, err.as_mut_ptr(), err.len()) };
+    assert!(!rs_sess.is_null(), "4444 session create failed");
+
+    let mut out_ptr: *const u8 = std::ptr::null();
+    let mut out_len: usize = 0;
+    let mut fmeta = unsafe { std::mem::zeroed::<PrfRsFrameMeta>() };
+    let rc = unsafe {
+        prf_rs_encode_yuv_prores(
+            rs_sess,
+            4, // PRF_RS_PIXFMT_YUV444P10LE
+            w2 as u32,
+            h2 as u32,
+            1,
+            1,
+            1,
+            y_in.as_ptr(),
+            stride,
+            u_in.as_ptr(),
+            stride,
+            v_in.as_ptr(),
+            stride,
+            &mut out_ptr,
+            &mut out_len,
+            &mut fmeta,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(rc, 0, "prf_rs_encode_yuv_prores 4444 failed");
+    assert_eq!(&fmeta.fourcc, b"ap4h");
+    let pkt444 = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    let mov444 = wrap_mov(&[pkt444], w2 as u32, h2 as u32, b"ap4h");
+    unsafe { prf_rs_session_destroy(rs_sess) };
+
+    let m2_path = std::env::temp_dir().join(format!("prf_4444_yuv_{}.mov", std::process::id()));
+    std::fs::write(&m2_path, &mov444).unwrap();
+    let dec = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            m2_path.to_str().unwrap(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv444p10le",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg decode 4444");
+    let _ = std::fs::remove_file(&m2_path);
+    assert!(dec.status.success());
+    let expected_bytes = w2 * h2 * 2 * 3;
+    assert_eq!(dec.stdout.len(), expected_bytes);
+
+    let plane_samples = |offset: usize| -> Vec<u16> {
+        dec.stdout[offset..offset + w2 * h2 * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    };
+    let y_dec = plane_samples(0);
+    let u_dec = plane_samples(w2 * h2 * 2);
+    let v_dec = plane_samples(w2 * h2 * 4);
+    let psnr10 = |a: &[u16], b: &[u16]| -> f64 {
+        let mse = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                let d = x as f64 - y as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / (a.len() as f64);
+        if mse < 1e-12 {
+            99.0
+        } else {
+            10.0 * (1023.0 * 1023.0 / mse).log10()
+        }
+    };
+    let py = psnr10(&y_ref, &y_dec);
+    let pu = psnr10(&u_ref, &u_dec);
+    let pv = psnr10(&v_ref, &v_dec);
+    assert!(
+        py > 48.0 && pu > 45.0 && pv > 45.0,
+        "ProRes 4444 PSNR too low: Y={py:.2} U={pu:.2} V={pv:.2}"
+    );
+}
+
+#[test]
+fn ffi_video_lut_apply_yuv_matches_ffmpeg_lut3d_within_high_psnr() {
+    use prf_dng_engine::ffi::{prf_rs_lut_apply_yuv, prf_rs_lut_create, prf_rs_lut_destroy};
+    use std::ffi::CString;
+
+    let lut_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sample-luts/golden_hour_17.cube");
+    let lut_c = CString::new(lut_path.to_str().unwrap()).unwrap();
+    let mut err = [0 as std::os::raw::c_char; 256];
+    let h_lut = unsafe { prf_rs_lut_create(lut_c.as_ptr(), 1.0, 2, err.as_mut_ptr(), err.len()) };
+    assert!(!h_lut.is_null(), "prf_rs_lut_create failed");
+
+    let (w, h) = (128usize, 80usize);
+    let sy = w * 2;
+    let sc = w;
+    let mut y_in = vec![0u8; h * sy];
+    let mut u_in = vec![0u8; h * sc];
+    let mut v_in = vec![0u8; h * sc];
+    for r in 0..h {
+        for x in 0..w {
+            let yv = (128 + ((x * 5 + r * 4) % 700)) as u16;
+            y_in[r * sy + x * 2..r * sy + x * 2 + 2].copy_from_slice(&yv.to_le_bytes());
+        }
+        for cx in 0..(w / 2) {
+            let uv = (320 + ((cx * 6 + r * 3) % 380)) as u16;
+            let vv = (340 + ((cx * 5 + r * 4) % 360)) as u16;
+            u_in[r * sc + cx * 2..r * sc + cx * 2 + 2].copy_from_slice(&uv.to_le_bytes());
+            v_in[r * sc + cx * 2..r * sc + cx * 2 + 2].copy_from_slice(&vv.to_le_bytes());
+        }
+    }
+
+    // Reference: FFmpeg lut3d on identical YUV422P10LE BT.709 frame
+    let raw_in_path = std::env::temp_dir().join(format!("prf_vlut_in_{}.yuv", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&raw_in_path).unwrap();
+        f.write_all(&y_in).unwrap();
+        f.write_all(&u_in).unwrap();
+        f.write_all(&v_in).unwrap();
+    }
+    let vf = format!(
+        "scale=in_color_matrix=bt709:out_color_matrix=bt709,format=gbrp16le,lut3d=file={}:interp=tetrahedral,scale=in_color_matrix=bt709:out_color_matrix=bt709,format=yuv422p10le",
+        lut_path.to_str().unwrap()
+    );
+    let ff = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-s",
+            &format!("{w}x{h}"),
+            "-i",
+            raw_in_path.to_str().unwrap(),
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg lut3d ref");
+    let _ = std::fs::remove_file(&raw_in_path);
+    assert!(
+        ff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ff.stderr)
+    );
+    let ref_y: Vec<u16> = ff.stdout[..w * h * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+
+    // Rust in-place NEON YUV LUT on the same buffer
+    let rc = unsafe {
+        prf_rs_lut_apply_yuv(
+            h_lut,
+            3, // YUV422P10LE
+            w as u32,
+            h as u32,
+            0, // BT709
+            0, // limited
+            y_in.as_mut_ptr(),
+            sy,
+            u_in.as_mut_ptr(),
+            sc,
+            v_in.as_mut_ptr(),
+            sc,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(rc, 0, "prf_rs_lut_apply_yuv failed");
+    unsafe { prf_rs_lut_destroy(h_lut) };
+
+    let got_y: Vec<u16> = y_in
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let mse = ref_y
+        .iter()
+        .zip(got_y.iter())
+        .map(|(&a, &b)| {
+            let d = a as f64 - b as f64;
+            d * d
+        })
+        .sum::<f64>()
+        / (ref_y.len() as f64);
+    let psnr = if mse < 1e-12 {
+        99.0
+    } else {
+        10.0 * (1023.0 * 1023.0 / mse).log10()
+    };
+    assert!(
+        psnr > 48.0,
+        "Rust video LUT vs FFmpeg lut3d PSNR too low: {psnr:.2} dB"
+    );
+}
+
+#[test]
+fn linear_raw_3ch_dng_decodes_cleanly_in_real_ffmpeg_prores_hq_and_4444() {
+    let (w, h) = (128usize, 96usize);
+    let bl = 64u16;
+    let wl = 65535u16;
+    // Neutral 18% gray patch (top half) + bright neutral white patch (bottom half)
+    let mut raw16 = Vec::with_capacity(w * h * 3 * 2);
+    for y in 0..h {
+        let val: u16 = if y < h / 2 {
+            (bl as f64 + 0.18 * (wl - bl) as f64).round() as u16
+        } else {
+            wl
+        };
+        for _ in 0..w {
+            raw16.extend_from_slice(&val.to_le_bytes());
+            raw16.extend_from_slice(&val.to_le_bytes());
+            raw16.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let cm1_bytes: Vec<u8> = [
+        32406i32, -15372, -4986, -9689, 18758, 415, 557, -2040, 10570,
+    ]
+    .iter()
+    .flat_map(|&n| [n.to_le_bytes(), 10000i32.to_le_bytes()].concat())
+    .collect();
+    let make_entries = |base: u32| -> Vec<TiffEntrySpec> {
+        vec![
+            tag_u32(254, &[0]),
+            tag_u32(256, &[w as u32]),
+            tag_u32(257, &[h as u32]),
+            tag_u16(258, &[16, 16, 16]),
+            tag_u16(259, &[1]),
+            tag_u16(262, &[34892]), // Photometric = LinearRaw
+            tag_u32(273, &[base]),
+            tag_u16(277, &[3]), // SamplesPerPixel = 3
+            tag_u32(278, &[h as u32]),
+            tag_u32(279, &[raw16.len() as u32]),
+            tag_u32(50714, &[bl as u32, bl as u32, bl as u32]),
+            tag_u32(50717, &[wl as u32]),
+            TiffEntrySpec {
+                tag: 50721,
+                typ: 10,
+                count: 9,
+                bytes: cm1_bytes.clone(),
+            },
+            tag_rationals(50728, &[(1000, 1000), (1000, 1000), (1000, 1000)]),
+            tag_u16(50778, &[21]),
+        ]
+    };
+    let (_, payload_off) = build_dng(make_entries(0), &[]);
+    let (dng, actual_off) = build_dng(make_entries(payload_off as u32), &raw16);
+    assert_eq!(payload_off, actual_off);
+
+    for &prof in &[ProresProfile::Hq, ProresProfile::Prores4444] {
+        let mut sess = StripFusedSession::new(PipelineConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: prof,
+            dng_quality: DngQuality::Balanced,
+            dng_color: DngColorMode::Camera,
+            dng_map: DngMap::AppleLog,
+            lut: None,
+            lut_intensity: 0.0,
+            threads: 2,
+            apply_lens_shading: false,
+        })
+        .unwrap();
+        let (pkt, meta) = sess.encode_dng(&dng).expect("encode LinearRaw ProRes");
+        let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+        let (dec_y, dec_u, dec_v, cw) = if prof.is_444() {
+            let p = std::env::temp_dir().join(format!("prf_linraw444_{}.mov", std::process::id()));
+            std::fs::write(&p, &mov).unwrap();
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,pix_fmt",
+                    "-of",
+                    "default=nw=1:nk=1",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .expect("ffprobe");
+            assert!(probe.status.success());
+            let lines: Vec<String> = String::from_utf8_lossy(&probe.stdout)
+                .lines()
+                .map(|s| s.trim().to_owned())
+                .collect();
+            assert_eq!(lines, vec!["prores", "128", "96", "yuv444p12le"]);
+            let dec = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    p.to_str().unwrap(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv444p10le",
+                    "-",
+                ])
+                .output()
+                .expect("ffmpeg decode 4444");
+            let _ = std::fs::remove_file(&p);
+            assert!(dec.status.success());
+            let plane = |off: usize| -> Vec<u16> {
+                dec.stdout[off..off + w * h * 2]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect()
+            };
+            (plane(0), plane(w * h * 2), plane(w * h * 4), w)
+        } else {
+            let (dy, du, dv) = decode_mov_with_ffmpeg(&mov, w, h);
+            (dy, du, dv, w / 2)
+        };
+
+        let cx = if prof.is_444() { 64 } else { 32 };
+        // Top half = 18% gray in Apple Log -> P = 0.488269 -> Y10 = 64 + 876*0.488269 = 492, U=512, V=512
+        let my = dec_y[24 * w + 64] as i32;
+        let mu = dec_u[24 * cw + cx] as i32;
+        let mv = dec_v[24 * cw + cx] as i32;
+        assert!(
+            (my - 492).abs() <= 4 && (mu - 512).abs() <= 2 && (mv - 512).abs() <= 2,
+            "LinearRaw {prof:?} 18% gray Apple Log mismatch: Y={my} U={mu} V={mv}"
+        );
+        // Bottom half = 1.0 white in Apple Log -> P = 0.694553 -> Y10 = 64 + 876*0.694553 = 672, U=512, V=512
+        let hy = dec_y[72 * w + 64] as i32;
+        let hu = dec_u[72 * cw + cx] as i32;
+        let hv = dec_v[72 * cw + cx] as i32;
+        assert!(
+            (hy - 672).abs() <= 4 && (hu - 512).abs() <= 2 && (hv - 512).abs() <= 2,
+            "LinearRaw {prof:?} white Apple Log mismatch: Y={hy} U={hu} V={hv}"
+        );
+    }
 }

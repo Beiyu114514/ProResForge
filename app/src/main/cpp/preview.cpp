@@ -11,8 +11,8 @@
 //   * n6.1 mjpegenc.c 只支持 8 位(YUVJ420P/YUVJ422P/YUVJ444P + 非 full-range 变体),
 //     统一编码成 yuvj420p
 //   * 质量控制见 jpeg_q_from_quality 注释(6.1 里唯一可靠的控制点是 qmin/qmax)
-//   * DNG 序列 zip(MotionCam,契约 §10.5):输入是 PK\x03\x04 时 atUs 被当作「帧号」,
-//     走 dngzip/LibRaw 单帧解码,不进 avformat;JNI 签名不变(§2 是契约)
+//   * DNG 序列 zip / .mcraw(契约 §10.5):输入是 PK\x03\x04 或 "MOTION "\x03 时 atUs 被当作「帧号」,
+//     走 Rust NEON 单帧解码(含 Bayer CFA + LinearRaw + 融合 .cube LUT),不进 avformat;JNI 签名不变(§2)
 
 #include "preview.h"
 
@@ -123,6 +123,50 @@ void buffersrc_args(char *dst, size_t n, const AVFrame *f, const AVRational &tb)
                   tb.num, tb.den, sar.num, sar.den);
 }
 
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+// 创建单帧预览用 Rust NEON 会话：当用户启用 .cube 3D LUT 时直接在 Rust NEON
+// 内融合执行（与转码主路径同源、零色差、免去单线程 FFmpeg CPU lut3d）；
+// 若遇到非 .cube（如 .3dl）或特殊 LUT 则自动退回无 LUT 会话，交由 FFmpeg lut3d 兜底。
+PrfRsSession *create_preview_rust_session(int dng_quality, int dng_color,
+                                          int clean_dng_map, bool disable_lens_shading,
+                                          bool use_lut, const char *lut_path, double intensity,
+                                          bool &sess_has_lut,
+                                          char *err_buf, size_t err_cap)
+{
+    sess_has_lut = false;
+    PrfRsConfig rcfg{};
+    rcfg.out_w = 0;
+    rcfg.out_h = 0;
+    rcfg.prores_profile = PRF_RS_PRORES_HQ;
+    rcfg.dng_quality = dng_quality;
+    rcfg.dng_color = dng_color;
+    rcfg.dng_map = (clean_dng_map == (int)DngMap::APPLE_LOG)
+                       ? PRF_RS_DNGMAP_APPLE_LOG
+                       : PRF_RS_DNGMAP_NONE;
+    rcfg.threads = 0;
+    rcfg.disable_lens_shading = disable_lens_shading ? 1 : 0;
+
+    if (use_lut && lut_path && lut_path[0]) {
+        rcfg.lut_path = lut_path;
+        rcfg.lut_intensity = (float)intensity;
+        if (err_buf && err_cap > 0) err_buf[0] = '\0';
+        PrfRsSession *s = prf_rs_session_create(&rcfg, err_buf, err_cap);
+        if (s) {
+            sess_has_lut = true;
+            return s;
+        }
+        av_log(nullptr, AV_LOG_INFO,
+               "preview: Rust LUT 跳过(%s),交由 FFmpeg lut3d 兜底\n",
+               (err_buf && err_buf[0]) ? err_buf : "unsupported");
+    }
+
+    rcfg.lut_path = nullptr;
+    rcfg.lut_intensity = 0.0f;
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    return prf_rs_session_create(&rcfg, err_buf, err_cap);
+}
+#endif
+
 } // namespace
 
 std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
@@ -179,11 +223,21 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
 #endif
     }
 
+    double intensity = lut_intensity;
+    if (intensity < 0.0) intensity = 0.0;
+    if (intensity > 1.0) intensity = 1.0;
+    const bool use_lut = graded && lut_path && lut_path[0] && intensity > 0.0;
+    bool rust_applied_lut = false;
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    const bool disable_lens_shading = (dng_map & 0x100) != 0;
+#endif
+    const int clean_dng_map = ((dng_map & 0xFF) == (int)DngMap::APPLE_LOG)
+                                  ? (int)DngMap::APPLE_LOG
+                                  : (int)DngMap::NONE;
+
     DngZip dngzip;   // 只有 zip_src 时有效
     if (mcraw_src) {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-        const bool disable_lens_shading = (dng_map & 0x100) != 0;
-        const int dng_map_mode = dng_map & 0xFF;
         const int kPreviewBackscan = 8;
         if (dng_quality < (int)DngQuality::FAST || dng_quality > (int)DngQuality::FINE) {
             dng_quality = (int)DngQuality::FAST;
@@ -191,9 +245,6 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         if (dng_color < (int)DngColorMode::CAMERA || dng_color > (int)DngColorMode::D65) {
             dng_color = (int)DngColorMode::CAMERA;
         }
-        const int clean_dng_map = (dng_map_mode == (int)DngMap::APPLE_LOG)
-                                      ? (int)DngMap::APPLE_LOG
-                                      : (int)DngMap::NONE;
 
         struct McrawPreviewGuard {
             PrfRsMcraw *mc = nullptr;
@@ -213,20 +264,10 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
             goto cleanup;
         }
 
-        PrfRsConfig rcfg{};
-        rcfg.out_w = 0;
-        rcfg.out_h = 0;
-        rcfg.prores_profile = PRF_RS_PRORES_HQ;
-        rcfg.dng_quality = dng_quality;
-        rcfg.dng_color = dng_color;
-        rcfg.dng_map = (clean_dng_map == (int)DngMap::APPLE_LOG)
-                           ? PRF_RS_DNGMAP_APPLE_LOG
-                           : PRF_RS_DNGMAP_NONE;
-        rcfg.lut_path = nullptr;
-        rcfg.lut_intensity = 0.0f;
-        rcfg.threads = 0;
-        rcfg.disable_lens_shading = disable_lens_shading ? 1 : 0;
-        mg.sess = prf_rs_session_create(&rcfg, merr, sizeof(merr));
+        bool sess_has_lut = false;
+        mg.sess = create_preview_rust_session(
+            dng_quality, dng_color, clean_dng_map, disable_lens_shading,
+            use_lut, lut_path, intensity, sess_has_lut, merr, sizeof(merr));
         if (!mg.sess) {
             av_log(nullptr, AV_LOG_WARNING, "preview: mcraw session 创建失败:%s\n",
                    merr[0] ? merr : "init failed");
@@ -288,6 +329,7 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
             h = (int)dmeta.out_h;
             idx = i;
             got = true;
+            rust_applied_lut = sess_has_lut;
             break;
         }
         if (!got) {
@@ -298,8 +340,8 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         cand->sample_aspect_ratio = (AVRational){ 1, 1 };
         blob.clear();
         blob.shrink_to_fit();
-        av_log(nullptr, AV_LOG_INFO, "preview: mcraw 帧 %zu/%zu 预览成功(%dx%d)\n",
-               idx + 1, nframes, w, h);
+        av_log(nullptr, AV_LOG_INFO, "preview: mcraw 帧 %zu/%zu Rust NEON 预览成功(%dx%d, lut=%d)\n",
+               idx + 1, nframes, w, h, rust_applied_lut ? 1 : 0);
         goto zip_ready;
 #else
         goto cleanup;
@@ -307,35 +349,24 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
     }
 
     if (zip_src) {
-        // 只解目标帧:解压 → LibRaw(快速档,半尺寸 demosaic 足够做预览)。
-        // 复用 cand 之后的所有流程(尺寸/LUT/缩放/mjpeg),零分支重复。
-        // 失败要打日志(真机反馈「无法解析」时无迹可寻);目标帧解不动时
-        // 从目标帧向后最多 8 帧找第一张能解的 —— 首帧被截断/半帧的 zip 也要有预览。
-        // R10-6:必须封顶。批次 6 之前预览不做半尺寸降采样,每一帧都是全幅
-        // read_frame + LibRaw;无上限时目标帧坏掉会把整包(几百帧)扫一遍,
-        // 预览跑在 Dispatchers.IO 上,取消协程也进不了 JNI 内部。
-        // 探测路径(native-lib.cpp 的 am 探测)同样最多 8 帧,这里对齐。
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        // 只解目标帧:全链路走 Rust ZIP64 + Rust NEON 引擎(支持 Bayer CFA 与 LinearRaw，
+        // 与转码主路径同源色彩 / Apple Log / 缓存 .cube LUT)；目标帧坏掉时向后最多扫 8 帧。
         const int kPreviewBackscan = 8;
-        // N-7:预览按 JNI 传入的 dngq/dngcolor/dngmap 解,与转码 spec 一致;
-        // 不再写死 FAST/CAMERA(否则预览画面和成品画质/白平衡对不上)。
-        // 档位越界退回默认,防 JNI 侧传错。
         if (dng_quality < (int)DngQuality::FAST || dng_quality > (int)DngQuality::FINE) {
             dng_quality = (int)DngQuality::FAST;
         }
         if (dng_color < (int)DngColorMode::CAMERA || dng_color > (int)DngColorMode::D65) {
             dng_color = (int)DngColorMode::CAMERA;
         }
-        dng_map &= 0xFF;
-        if (dng_map != (int)DngMap::APPLE_LOG) dng_map = (int)DngMap::NONE;
-        const DngQuality dq = (DngQuality)dng_quality;
-        const DngColorMode dcm = (DngColorMode)dng_color;
         std::string err;
         if (dngzip.open(fd, length, err) != 0) {
             av_log(nullptr, AV_LOG_WARNING, "preview: zip open 失败:%s\n", err.c_str());
             goto cleanup;
         }
         if (dngzip.frame_count() == 0) {
-            av_log(nullptr, AV_LOG_WARNING, "preview: zip 里没有 .dng 帧,无预览\n");
+            av_log(nullptr, AV_LOG_WARNING, "preview: zip 里没有 .dng 帧(%s),无预览\n",
+                   err.empty() ? "empty" : err.c_str());
             goto cleanup;                     // 非 DNG zip / 空 zip → 空(不可解析)
         }
         size_t idx = (size_t)(at_us < 0 ? 0 : at_us);
@@ -343,6 +374,25 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         std::vector<uint8_t> buf;
         cand = av_frame_alloc();
         if (!cand) goto cleanup;
+
+        struct DngPreviewRsGuard {
+            PrfRsSession *sess = nullptr;
+            ~DngPreviewRsGuard() {
+                if (sess) prf_rs_session_destroy(sess);
+            }
+        } dng_rs;
+        bool dng_rs_has_lut = false;
+        char rerr[256] = {0};
+        dng_rs.sess = create_preview_rust_session(
+            dng_quality, dng_color, clean_dng_map, false /* disable_lens_shading */,
+            use_lut, lut_path, intensity, dng_rs_has_lut, rerr, sizeof(rerr));
+        if (!dng_rs.sess) {
+            av_log(nullptr, AV_LOG_ERROR,
+                   "preview: zip Rust session 创建失败:%s\n",
+                   rerr[0] ? rerr : "init failed");
+            goto cleanup;
+        }
+
         int w = 0, h = 0;
         bool got = false;
         for (size_t i = idx; i < dngzip.frame_count() && i - idx < (size_t)kPreviewBackscan; i++) {
@@ -352,18 +402,43 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
                        derr.c_str());
                 continue;
             }
-            // N-7:预览按 JNI 传入的 dngq/dngcolor/dngmap 解,和转码 spec 一致;
-            // N-08:want_half_size=true —— 预览只要「看得见的图」,半尺寸避免 4K 全幅压力。
-            // 阶段 1 零拷贝:直接解包进 cand(gbrp16le),applelog 在解包循环内查
-            // 128 KiB 预计算表烘焙,消除临时 rgb vector + memcpy + lutrgb 节点。
-            if (dng_decode_to_gbrp16_frame(buf.data(), buf.size(), dq, dcm, cand, w, h, derr,
-                                           nullptr, nullptr, (DngMap)dng_map, true) != 0) {
-                av_log(nullptr, AV_LOG_WARNING, "preview: 第 %zu 帧解码:%s\n", i + 1,
-                       derr.c_str());
+            PrfRsFrameMeta pmeta{};
+            rerr[0] = '\0';
+            const int32_t prc = prf_rs_probe_dng(
+                dng_rs.sess, buf.data(), buf.size(), &pmeta, rerr, sizeof(rerr));
+            if (prc != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING,
+                       "preview: zip 第 %zu 帧 Rust 探测失败(rc=%d: %s)\n",
+                       i + 1, prc, rerr[0] ? rerr : "unsupported/invalid");
                 continue;
             }
+            const int pw = (int)(pmeta.raw_w / 2 > 2 ? pmeta.raw_w / 2 : 2);
+            const int ph = (int)(pmeta.raw_h / 2 > 2 ? pmeta.raw_h / 2 : 2);
+            av_frame_unref(cand);
+            cand->format = AV_PIX_FMT_GBRP16LE;
+            cand->width = pw;
+            cand->height = ph;
+            if (av_frame_get_buffer(cand, 32) < 0) goto cleanup;
+
+            PrfRsFrameMeta dmeta{};
+            rerr[0] = '\0';
+            const int32_t drc = prf_rs_decode_dng_gbrp16(
+                dng_rs.sess, buf.data(), buf.size(), 1 /* force_half_size */,
+                cand->data[0], (size_t)cand->linesize[0],
+                cand->data[1], (size_t)cand->linesize[1],
+                cand->data[2], (size_t)cand->linesize[2],
+                &dmeta, rerr, sizeof(rerr));
+            if (drc != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING,
+                       "preview: zip 第 %zu 帧 Rust 解码失败(rc=%d: %s)\n",
+                       i + 1, drc, rerr[0] ? rerr : "decode failed");
+                continue;
+            }
+            w = (int)dmeta.out_w;
+            h = (int)dmeta.out_h;
             idx = i;
             got = true;
+            rust_applied_lut = dng_rs_has_lut;
             break;
         }
         if (!got) {
@@ -374,9 +449,14 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
         cand->sample_aspect_ratio = (AVRational){ 1, 1 };
         buf.clear();
         buf.shrink_to_fit();
-        av_log(nullptr, AV_LOG_INFO, "preview: zip 帧 %zu/%zu 预览成功(%dx%d)\n", idx + 1,
-               dngzip.frame_count(), w, h);
+        av_log(nullptr, AV_LOG_INFO, "preview: zip 帧 %zu/%zu Rust NEON 预览成功(%dx%d, lut=%d)\n",
+               idx + 1, dngzip.frame_count(), w, h, rust_applied_lut ? 1 : 0);
         goto zip_ready;
+#else
+        av_log(nullptr, AV_LOG_ERROR,
+               "preview: DNG ZIP 需要 Rust 引擎(当前构包未启用 PRF_HAS_RUST_DNG_ENGINE)\n");
+        goto cleanup;
+#endif
     }
 
     if (fd_io_open_input(fd, length, &ic, &ioctx, &in_pb, &in_buf) < 0)
@@ -536,11 +616,6 @@ zip_ready:
         if (dw < 2) dw = 2;
         if (dh < 2) dh = 2;
 
-        double intensity = lut_intensity;
-        if (intensity < 0.0) intensity = 0.0;
-        if (intensity > 1.0) intensity = 1.0;
-        const bool use_lut = graded && lut_path && lut_path[0] && intensity > 0.0;
-
         // ------------------------- 拼接 filtergraph 描述串 -------------------------
         // [in]/[out] 连到下面手动创建的 buffersrc("in")/buffersink("out");
         // buffer 的参数由 avfilter_graph_create_filter 传入,不进描述串
@@ -550,14 +625,36 @@ zip_ready:
         // 先做几何旋转(与转码 rotate=auto 同序:rotate → scale → LUT)
         pf_append_rotation(descr, rot_deg);
 
-        // 阶段 1:applelog 曲线已在 dng_decode_to_gbrp16_frame 解包时查表烘进
-        // gbrp16le,这里不再插入 lutrgb;有 LUT 时 applelog 保留 16-bit gbrp16le
-        // 与转码管线同精度。注意 JFIF JPEG(yuvj420p)无 BT.2020 矩阵标签,Android
-        // BitmapFactory 固定按 BT.601 full-range 解码,故预览缩放绝不写
-        // out_color_matrix=bt2020nc,避免编码/解码矩阵错配引起预览色偏。
-        const bool is_applelog = zip_src && dng_map == (int)DngMap::APPLE_LOG;
+        // 普通视频（MP4/MOV/MKV/MXF）启用 .cube 3D LUT 时优先走 Rust NEON
+        // 原地 YUV LUT（复用全局 LUT 缓存 + 在缩放到预览尺寸后并行执行，跳过 4K CPU lut3d）。
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        struct PreviewRsLutGuard {
+            PrfRsLut *lut = nullptr;
+            ~PreviewRsLutGuard() {
+                if (lut) prf_rs_lut_destroy(lut);
+            }
+        } video_rs_lut;
+        if (!zip_src && !mcraw_src && use_lut && !rust_applied_lut) {
+            char lerr[256] = {0};
+            video_rs_lut.lut = prf_rs_lut_create(lut_path, (float)intensity, 0, lerr, sizeof(lerr));
+            if (video_rs_lut.lut) {
+                rust_applied_lut = true;
+            } else {
+                av_log(nullptr, AV_LOG_INFO,
+                       "preview: 普通视频 Rust LUT 跳过(%s),回落 FFmpeg lut3d\n",
+                       lerr[0] ? lerr : "unsupported");
+            }
+        }
+#endif
 
-        if (use_lut) {
+        // 阶段 1:applelog 曲线与 .cube 3D LUT 在 Rust NEON 解码阶段已直接烘焙进
+        // gbrp16le（rust_applied_lut=true 时跳过 FFmpeg CPU lut3d，与转码主路径
+        // 100% 同源无色差）；仅非 .cube LUT 或 LibRaw 回落时进 lut3d。
+        // 注意 JFIF JPEG(yuvj420p)无 BT.2020 矩阵标签,Android BitmapFactory 固定按
+        // BT.601 full-range 解码,故预览缩放绝不写 out_color_matrix=bt2020nc。
+        const bool is_applelog = (zip_src || mcraw_src) && clean_dng_map == (int)DngMap::APPLE_LOG;
+
+        if (use_lut && !rust_applied_lut) {
             pf_append_lut3d(descr, lut_path, intensity, is_applelog ? nullptr : "gbrp", false);
         }
 
@@ -613,6 +710,29 @@ zip_ready:
         filt = av_frame_alloc();
         if (!filt) goto cleanup;
         if (av_buffersink_get_frame(fsink, filt) < 0) goto cleanup;
+
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        if (video_rs_lut.lut) {
+            if (av_frame_make_writable(filt) < 0) goto cleanup;
+            char lerr[256] = {0};
+            if (prf_rs_lut_apply_yuv(
+                    video_rs_lut.lut, PRF_RS_PIXFMT_YUV420P,
+                    (uint32_t)filt->width, (uint32_t)filt->height,
+                    PRF_RS_CS_BT601, 1 /* full_range YUVJ420P */,
+                    filt->data[0], (size_t)filt->linesize[0],
+                    filt->data[1], (size_t)filt->linesize[1],
+                    filt->data[2], (size_t)filt->linesize[2],
+                    lerr, sizeof(lerr)) != PRF_RS_OK) {
+                av_log(nullptr, AV_LOG_WARNING,
+                       "preview: 普通视频 Rust NEON LUT 失败:%s\n",
+                       lerr[0] ? lerr : "apply failed");
+                goto cleanup;
+            }
+            av_log(nullptr, AV_LOG_INFO,
+                   "preview: 普通视频 Rust NEON LUT 预览成功(%dx%d)\n",
+                   filt->width, filt->height);
+        }
+#endif
     }
 
     // ------------------------- mjpeg 编码 -------------------------

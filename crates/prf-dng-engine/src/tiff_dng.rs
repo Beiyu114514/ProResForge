@@ -23,6 +23,7 @@ const TAG_STRIP_OFFSETS: u16 = 273;
 const TAG_SAMPLES_PER_PIXEL: u16 = 277;
 const TAG_ROWS_PER_STRIP: u16 = 278;
 const TAG_STRIP_BYTE_COUNTS: u16 = 279;
+const TAG_PLANAR_CONFIGURATION: u16 = 284;
 const TAG_TILE_WIDTH: u16 = 322;
 const TAG_TILE_LENGTH: u16 = 323;
 const TAG_TILE_OFFSETS: u16 = 324;
@@ -91,6 +92,15 @@ impl CfaPattern {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawPhotometric {
+    /// Standard 2x2 Bayer Color Filter Array (`PhotometricInterpretation = 32803`, `SamplesPerPixel = 1`).
+    BayerCfa,
+    /// Demosaiced linear RGB or monochrome RAW (`PhotometricInterpretation = 34892`,
+    /// `SamplesPerPixel = 3` or `1`, e.g. Apple ProRAW / Samsung Expert RAW / Pixel DNG).
+    LinearRaw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DngCompression {
     Uncompressed,
     LosslessJpeg,
@@ -114,6 +124,8 @@ pub enum DataLayout {
 #[derive(Debug, Clone)]
 pub struct DngMetadata {
     pub little_endian: bool,
+    pub photometric: RawPhotometric,
+    pub samples_per_pixel: u16,
     /// Full stored raw raster width/height before ActiveArea / DefaultCrop.
     pub raw_w: u32,
     pub raw_h: u32,
@@ -125,11 +137,12 @@ pub struct DngMetadata {
     pub bits_per_sample: u16,
     pub compression: DngCompression,
     pub layout: DataLayout,
-    /// CFA pattern at origin of the FULL raw raster (before crop).
+    /// CFA pattern at origin of the FULL raw raster (before crop; dummy for LinearRaw).
     pub raw_cfa: CfaPattern,
-    /// CFA pattern at origin of the CROPPED image.
+    /// CFA pattern at origin of the CROPPED image (dummy for LinearRaw).
     pub crop_cfa: CfaPattern,
-    /// 2x2 black level aligned to `crop_cfa` positions `(0,0),(1,0),(0,1),(1,1)`.
+    /// For Bayer CFA: 2x2 black level aligned to `crop_cfa` positions `(0,0),(1,0),(0,1),(1,1)`.
+    /// For LinearRaw: per-channel black level `[R, G, B, 0.0]`.
     pub black_level: [f32; 4],
     pub white_level: f32,
     pub linearization_table: Option<Vec<u16>>,
@@ -145,6 +158,13 @@ pub struct DngMetadata {
     pub as_shot_white_xy: Option<[f64; 2]>,
     /// Optional 2D per-channel optical lens shading correction map (populated by `.mcraw`).
     pub lens_shading: Option<crate::color::LensShadingMap>,
+}
+
+impl DngMetadata {
+    #[inline]
+    pub fn is_linear_raw(&self) -> bool {
+        self.photometric == RawPhotometric::LinearRaw
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -357,16 +377,16 @@ fn read_matrix9(r: Reader<'_>, entries: &[IfdEntry], tag: u16) -> Result<Option<
     }
 }
 
-/// Parse a CinemaDNG file buffer into [`DngMetadata`].
+/// Parse a CinemaDNG / LinearRaw DNG file buffer into [`DngMetadata`].
 ///
-/// Returns `EngineError::Unsupported` for valid DNG variants outside our fast path
-/// (e.g. LinearRaw, baseline JPEG compression=8, non-2x2 CFA) so C++ can transparently
-/// fall back to LibRaw.
+/// Supports both Bayer CFA (`Photometric = 32803`) and demosaiced LinearRaw
+/// (`Photometric = 34892`, 3-channel RGB or 1-channel mono — e.g. Apple ProRAW,
+/// Samsung Pro / Expert RAW Lossless JPEG) with Uncompressed (`Compression = 1`) or
+/// Lossless JPEG (`Compression = 7`). Returns `EngineError::Unsupported` for unsupported
+/// compressions such as DNG 1.7 JPEG XL (`Compression = 52546`) or baseline lossy JPEG.
 ///
-/// Orientation handling: ProResForge's LibRaw pipeline (`dngzip.cpp`) reads
-/// `LibRaw::imgdata.image` directly without `dcraw_make_mem_image()`, so output pixels
-/// always remain in unrotated sensor orientation regardless of TIFF `Orientation`
-/// (verified pixel-for-pixel against LibRaw 0.21.4 for Orientation 1/3/6/8).
+/// Orientation handling: output pixels always remain in unrotated sensor orientation
+/// regardless of TIFF `Orientation` (matching ProResForge's CinemaDNG contract).
 pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     if data.len() < 8 {
         return Err(EngineError::invalid("DNG buffer smaller than 8 bytes"));
@@ -410,37 +430,39 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         }
     }
 
-    // Pick full-resolution CFA IFD: Photometric == 32803 and largest area (prefer NewSubfileType == 0).
-    let mut best_idx: Option<usize> = None;
+    // Pick full-resolution RAW IFD: Photometric == 32803 (Bayer CFA) or 34892 (LinearRaw),
+    // preferring primary full-resolution subfile (NewSubfileType bit 0 == 0) and largest area.
+    let mut best_idx: Option<(usize, RawPhotometric)> = None;
     let mut best_score: (u8, u64) = (0, 0);
     for (idx, entries) in candidates.iter().enumerate() {
         let photo = read_u32_first(r, entries, TAG_PHOTOMETRIC)?.unwrap_or(0);
-        if photo != 32803 {
-            continue;
-        }
+        let kind = match photo {
+            32803 => RawPhotometric::BayerCfa,
+            34892 => RawPhotometric::LinearRaw,
+            _ => continue,
+        };
         let subfile = read_u32_first(r, entries, TAG_NEW_SUBFILE_TYPE)?.unwrap_or(0);
         let w = read_u32_first(r, entries, TAG_IMAGE_WIDTH)?.unwrap_or(0) as u64;
         let h = read_u32_first(r, entries, TAG_IMAGE_LENGTH)?.unwrap_or(0) as u64;
         let is_primary = if (subfile & 1) == 0 { 1 } else { 0 };
         let score = (is_primary, w * h);
         if best_idx.is_none() || score > best_score {
-            best_idx = Some(idx);
+            best_idx = Some((idx, kind));
             best_score = score;
         }
     }
 
-    let raw_ifd = match best_idx {
-        Some(i) => &candidates[i],
+    let (raw_ifd, photometric) = match best_idx {
+        Some((i, kind)) => (&candidates[i], kind),
         None => {
             return Err(EngineError::unsupported(
-                "No Bayer CFA (Photometric=32803) IFD found (e.g. LinearRaw)",
+                "No Bayer CFA (32803) or LinearRaw (34892) IFD found",
             ))
         }
     };
 
     // Note: Do NOT reject TIFF Orientation != 1 (Android/MotionCam sensors commonly tag
-    // Orientation=6/3/8). ProResForge's LibRaw path reads `imgdata.image` directly without
-    // rotating pixels, so keeping raw sensor orientation matches LibRaw 100% pixel-for-pixel.
+    // Orientation=6/3/8). Keeping unrotated sensor orientation preserves exact frame dimensions.
     let raw_w = read_u32_first(r, raw_ifd, TAG_IMAGE_WIDTH)?
         .ok_or_else(|| EngineError::invalid("Missing ImageWidth"))?;
     let raw_h = read_u32_first(r, raw_ifd, TAG_IMAGE_LENGTH)?
@@ -451,18 +473,45 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         )));
     }
 
-    let spp = read_u32_first(r, raw_ifd, TAG_SAMPLES_PER_PIXEL)?.unwrap_or(1);
-    if spp != 1 {
-        return Err(EngineError::unsupported(format!(
-            "SamplesPerPixel={spp} unsupported on Bayer fast path"
-        )));
+    let spp = read_u32_first(r, raw_ifd, TAG_SAMPLES_PER_PIXEL)?.unwrap_or(1) as u16;
+    match photometric {
+        RawPhotometric::BayerCfa => {
+            if spp != 1 {
+                return Err(EngineError::unsupported(format!(
+                    "SamplesPerPixel={spp} unsupported for Bayer CFA"
+                )));
+            }
+        }
+        RawPhotometric::LinearRaw => {
+            if spp != 3 && spp != 1 {
+                return Err(EngineError::unsupported(format!(
+                    "LinearRaw SamplesPerPixel={spp} unsupported (only 3-channel RGB or 1-channel mono)"
+                )));
+            }
+            let planar = read_u32_first(r, raw_ifd, TAG_PLANAR_CONFIGURATION)?.unwrap_or(1);
+            if planar != 1 {
+                return Err(EngineError::unsupported(format!(
+                    "LinearRaw PlanarConfiguration={planar} unsupported (only chunky=1)"
+                )));
+            }
+        }
     }
 
-    let bps = read_u32_first(r, raw_ifd, TAG_BITS_PER_SAMPLE)?
-        .ok_or_else(|| EngineError::invalid("Missing BitsPerSample"))? as u16;
+    let bps_e = find_tag(raw_ifd, TAG_BITS_PER_SAMPLE)
+        .ok_or_else(|| EngineError::invalid("Missing BitsPerSample"))?;
+    let bps_vec = read_u32_vec(r, bps_e)?;
+    if bps_vec.is_empty() {
+        return Err(EngineError::invalid("Empty BitsPerSample"));
+    }
+    let bps = bps_vec[0] as u16;
     if !(8..=16).contains(&bps) {
         return Err(EngineError::unsupported(format!(
             "BitsPerSample={bps} unsupported"
+        )));
+    }
+    if bps_vec.iter().any(|&b| b as u16 != bps) {
+        return Err(EngineError::unsupported(format!(
+            "Non-uniform BitsPerSample {bps_vec:?} unsupported"
         )));
     }
 
@@ -477,34 +526,39 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         }
     };
 
-    // CFA pattern (2x2 only).
-    if let Some(dim_e) = find_tag(raw_ifd, TAG_CFA_REPEAT_DIM) {
-        let dims = read_u32_vec(r, dim_e)?;
-        if dims.len() != 2 || dims[0] != 2 || dims[1] != 2 {
+    // CFA pattern (required for Bayer CFA 2x2; unused for LinearRaw).
+    let raw_cfa = if photometric == RawPhotometric::BayerCfa {
+        if let Some(dim_e) = find_tag(raw_ifd, TAG_CFA_REPEAT_DIM) {
+            let dims = read_u32_vec(r, dim_e)?;
+            if dims.len() != 2 || dims[0] != 2 || dims[1] != 2 {
+                return Err(EngineError::unsupported(format!(
+                    "Non-2x2 CFARepeatPatternDim: {dims:?}"
+                )));
+            }
+        }
+        let cfa_e = find_tag(raw_ifd, TAG_CFA_PATTERN)
+            .ok_or_else(|| EngineError::unsupported("Missing CFAPattern"))?;
+        if cfa_e.count != 4 {
             return Err(EngineError::unsupported(format!(
-                "Non-2x2 CFARepeatPatternDim: {dims:?}"
+                "CFAPattern count={} != 4",
+                cfa_e.count
             )));
         }
-    }
-    let cfa_e = find_tag(raw_ifd, TAG_CFA_PATTERN)
-        .ok_or_else(|| EngineError::unsupported("Missing CFAPattern"))?;
-    if cfa_e.count != 4 {
-        return Err(EngineError::unsupported(format!(
-            "CFAPattern count={} != 4",
-            cfa_e.count
-        )));
-    }
-    let cfa_bytes = r
-        .data
-        .get(cfa_e.val_off..cfa_e.val_off + 4)
-        .ok_or_else(|| EngineError::invalid("Truncated CFAPattern"))?;
-    let raw_cfa = CfaPattern([cfa_bytes[0], cfa_bytes[1], cfa_bytes[2], cfa_bytes[3]]);
-    if !raw_cfa.is_valid_bayer() {
-        return Err(EngineError::unsupported(format!(
-            "Non-RGB 2x2 Bayer pattern {:?}",
-            raw_cfa.0
-        )));
-    }
+        let cfa_bytes = r
+            .data
+            .get(cfa_e.val_off..cfa_e.val_off + 4)
+            .ok_or_else(|| EngineError::invalid("Truncated CFAPattern"))?;
+        let cfa = CfaPattern([cfa_bytes[0], cfa_bytes[1], cfa_bytes[2], cfa_bytes[3]]);
+        if !cfa.is_valid_bayer() {
+            return Err(EngineError::unsupported(format!(
+                "Non-RGB 2x2 Bayer pattern {:?}",
+                cfa.0
+            )));
+        }
+        cfa
+    } else {
+        CfaPattern::RGGB
+    };
 
     // Strips or Tiles layout.
     let layout = if let (Some(toff_e), Some(tcnt_e)) = (
@@ -583,44 +637,74 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         None
     };
 
-    // BlackLevel (1 or 2x2 values, shifted to crop_x/crop_y relative to active_x/active_y).
-    // Check raw_ifd first, then IFD0 fallback for non-standard DNG writers.
+    // BlackLevel:
+    // * Bayer CFA: 1 or 2x2 values aligned to crop_cfa positions.
+    // * LinearRaw: 1 value (broadcast), 3 per-channel values [R, G, B], or multi-cell
+    //   BlackLevelRepeatDim * SamplesPerPixel (e.g. Samsung S24U/S25U 2x2x3 = 12 values).
     let mut black_level = [0.0f32; 4];
     if let Some(bl_e) =
         find_tag(raw_ifd, TAG_BLACK_LEVEL).or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL))
     {
         let vals = read_f64_vec(r, bl_e)?;
-        let (rep_r, rep_c) = if let Some(dim_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL_REPEAT_DIM)
-            .or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL_REPEAT_DIM))
-        {
-            let d = read_u32_vec(r, dim_e)?;
-            if d.len() == 2 && d[0] >= 1 && d[1] >= 1 {
-                (d[0] as usize, d[1] as usize)
+        if photometric == RawPhotometric::LinearRaw {
+            if spp == 1 {
+                if !vals.is_empty() {
+                    let avg = (vals.iter().sum::<f64>() / vals.len() as f64) as f32;
+                    black_level = [avg, avg, avg, 0.0];
+                }
+            } else if vals.len() >= 3 && vals.len() % 3 == 0 {
+                let cells = (vals.len() / 3) as f64;
+                let mut sums = [0.0f64; 3];
+                for chunk in vals.chunks_exact(3) {
+                    sums[0] += chunk[0];
+                    sums[1] += chunk[1];
+                    sums[2] += chunk[2];
+                }
+                black_level = [
+                    (sums[0] / cells) as f32,
+                    (sums[1] / cells) as f32,
+                    (sums[2] / cells) as f32,
+                    0.0,
+                ];
+            } else if vals.len() >= 3 {
+                black_level = [vals[0] as f32, vals[1] as f32, vals[2] as f32, 0.0];
+            } else if !vals.is_empty() {
+                let b = vals[0] as f32;
+                black_level = [b, b, b, 0.0];
+            }
+        } else {
+            let (rep_r, rep_c) = if let Some(dim_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL_REPEAT_DIM)
+                .or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL_REPEAT_DIM))
+            {
+                let d = read_u32_vec(r, dim_e)?;
+                if d.len() == 2 && d[0] >= 1 && d[1] >= 1 {
+                    (d[0] as usize, d[1] as usize)
+                } else {
+                    (1, 1)
+                }
+            } else if vals.len() == 4 {
+                (2, 2)
             } else {
                 (1, 1)
-            }
-        } else if vals.len() == 4 {
-            (2, 2)
-        } else {
-            (1, 1)
-        };
-        if rep_r == 1 && rep_c == 1 && !vals.is_empty() {
-            black_level = [vals[0] as f32; 4];
-        } else if rep_r == 2 && rep_c == 2 && vals.len() >= 4 {
-            // BlackLevelRepeatDim is aligned to ActiveArea origin.
-            let dx = (crop_x.saturating_sub(active_x) & 1) as usize;
-            let dy = (crop_y.saturating_sub(active_y) & 1) as usize;
-            for oy in 0..2 {
-                for ox in 0..2 {
-                    let sy = (oy + dy) & 1;
-                    let sx = (ox + dx) & 1;
-                    black_level[(oy << 1) | ox] = vals[(sy << 1) | sx] as f32;
+            };
+            if rep_r == 1 && rep_c == 1 && !vals.is_empty() {
+                black_level = [vals[0] as f32; 4];
+            } else if rep_r == 2 && rep_c == 2 && vals.len() >= 4 {
+                // BlackLevelRepeatDim is aligned to ActiveArea origin.
+                let dx = (crop_x.saturating_sub(active_x) & 1) as usize;
+                let dy = (crop_y.saturating_sub(active_y) & 1) as usize;
+                for oy in 0..2 {
+                    for ox in 0..2 {
+                        let sy = (oy + dy) & 1;
+                        let sx = (ox + dx) & 1;
+                        black_level[(oy << 1) | ox] = vals[(sy << 1) | sx] as f32;
+                    }
                 }
+            } else if !vals.is_empty() {
+                return Err(EngineError::unsupported(format!(
+                    "BlackLevelRepeatDim {rep_r}x{rep_c} unsupported"
+                )));
             }
-        } else if !vals.is_empty() {
-            return Err(EngineError::unsupported(format!(
-                "BlackLevelRepeatDim {rep_r}x{rep_c} unsupported"
-            )));
         }
     }
 
@@ -690,6 +774,8 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
 
     Ok(DngMetadata {
         little_endian: le,
+        photometric,
+        samples_per_pixel: spp,
         raw_w,
         raw_h,
         crop_x,
@@ -716,4 +802,108 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         as_shot_white_xy,
         lens_shading: None,
     })
+}
+
+/// Validate that every active strip/tile byte range referenced by `meta` lies completely
+/// inside `data` and carries a plausible payload header (e.g. LJpeg SOI `0xFFD8` or full
+/// uncompressed row bytes). Used by header-only probes (`nativeInfo` / `probe`) so truncated
+/// half-frames are rejected immediately without unpacking pixels.
+pub fn validate_dng_payload(data: &[u8], meta: &DngMetadata) -> Result<()> {
+    let raw_w = meta.raw_w as usize;
+    let raw_h = meta.raw_h as usize;
+    match &meta.layout {
+        DataLayout::Strips {
+            rows_per_strip,
+            offsets,
+            byte_counts,
+        } => {
+            let rps = *rows_per_strip as usize;
+            let need_strips = raw_h.div_ceil(rps);
+            if offsets.len() < need_strips || byte_counts.len() < need_strips {
+                return Err(EngineError::invalid(
+                    "DNG strip table has fewer entries than image rows",
+                ));
+            }
+            let spp = meta.samples_per_pixel as usize;
+            let row_bytes = (raw_w * spp * meta.bits_per_sample as usize).div_ceil(8);
+            for s in 0..need_strips {
+                let y0 = s * rps;
+                let sh = rps.min(raw_h - y0);
+                let off = offsets[s] as usize;
+                let cnt = byte_counts[s] as usize;
+                let end = off
+                    .checked_add(cnt)
+                    .ok_or_else(|| EngineError::invalid("Strip offset overflow"))?;
+                let src = data
+                    .get(off..end)
+                    .ok_or_else(|| EngineError::invalid("Strip data truncated / out of bounds"))?;
+                match meta.compression {
+                    DngCompression::Uncompressed => {
+                        let need = sh
+                            .checked_mul(row_bytes)
+                            .ok_or_else(|| EngineError::invalid("Strip size overflow"))?;
+                        if src.len() < need {
+                            return Err(EngineError::invalid("Uncompressed strip truncated"));
+                        }
+                    }
+                    DngCompression::LosslessJpeg => {
+                        if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+                            return Err(EngineError::invalid("LJpeg strip missing SOI (0xFFD8)"));
+                        }
+                    }
+                }
+            }
+        }
+        DataLayout::Tiles {
+            tile_w,
+            tile_h,
+            offsets,
+            byte_counts,
+        } => {
+            let tw = *tile_w as usize;
+            let th = *tile_h as usize;
+            let tiles_x = raw_w.div_ceil(tw);
+            let tiles_y = raw_h.div_ceil(th);
+            let need_tiles = tiles_x
+                .checked_mul(tiles_y)
+                .ok_or_else(|| EngineError::invalid("Tile grid overflow"))?;
+            if offsets.len() < need_tiles || byte_counts.len() < need_tiles {
+                return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
+            }
+            let spp = meta.samples_per_pixel as usize;
+            let tile_row_bytes = (tw * spp * meta.bits_per_sample as usize).div_ceil(8);
+            for ty in 0..tiles_y {
+                let bh = th.min(raw_h - ty * th);
+                for tx in 0..tiles_x {
+                    let tid = ty * tiles_x + tx;
+                    let off = offsets[tid] as usize;
+                    let cnt = byte_counts[tid] as usize;
+                    let end = off
+                        .checked_add(cnt)
+                        .ok_or_else(|| EngineError::invalid("Tile offset overflow"))?;
+                    let src = data.get(off..end).ok_or_else(|| {
+                        EngineError::invalid("Tile data truncated / out of bounds")
+                    })?;
+                    match meta.compression {
+                        DngCompression::Uncompressed => {
+                            let need = bh
+                                .checked_mul(tile_row_bytes)
+                                .ok_or_else(|| EngineError::invalid("Tile size overflow"))?;
+                            if src.len() < need {
+                                return Err(EngineError::invalid("Uncompressed tile truncated"));
+                            }
+                        }
+                        DngCompression::LosslessJpeg => {
+                            if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+                                return Err(EngineError::invalid(
+                                    "LJpeg tile missing SOI (0xFFD8)",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
