@@ -46,9 +46,9 @@ FFmpeg、x264、x265 的二进制。据此,你可以在遵守 GPLv3 的前提下
 源码**(Corresponding Source,含全部构建脚本、版本 pin 表与 provenance 记录),
 方式为以下之一:
 
-1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-v1.1.0-beta.6.zip`,
+1. **随包获取(首选)**:对应源码打包为 `ProResForge-source-v1.2.0-beta.1.zip`,
    与本 APK 在**同一发布条目**中一并分发(即:你下载本 APK 的页面/渠道同时
-   提供该源码包,二者一一对应,均由 tag `v1.1.0-beta.6` 产出);
+   提供该源码包,二者一一对应,均由 tag `v1.2.0-beta.1` 产出);
 2. **书面索取**:上述发布条目未附带源码包时,可自本 NOTICE 随附的发布页面
    载明的联系方式向分发者书面索取,分发者收取不超过物理传输成本的费用提供之。
 
@@ -66,12 +66,14 @@ FFmpeg/x264/x265/libvpx/LibRaw 交叉编译)、`app/src/main/cpp/prebuilt/BUILDI
 LibRaw 内含源自 **dcraw**(Dave Coffin)的代码,按 **CDDL-1.0** 授权;
 LibRaw 上游以 CDDL-1.0/LGPL-2.1 双许可形式再发布。文本见 CDDL-1.0.txt。
 
-## 4. AndroidX / Kotlin 运行时
+## 4. AndroidX / Kotlin 运行时与 MotionCam `.mcraw` 参考规范
 
 androidx.core、androidx.activity、androidx.lifecycle、androidx.documentfile、
 Compose(UI/Graphics/Material3/Foundation)、com.google.android.material、
 kotlinx.coroutines、kotlinx.serialization 均按 **Apache License 2.0** 授权,
 版权各归其作者(版权归 Android Open Source Project / JetBrains s.r.o. 等)。
+此外,内置 Rust `.mcraw` 容器与 RAW 解压实现参考了 MotionCam 官方开源解码器
+`mirsadm/motioncam-decoder`（Copyright 2023-2026 MotionCam, **Apache License 2.0**）。
 文本见 Apache-2.0.txt。
 
 > 注:构建配置此前对 `META-INF/{AL2.0,LGPL2.1}` 的排除只影响依赖 jar 内散落的
