@@ -315,6 +315,7 @@ impl CubeLut3D {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut size: usize = 0;
+        let mut expect: usize = 0;
         let mut domain_min = [0.0f32; 3];
         let mut domain_max = [1.0f32; 3];
         let mut entries: Vec<[f32; 3]> = Vec::new();
@@ -337,6 +338,9 @@ impl CubeLut3D {
                     ))
                 }
                 "LUT_3D_SIZE" => {
+                    if size != 0 {
+                        return Err(EngineError::invalid("Duplicate LUT_3D_SIZE"));
+                    }
                     let n: usize = it
                         .next()
                         .and_then(|s| s.parse().ok())
@@ -344,8 +348,26 @@ impl CubeLut3D {
                     if !(2..=256).contains(&n) {
                         return Err(EngineError::invalid("LUT_3D_SIZE out of range 2..=256"));
                     }
+                    let total = n
+                        .checked_mul(n)
+                        .and_then(|v| v.checked_mul(n))
+                        .ok_or_else(|| EngineError::invalid("LUT_3D_SIZE overflow"))?;
+                    // Every RGB triplet line requires at least 5 bytes ("0 0 0") and all
+                    // preceding rows also need a newline (>= 6 bytes/row). Reject tiny/malicious
+                    // files before reserving memory so a 16-byte "LUT_3D_SIZE 256" header cannot
+                    // induce a ~201 MB allocation.
+                    let min_required_bytes = total.saturating_mul(6).saturating_sub(1);
+                    if text.len() < min_required_bytes {
+                        return Err(EngineError::invalid(format!(
+                            "LUT_3D_SIZE={n} expects {total} rows, input too short ({} bytes)",
+                            text.len()
+                        )));
+                    }
                     size = n;
-                    entries.reserve(n * n * n);
+                    expect = total;
+                    entries
+                        .try_reserve_exact(total)
+                        .map_err(|_| EngineError::nomem("Out of memory allocating 3D LUT"))?;
                 }
                 "DOMAIN_MIN" => {
                     domain_min = parse_3f(&mut it, "DOMAIN_MIN")?;
@@ -365,6 +387,11 @@ impl CubeLut3D {
                         .next()
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| EngineError::invalid(format!("Invalid LUT row: {line}")))?;
+                    if expect > 0 && entries.len() >= expect {
+                        return Err(EngineError::invalid(format!(
+                            "LUT_3D_SIZE={size} has more than {expect} rows"
+                        )));
+                    }
                     entries.push([r, g, b]);
                 }
             }
@@ -372,7 +399,6 @@ impl CubeLut3D {
         if size < 2 {
             return Err(EngineError::invalid("Missing LUT_3D_SIZE"));
         }
-        let expect = size * size * size;
         if entries.len() != expect {
             return Err(EngineError::invalid(format!(
                 "LUT_3D_SIZE={size} expects {expect} rows, found {}",

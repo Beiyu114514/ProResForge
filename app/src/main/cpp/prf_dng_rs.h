@@ -19,7 +19,7 @@ extern "C" {
 
 enum PrfRsStatus {
     PRF_RS_OK          = 0,  // 成功
-    PRF_RS_UNSUPPORTED = 1,  // 超出快路径范围，调用方回落 LibRaw + FFmpeg
+    PRF_RS_UNSUPPORTED = 1,  // 超出当前快路径范围（例如 .3dl LUT 或不支持的压缩格式）
     PRF_RS_INVALID     = 2,  // 输入损坏或参数非法
     PRF_RS_NOMEM       = 3,  // 内存/尺寸上限不足
 };
@@ -35,7 +35,7 @@ enum PrfRsProresProfile {
 enum PrfRsDngQuality {
     PRF_RS_DNGQ_FAST     = 0,  // 2x2 Bayer binning（半尺寸）
     PRF_RS_DNGQ_BALANCED = 1,  // 5x5 Malvar-He-Cutler 解马赛克（全尺寸）
-    PRF_RS_DNGQ_FINE     = 2,  // 5x5 Malvar-He-Cutler 高精度（全尺寸）
+    PRF_RS_DNGQ_FINE     = 2,  // 5x5 方向自适应 Hamilton-Adams + 色差插值（全尺寸精细档）
 };
 
 enum PrfRsDngColor {
@@ -102,7 +102,7 @@ void prf_rs_session_destroy(PrfRsSession *sess);
 /**
  * 无会话轻量级 DNG 文件头 + payload 边界探测（供 nativeInfo 使用，不创建线程池、不解压像素）。
  * 返回 PRF_RS_OK 时填入裁剪后有效原始尺寸 (out_raw_w, out_raw_h)；
- * 返回 PRF_RS_UNSUPPORTED 表示超出快路径（如 LinearRaw），调用方可回落 LibRaw；
+ * 返回 PRF_RS_UNSUPPORTED 表示不支持的 DNG 变体（如 JPEG XL / 非 2x2 CFA）；
  * 返回 PRF_RS_INVALID 表示帧截断或损坏。
  */
 int32_t prf_rs_probe_dng_header(const uint8_t *dng_bytes, size_t dng_len,
@@ -111,7 +111,7 @@ int32_t prf_rs_probe_dng_header(const uint8_t *dng_bytes, size_t dng_len,
 
 /**
  * 探测首帧 DNG 是否命中 Rust 快路径，并填回输出尺寸、FourCC 与色彩标签。
- * 返回 PRF_RS_OK 表示可走快路径；PRF_RS_UNSUPPORTED 表示回落 LibRaw + FFmpeg。
+ * 返回 PRF_RS_OK 表示可走快路径；PRF_RS_UNSUPPORTED 表示回落 GBRP16 + FFmpeg 或不支持。
  */
 int32_t prf_rs_probe_dng(const PrfRsSession *sess,
                          const uint8_t *dng_bytes, size_t dng_len,
@@ -119,7 +119,7 @@ int32_t prf_rs_probe_dng(const PrfRsSession *sess,
                          char *err_buf, size_t err_cap);
 
 /**
- * 条带融合单帧编码：raw DNG 字节 → Apple ProRes 422 icpf 帧包。
+ * 条带融合单帧编码：raw DNG 字节 → Apple ProRes 422/4444 icpf 帧包。
  *
  * 所有权：*out_ptr 指向会话内部复用的输出缓冲，在下次调用 prf_rs_encode_dng 或
  * prf_rs_session_destroy 之前有效，避免每帧堆分配与整包拷贝。
@@ -132,8 +132,8 @@ int32_t prf_rs_encode_dng(PrfRsSession *sess,
 
 /**
  * 条带融合单帧解码直出 YUV：raw DNG 字节 → 调用方 AVFrame 平面缓冲
- * （YUV420P / NV12 / YUV420P10LE / YUV422P10LE），直接喂给 H.265 / H.264 / VP9
- * 硬编或软编，跳过 LibRaw、AVFilterGraph、CPU lut3d 与 libswscale。
+ * （YUV420P / NV12 / YUV420P10LE / YUV422P10LE / YUV444P10LE），直接喂给 H.265 / H.264 / VP9
+ * 硬编或软编，跳过 AVFilterGraph、CPU lut3d 与 libswscale。
  * NV12 模式下 dst_v 可传 NULL、stride_v 可传 0。
  */
 int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,

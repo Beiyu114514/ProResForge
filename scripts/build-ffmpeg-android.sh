@@ -348,7 +348,8 @@ build_abi() {
     # 补丁内容随构建轮次的 ABI(--target 三元组)与构建机架构变化,而源码树多个
     # 轮次共用:标记串把两者都记进去,守卫任一不符就还原重打 —— 否则先跑 x86_64
     # 轮次注入的 --target 会一直留在 ARM64 分支里,污染后续 arm64 构建。
-    local prf_patch_tag="PRORESFORGE_TARGET_PATCH($(uname -m))"
+    local prf_patch_tag
+    prf_patch_tag="PRORESFORGE_TARGET_PATCH($(uname -m))"
     if ! grep -qF "${prf_patch_tag}" "${x265_src}/CMakeLists.txt" \
         || ! grep -qF -- "--target=${triplet}${API_LEVEL}" "${x265_src}/CMakeLists.txt"; then
         git -C "${SRC}/x265" checkout -- source/CMakeLists.txt \

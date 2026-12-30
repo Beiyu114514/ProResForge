@@ -74,7 +74,7 @@ class LutManager(context: Context) {
         }
 
         val header = try {
-            tmp.bufferedReader(Charsets.UTF_8).use { parseHeader(it) }
+            tmp.bufferedReader(Charsets.UTF_8).use { parseAndValidateLut(it, ext, writtenBytes) }
         } catch (e: IOException) {
             tmp.delete()
             return@withContext null
@@ -108,92 +108,6 @@ class LutManager(context: Context) {
     }
 
     // ------------------------------------------------------------------ 内部实现
-
-    private data class Header(val valid: Boolean, val title: String?, val size: Int?)
-
-    /**
-     * 流式解析 LUT 头部:TITLE / LUT_3D_SIZE / SIZE(1D 表或越界 size 立即判非法);
-     * 用数据行数量兜底校验，最多扫描 HEADER_SCAN_LINES 行，且每行限长防超长垃圾行 OOM。
-     */
-    private fun parseHeader(reader: BufferedReader): Header {
-        var title: String? = null
-        var size: Int? = null
-        var dataLines = 0
-        var scanned = 0
-        var isFirstLine = true
-        while (scanned < HEADER_SCAN_LINES) {
-            val raw = readLineCapped(reader, MAX_HEADER_LINE_CHARS) ?: break
-            scanned++
-            val cleaned = if (isFirstLine) {
-                isFirstLine = false
-                raw.trimStart('\uFEFF')
-            } else {
-                raw
-            }
-            val line = cleaned.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            // 按空白切成「键 + 值」:不要用固定偏移(line.drop(11)),否则键名/分隔符
-            // 稍有出入就取到错内容(旧实现假设键长恒为 11)。
-            val key = line.takeWhile { !it.isWhitespace() }.uppercase()
-            val value = line.dropWhile { !it.isWhitespace() }.trim()
-            when (key) {
-                "TITLE" ->
-                    title = value.trim('"', '\'', ' ').ifEmpty { null }
-
-                "LUT_1D_SIZE" ->
-                    // 1D 表没有渲染路径(native 只有 lut3d 一条路),staging 就拒,
-                    // 免得 stage 成功后每个转码/预览必失败。
-                    return Header(valid = false, title = title, size = null)
-
-                "LUT_3D_SIZE", "SIZE" -> {
-                    val parsed = firstInt(value)
-                    if (parsed == null || parsed !in 2..256) {
-                        return Header(valid = false, title = title, size = null)
-                    }
-                    size = parsed
-                }
-
-                else ->
-                    if (isNumericRow(line) && ++dataLines >= MIN_DATA_LINES && size != null) return Header(
-                        valid = true,
-                        title = title,
-                        size = size,
-                    )
-            }
-        }
-        // 走到这里时 size 若非空则必然已满足 2..256；无 size 则至少要有 MIN_DATA_LINES 行数据
-        val valid = size != null || dataLines >= MIN_DATA_LINES
-        return Header(valid = valid, title = title, size = size)
-    }
-
-    /** 读取单行并限制缓冲字符数；兼容 LF / CRLF / 纯 CR 换行，遇到超长行时丢弃行尾防 OOM。 */
-    private fun readLineCapped(reader: BufferedReader, maxChars: Int): String? {
-        val sb = StringBuilder()
-        var sawAny = false
-        while (true) {
-            val ch = reader.read()
-            if (ch < 0) return if (sawAny) sb.toString() else null
-            sawAny = true
-            if (ch == '\n'.code) break
-            if (ch == '\r'.code) {
-                reader.mark(1)
-                if (reader.read() != '\n'.code) reader.reset()
-                break
-            }
-            if (sb.length < maxChars) sb.append(ch.toChar())
-        }
-        return sb.toString()
-    }
-
-    /** 一行是否 LUT 数据行:至少 3 个可解析为实数的分量(RGB 三元组)。 */
-    private fun isNumericRow(line: String): Boolean {
-        val tok = line.split(Regex("\\s+"))
-        if (tok.size < 3) return false
-        return tok.take(3).all { it.toFloatOrNull() != null }
-    }
-
-    private fun firstInt(rest: String): Int? =
-        rest.trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
 
     /** 扩展名小写(不含点);只接受 cube/3dl,其它返回 null。 */
     private fun extensionOf(uri: Uri): String? {
@@ -236,16 +150,190 @@ class LutManager(context: Context) {
         /** 接受的扩展名(缓存路径的扩展名也由此决定)。 */
         private val EXT_ORDER = listOf("cube", "3dl")
 
-        /** 头部最多扫这么多行,够覆盖 TITLE / SIZE / 数据行校验,又不会被垃圾文件拖住。 */
-        private const val HEADER_SCAN_LINES = 4096
-
-        /** 头部单行字符上限,防单行超大垃圾文件占内存。 */
-        private const val MAX_HEADER_LINE_CHARS = 4096
-
-        /** 没有 SIZE 行时,至少要有这么多「三个浮点」数据行才算合法 LUT。 */
-        private const val MIN_DATA_LINES = 8
-
         /** LUT 文件体积上限(16 MiB):超过即判非法。 */
         private const val MAX_BYTES = 16L * 1024L * 1024L
     }
 }
+
+internal data class LutHeader(val valid: Boolean, val title: String?, val size: Int?)
+
+private const val LUT_MAX_LINE_CHARS = 8192
+private const val LUT_MAX_SCAN_LINES = 3_000_000
+private val WHITESPACE_RE = Regex("\\s+")
+
+/**
+ * 流式校验 3D LUT（.cube / .3dl）完整数据行数与头部合法性（O(1) 内存，零 Android 依赖）。
+ *
+ * 与 native 解析语义对齐：
+ * - `.cube`: 必须包含唯一合法 `LUT_3D_SIZE`（2..256），拒绝 `LUT_1D_SIZE` 与非数据垃圾行，
+ *   数据行数必须精确等于 `size^3`（并在发现文件字节数不可能容纳 `size^3` 行时立即早退）。
+ * - `.3dl`: 拒绝 `LUT_1D_SIZE`；支持可选 Autodesk 网格首行（2..256 个单调非降整数）或
+ *   `LUT_3D_SIZE`/`SIZE`，校验所有数据行为合法 RGB 三元组且总数匹配 `size^3`（无网格头时须
+ *   为合法完全立方 `N^3`, `N in 2..256`）。
+ */
+internal fun parseAndValidateLut(
+    reader: BufferedReader,
+    ext: String,
+    fileBytes: Long = -1L,
+): LutHeader {
+    val isCube = ext.equals("cube", ignoreCase = true)
+    var title: String? = null
+    var size: Int? = null
+    var expectedRows: Long = -1L
+    var dataLines: Long = 0L
+    var scanned = 0
+    var isFirstLine = true
+    var firstTripletWasMonotonicInts = false
+
+    while (scanned < LUT_MAX_SCAN_LINES) {
+        val raw = readLutLineCapped(reader, LUT_MAX_LINE_CHARS) ?: break
+        scanned++
+        val cleaned = if (isFirstLine) {
+            isFirstLine = false
+            raw.trimStart('\uFEFF')
+        } else {
+            raw
+        }
+        val line = cleaned.trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+
+        val firstSpace = line.indexOfFirst { it.isWhitespace() }
+        val key = (if (firstSpace < 0) line else line.substring(0, firstSpace)).uppercase()
+        val value = if (firstSpace < 0) "" else line.substring(firstSpace).trim()
+
+        when (key) {
+            "TITLE" -> {
+                title = value.trim('"', '\'', ' ').ifEmpty { null }
+            }
+
+            "LUT_1D_SIZE" -> {
+                return LutHeader(valid = false, title = title, size = null)
+            }
+
+            "LUT_3D_SIZE", "SIZE" -> {
+                if (size != null) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+                val parsed = parseFirstLutInt(value)
+                if (parsed == null || parsed !in 2..256) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+                val exp = parsed.toLong() * parsed.toLong() * parsed.toLong()
+                // 每行至少 "0 0 0" (5B) + 前置换行 (6B/行)，极小文件直接拒收
+                if (fileBytes >= 0L && fileBytes < exp * 6L - 1L) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+                size = parsed
+                expectedRows = exp
+            }
+
+            "DOMAIN_MIN", "DOMAIN_MAX" -> {
+                if (!isExactFiniteTriplet(value)) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+            }
+
+            else -> {
+                val tokens = line.split(WHITESPACE_RE)
+                if (!isCube && size == null && dataLines == 0L && tokens.size != 3) {
+                    // Autodesk .3dl 首行网格映射表（N 个单调非降整数，N in 2..256）
+                    val meshN = parse3dlMeshLine(tokens)
+                    if (meshN != null) {
+                        val exp = meshN.toLong() * meshN.toLong() * meshN.toLong()
+                        if (fileBytes >= 0L && fileBytes < exp * 6L - 1L) {
+                            return LutHeader(valid = false, title = title, size = null)
+                        }
+                        size = meshN
+                        expectedRows = exp
+                        continue
+                    }
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+                if (!isExactFiniteTripletTokens(tokens)) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+                if (!isCube && dataLines == 0L && size == null && parse3dlMeshLine(tokens) != null) {
+                    firstTripletWasMonotonicInts = true
+                }
+                dataLines++
+                if (expectedRows > 0L && dataLines > expectedRows) {
+                    return LutHeader(valid = false, title = title, size = null)
+                }
+            }
+        }
+    }
+
+    if (isCube) {
+        val valid = size != null && dataLines == expectedRows
+        return LutHeader(valid = valid, title = title, size = if (valid) size else null)
+    }
+
+    // .3dl 终检
+    if (size != null) {
+        val valid = dataLines == expectedRows
+        return LutHeader(valid = valid, title = title, size = if (valid) size else null)
+    }
+    // 处理 3 点网格首行恰好 3 个 token（3^3 + 1 = 28 行）的情形
+    if (firstTripletWasMonotonicInts && dataLines == 28L) {
+        return LutHeader(valid = true, title = title, size = 3)
+    }
+    val inferredSize = exactCubeRootInRange(dataLines, 2, 256)
+    return LutHeader(valid = inferredSize != null, title = title, size = inferredSize)
+}
+
+/** 读取单行并限制缓冲字符数；兼容 LF / CRLF / 纯 CR 换行，遇到超长行时丢弃行尾防 OOM。 */
+private fun readLutLineCapped(reader: BufferedReader, maxChars: Int): String? {
+    val sb = StringBuilder()
+    var sawAny = false
+    while (true) {
+        val ch = reader.read()
+        if (ch < 0) return if (sawAny) sb.toString() else null
+        sawAny = true
+        if (ch == '\n'.code) break
+        if (ch == '\r'.code) {
+            reader.mark(1)
+            if (reader.read() != '\n'.code) reader.reset()
+            break
+        }
+        if (sb.length < maxChars) sb.append(ch.toChar())
+    }
+    return sb.toString()
+}
+
+private fun isExactFiniteTriplet(text: String): Boolean {
+    if (text.isEmpty()) return false
+    return isExactFiniteTripletTokens(text.split(WHITESPACE_RE))
+}
+
+private fun isExactFiniteTripletTokens(tokens: List<String>): Boolean {
+    if (tokens.size != 3) return false
+    for (t in tokens) {
+        val v = t.toFloatOrNull() ?: return false
+        if (!v.isFinite()) return false
+    }
+    return true
+}
+
+private fun parse3dlMeshLine(tokens: List<String>): Int? {
+    if (tokens.size !in 2..256) return null
+    var prev = Int.MIN_VALUE
+    for (t in tokens) {
+        val v = t.toIntOrNull() ?: return null
+        if (v < 0 || v < prev) return null
+        prev = v
+    }
+    return tokens.size
+}
+
+private fun exactCubeRootInRange(count: Long, minN: Int, maxN: Int): Int? {
+    if (count < minN.toLong() * minN * minN) return null
+    for (n in minN..maxN) {
+        val cube = n.toLong() * n.toLong() * n.toLong()
+        if (cube == count) return n
+        if (cube > count) return null
+    }
+    return null
+}
+
+private fun parseFirstLutInt(rest: String): Int? =
+    rest.trim().split(WHITESPACE_RE).firstOrNull()?.toIntOrNull()

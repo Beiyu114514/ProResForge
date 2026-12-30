@@ -39,6 +39,7 @@
     <string name="audio_copy">Copy stream</string>
     <string name="audio_aac">Re-encode AAC</string>
     <string name="audio_drop">Drop audio</string>
+    <string name="audio_vp9_hint">WebM only supports copying Opus/Vorbis audio; choose Drop audio or use MP4/MOV for other audio tracks</string>
 
     <!-- Labels for model.kt enum labelRes; container names and numbers stay as-is -->
     <string name="fmt_h264">MP4 · H.264</string>

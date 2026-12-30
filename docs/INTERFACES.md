@@ -109,15 +109,15 @@ Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
 | `scale` | str | `lanczos`(默认) / `bicubic` / `fast_bilinear` |
 | `rotate` | str | `auto`(按显示矩阵,ProRes 常见) / `0` / `90` / `180` / `270` |
 | `cspace`,`cprim`,`ctrc` | str | 可空输出色彩标签,如 `bt709`(记入流 metadata,不转换) |
-| `audio` | str | `copy`(容器兼容则直接拷贝,必要时 bsf) / `aac`(重采样 48k stereo) / `drop` |
+| `audio` | str | `copy`(容器兼容则直接拷贝,必要时 bsf;MP4/MOV 不兼容时降级 AAC;WebM 不兼容且非 Opus/Vorbis 时显式失败) / `aac`(重采样 48k stereo,仅 MP4/MOV) / `drop` |
 | `faststart` | int | 0/1,MP4/MOV 结束时二次扫描把 moov 前置 |
 | `title` | str | 可空元数据 |
-| `src` | str | `dngzip`(默认空=普通容器输入)。MotionCam 的 DNG 序列 zip: 输入是 ZIP,解出每帧 DNG 经 LibRaw 解码为 rgb48le 送 filtergraph,见 §10 |
-| `dngq` | int | `src=dngzip` 时有效: LibRaw 画质档 `0`(快速,half_size=1+user_qual=0) / `1`(均衡,user_qual=2 PPG) / `2`(精细,user_qual=3 AHD)。默认 1 |
-| `dngcolor` | str | `src=dngzip` 时有效: `camera`(相机/机身 WB,默认) / `auto`(LibRaw 自动 WB) / `d65`(固定日光,user_mul 全 1) |
-| `dngmap` | str | `src=dngzip` 时有效: `none`(线性,sRGB 输出,默认) / `applelog`(Rec.2020 线性 + Apple Log OETF) |
-| `dngthreads` | int | `src=dngzip` 时有效: 并行解码线程数,`0`(默认)= 按内存与核数自动推算,见 §10.7 |
-| `dngdepth` | int | `src=dngzip` 时有效: 预取深度(已解码帧在队列里排队的上限),`0`(默认)= 2(host 复核过「随 `dngthreads` 联动」的提案,结论是不联动,见 §10.7.2) |
+| `src` | str | `dngzip` / `mcraw` / `mcraw_noshade`(默认空=普通容器输入)。MotionCam RAW 序列源,由内置 Rust 条带融合引擎解码(见 §10/§12) |
+| `dngq` | int | RAW 序列源有效: Rust 解马赛克画质档 `0`(快速,2×2 半尺寸) / `1`(均衡,5×5 Malvar-He-Cutler 全尺寸) / `2`(精细,5×5 方向自适应 Hamilton-Adams + 色差插值全尺寸)。默认 1 |
+| `dngcolor` | str | RAW 序列源有效: `camera`(相机/机身 WB,默认) / `auto`(灰世界自动 WB) / `d65`(固定日光,增益全 1) |
+| `dngmap` | str | RAW 序列源有效: `none`(线性,sRGB 输出,默认) / `applelog`(Rec.2020 线性 + Apple Log OETF) |
+| `dngthreads` | int | RAW 序列源有效: 并行解码线程数,`0`(默认)= 按内存与核数自动推算,见 §10.7/§12 |
+| `dngdepth` | int | RAW 序列源有效: 预取深度(已解码帧在队列里排队的上限),`0`(默认)= 2 |
 
 ### 3.2 编码器 fallback 链(C 端按序尝试 avcodec_find_encoder_by_name,全失败返回 2)
 - H.264: `h264_mediacodec` → `libx264`
@@ -164,7 +164,7 @@ Kotlin 侧沿用"不可解析"终态。
 - FFmpeg 6.1 LTS;**pin 到发布 tag `n6.1.6`**(libavcodec 60.31.102;S-1 整改:
   已按现存产物版本头与上游发布信息核对),不再跟分支 tip;
   x264 `stable`@`b35605ac`(X264_BUILD 165)、x265 `4.2`(X265_BUILD 216)、
-  libvpx `v1.17.0`、`LibRaw-cmake`@`eb98e43` 同理
+  libvpx `v1.17.0` 同理(早期 `LibRaw-cmake` 已随 §12 Rust 引擎退役移除)
   (commit 以脚本头部的 pin 表为准,clone 后由 `verify_pin()` 复核,不符即终止),
   构建产物与 pin 的对应关系写入 `prebuilt/BUILDINFO`
 - abi: `arm64-v8a`(必须)、`armeabi-v7a`(必须),脚本支持 `x86_64` 可选
@@ -200,7 +200,8 @@ Kotlin 侧沿用"不可解析"终态。
   format(pixfmt) → [lut3d (intensity<1 时 split+blend)] → fps(if fixed) → buffersink
 - mediacodec 编码前需把 frame `pts` 改成编码器 time_base,并使用 `AV_PIX_FMT_MEDIACODEC` 无关:
   libavcodec 的 mediacodec 封装自动处理(直接 send_frame 即可,不需要 av_hwframe)
-- audio copy: `avformat` 直通 packets;容器不兼容时走 aac 路径(aac_adtstoasc 等 bsf 处理)
+- audio copy: `avformat` 直通 packets;MP4/MOV 容器不兼容时降级 aac(aac_adtstoasc 等 bsf 处理);
+  WebM 仅接受 Opus/Vorbis,遇到非兼容音轨或显式 `audio=aac` 时直接返回 `RC_UNSUPPORTED(2)` 并打错误日志,不静默丢弃音轨
 - faststart: MP4/MOV 在写完后重新打开输出,把 moov box 前移(可用 ffmpeg 的 `avformat` 二次读写)
 - 取消: 全局 `std::atomic<bool> g_cancel`,读 packet/写 frame 每个循环检查,取消时正常收尾并
   删除输出文件(C 端 unlink 输出路径需要 Kotlin 传的 outFd 不可 unlink → 由 Kotlin 侧负责删残file)
@@ -329,10 +330,18 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
 
 ## 10. DNG 序列 zip(MotionCam)专项契约
 
-输入是 MotionCam 拍完导出的 `.zip`: 里面有 ~900 个 `frame-00001.dng`(零填充 5 位),
-单帧 4K/4444XQ 无压缩 DNG ~10MB+ 量级。整条链不落临时文件、不解压到 cacheDir,
-全程内存: SAF fd → ZIP 中央目录解析 → zlib inflate 单帧 → LibRaw → rgb48le AVFrame →
-既有 filtergraph → prores_ks(.mov)。设计取舍(已否决路线的完整分析曾记录于过程文档,
+> **架构演进说明(§12 取代历史 LibRaw/`dngzip.cpp` 实现)**:本节原记录初代「`dngzip.cpp` +
+> zlib + LibRaw 0.21 → `AVFilterGraph` → `prores_ks`」的设计与实测归档。当前代码已将
+> ZIP64/DEFLATE 容器读取、Bayer CFA & LinearRaw 解码、Apple Log OETF、`.cube` 3D LUT 与
+> ProRes 422/4444 编码**全面迁入内置 Rust 静态库 `crates/prf-dng-engine`(见 §12)**,
+> `LibRaw` 与 `dngzip.cpp` 已彻底移除。以下 §10.1–§10.7 中的 LibRaw / `dngzip.cpp` 细节保留为
+> 历史架构与基准证据;当前有效行为(如条目匹配规则、Apple Log OETF 常数与锚点、并发队列与
+> `faststart` 契约)请以 §12 及代码实现为准。
+
+输入是 MotionCam 拍完导出的 `.zip`(以及现已原生支持的 `.mcraw`,见 §12.4): 里面有 ~900 个
+`frame-00001.dng`(零填充 5 位),单帧 4K/4444XQ 无压缩 DNG ~10MB+ 量级。整条链不落临时文件、
+不解压到 cacheDir,全程内存(早期为 SAF fd → `dngzip.cpp` + zlib → LibRaw → filtergraph →
+`prores_ks`;现行见 §12 纯 Rust 条带融合引擎)。设计取舍(已否决路线的完整分析曾记录于过程文档,
 其结论浓缩如下):
 - **否决「FFmpeg 自带 demuxer」**(§10.1):无 demosaic/WB/色彩矩阵,输出必然偏色;
 - **否决「升 FFmpeg 7.1 用 libraw demuxer」**:破坏 §6 的 6.1 pin,配套(--enable-mediacodec
@@ -347,7 +356,7 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
   没有相机 WB、没有色彩矩阵、不跑 DNG opcodes;DNG tiled 路径直接 `AVERROR_PATCHWELCOME`。
 - FFmpeg 7.1 才有 `libraw` demuxer,但会违反 §6 的 6.1 锁定 → 自己链 LibRaw 0.21.x(§6)。
 
-### 10.2 `dngzip.h` / `dngzip.cpp`(native 侧新增文件)
+### 10.2 `dngzip.h` / `dngzip.cpp`（历史归档；现已由 §12.2 纯 Rust `dngzip.rs` + header-only `dngzip.h` 取代）
 ```cpp
 namespace proresforge {
 struct DngZipEntry { std::string name; uint16_t method; uint64_t csize, usize, lho; };
@@ -416,8 +425,12 @@ inflate 用 `inflateInit2(&strm, -15)` 裸 deflate,按 1MB pread 喂,`inflateRes
   **不许**静默跳帧。
 - 16bit → 10bit 交给既有 scale/format 链,native 不做手工量化。
 
-### 10.4 LibRaw 参数(按 spec `dngq` / `dngcolor` / `dngmap`)
-| spec | LibRaw 参数 |
+### 10.4 RAW 解码参数与 Apple Log 契约(按 spec `dngq` / `dngcolor` / `dngmap`)
+> 下表“旧 LibRaw 语义”为历史归档;现行由 Rust 引擎 `crates/prf-dng-engine` 实现(见 §12.2):
+> `dngq=0` 2×2 半尺寸、`dngq=1` 5×5 Malvar-He-Cutler 全尺寸、`dngq=2` 5×5 方向自适应
+> Hamilton-Adams + 色差插值全尺寸;Apple Log OETF 常数与 4 个 16-bit 锚点完全不变。
+
+| spec | 旧 LibRaw 历史参数 / 现行 Rust 语义 |
 |---|---|
 | `dngq=0` 快速 | `half_size=1`, `user_qual=0` |
 | `dngq=1` 均衡(默认) | `user_qual=2`(PPG) |
@@ -945,7 +958,8 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   `Photometric=34892` 3 通道/单通道 LinearRaw,如 Apple ProRAW / Expert RAW / Pixel DNG)→
   多线程并行 Lossless JPEG(`Compression=7`, 1/2/3/4 分量快路径)或未压缩打包(`Compression=1`,
   8/10/12/14/16-bit)解包进复用的单帧缓冲 → rayon 按 16 行宏块条带在 L2 缓存内融合执行:
-  1. Bayer 路径:AArch64 NEON 8 像素并行归一化 + 5×5 Malvar-He-Cutler 去马赛克(或 `FAST` 2×2 半尺寸);
+  1. Bayer 路径:AArch64 NEON 8 像素并行归一化 + `FAST` 2×2 半尺寸 / `BALANCED` 5×5
+     Malvar-He-Cutler NEON / `FINE` 5×5 方向自适应 Hamilton-Adams + 色差插值全尺寸去马赛克;
      LinearRaw 路径:直接按通道归一化(或 `FAST` 2×2 盒式降采样),跳过马赛克插值;
   2. Camera / Auto / D65 白平衡、`adjust_maximum(thr=0.75)` 与 3×3 `ColorMatrix` → sRGB / Rec.2020;
   3. AArch64 NEON 无分支全精度 float32 Apple Log OETF 与进程级 LRU 缓存的 `.cube` 3D LUT 四面体插值;
@@ -987,7 +1001,8 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - **全链路接入(零契约新增)**:
   - `native-lib.cpp`(`nativeInfo`)与 `preview.cpp`(`nativePreview`)先探 8 字节 `"MOTION "\x03` 魔数,
     分别走 `prf_rs_mcraw_open_fd` 探测与 `prf_rs_decode_mcraw_gbrp16` 半尺寸单帧预览;
-  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw`(仍为 27 个 spec 键、5 个 `.cpp`、
-    6 个 JNI 函数),支持 ProRes 422 直出、H.265/H.264/VP9 YUV 直出以及 ProRes 4444(经 Rust
-    `GBRP16LE` → `AVFilterGraph`),Kotlin 侧 `HomeViewModel` / `SpecBuilder` / `HomeScreen` 将
-    `.mcraw` 纳入探测白名单与 RAW 参数卡,并保留 `ORIG` 原帧率档位。
+  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(仍为 27 个
+    spec 键、4 个 `.cpp`、6 个 JNI 函数),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
+    以及经 Rust `GBRP16LE` → `AVFilterGraph` 的完整 RAW 滤镜回退(如 `.3dl` LUT,保持 RGB 域套
+    LUT、`out_color_matrix=bt2020(nc)` 与无冗余 `fps`),Kotlin 侧 `HomeViewModel` / `SpecBuilder`
+    / `HomeScreen` 将 `.mcraw` 纳入探测白名单与 RAW 参数卡,并保留 `ORIG` 原帧率档位。

@@ -40,7 +40,7 @@ data class FormatSpec(
     val vp9CqLow: Int
 )
 
-/** 音频处理方式。VP9/WebM 的 copy 仅在源为 opus/vorbis 时有效,引擎侧会自动降级。 */
+/** 音频处理方式。VP9/WebM 仅支持 Opus/Vorbis 音轨直通拷贝或丢弃音轨（不支持 AAC）。 */
 enum class AudioMode { COPY, AAC, DROP }
 
 /** 缩放模式:shortEdge 仅作语义标注(0=原始,-1/-2=百分比),实际取值为 0 时按原始尺寸处理。 */
@@ -82,7 +82,8 @@ enum class FpsMode(val labelRes: Int, val fps: Int) {
 /**
  * DNG / .mcraw 解 RAW 档位(契约 §10.4 / §12):
  * FAST = 2x2 半尺寸(预览/高速试转);
- * BALANCED = 5x5 Malvar-He-Cutler 全尺寸(默认);FINE = 全尺寸精细档。
+ * BALANCED = 5x5 Malvar-He-Cutler 全尺寸(默认);
+ * FINE = 5x5 方向自适应 Hamilton-Adams + 色差插值全尺寸精细档。
  */
 enum class DngQuality(val labelRes: Int) {
     FAST(R.string.dngq_fast),

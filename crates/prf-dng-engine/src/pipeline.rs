@@ -18,8 +18,8 @@ use crate::color::{
     apple_log_lut16, CubeLut3D, DngColorMode, DngMap, FrameColorParams, LensShadingMap,
 };
 use crate::demosaic::{
-    demosaic_row_half_size_shaded, demosaic_row_malvar, normalize_bayer_row_padded_shaded,
-    DngQuality,
+    demosaic_row_fine, demosaic_row_half_size_shaded, demosaic_row_malvar,
+    normalize_bayer_row_padded_shaded, DngQuality,
 };
 use crate::error::{EngineError, Result};
 use crate::ljpeg::{unpack_dng_bayer, unpack_dng_linear_rgb};
@@ -329,7 +329,7 @@ impl StripFusedSession {
         let c_stride = if is_444 { mb_w * 16 } else { mb_w * 8 };
         let slice_widths = row_slice_widths(mb_w);
         let need_scale = out_w != dec_w || out_h != dec_h;
-        let half_size = self.cfg.dng_quality == DngQuality::Fast;
+        let quality = self.cfg.dng_quality;
 
         let bayer = self.bayer_buf.as_slice();
         let linear_raw = meta.is_linear_raw();
@@ -371,7 +371,7 @@ impl StripFusedSession {
                         is_444,
                         mb_y * 16,
                         need_scale,
-                        half_size,
+                        quality,
                         cfa,
                         &color_params,
                         shading,
@@ -708,7 +708,7 @@ impl StripFusedSession {
         let y_stride = mb_w * 16;
         let c_stride = if is_444 { mb_w * 16 } else { mb_w * 8 };
         let need_scale = out_w != dec_w || out_h != dec_h;
-        let half_size = self.cfg.dng_quality == DngQuality::Fast;
+        let quality = self.cfg.dng_quality;
         let bayer = self.bayer_buf.as_slice();
         let linear_raw = meta.is_linear_raw();
         let cfa = meta.crop_cfa;
@@ -757,7 +757,7 @@ impl StripFusedSession {
                                 false,
                                 y_start,
                                 need_scale,
-                                half_size,
+                                quality,
                                 cfa,
                                 &color_params,
                                 shading,
@@ -811,7 +811,7 @@ impl StripFusedSession {
                                 is_444,
                                 y_start,
                                 need_scale,
-                                half_size,
+                                quality,
                                 cfa,
                                 &color_params,
                                 shading,
@@ -977,7 +977,12 @@ impl StripFusedSession {
         dst_r: &mut [u8],
         stride_r: usize,
     ) -> Result<FrameMeta> {
-        let half_size = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
+        let quality = if force_half_size {
+            DngQuality::Fast
+        } else {
+            self.cfg.dng_quality
+        };
+        let half_size = quality == DngQuality::Fast;
         let (dec_w, dec_h) = if half_size {
             (
                 (meta.crop_w / 2).max(2) as usize,
@@ -1064,7 +1069,7 @@ impl StripFusedSession {
                                 src_w,
                                 src_h,
                                 row_y,
-                                half_size,
+                                quality,
                                 cfa,
                                 &color_params,
                                 shading,
@@ -1137,7 +1142,7 @@ impl StripFusedSession {
                                             src_w,
                                             src_h,
                                             sy0,
-                                            half_size,
+                                            quality,
                                             cfa,
                                             &color_params,
                                             shading,
@@ -1157,7 +1162,7 @@ impl StripFusedSession {
                                             src_w,
                                             src_h,
                                             sy1,
-                                            half_size,
+                                            quality,
                                             cfa,
                                             &color_params,
                                             shading,
@@ -1237,7 +1242,7 @@ fn fill_yuv_strip(
     is_444: bool,
     y_start: usize,
     need_scale: bool,
-    half_size: bool,
+    quality: DngQuality,
     cfa: crate::tiff_dng::CfaPattern,
     color_params: &FrameColorParams,
     shading: Option<&LensShadingMap>,
@@ -1246,6 +1251,7 @@ fn fill_yuv_strip(
     lut_int: f32,
     ws: &mut WorkerStripScratch,
 ) {
+    let half_size = quality == DngQuality::Fast;
     let pack_row = |rgb: &[[f32; 3]], y_dst: &mut [f32], u_dst: &mut [f32], v_dst: &mut [f32]| {
         if is_444 {
             color_params
@@ -1319,17 +1325,31 @@ fn fill_yuv_strip(
                     let i2 = (ring_head + 2) % 5;
                     let i3 = (ring_head + 3) % 5;
                     let i4 = (ring_head + 4) % 5;
-                    demosaic_row_malvar(
-                        &ws.bayer_rows[i0],
-                        &ws.bayer_rows[i1],
-                        &ws.bayer_rows[i2],
-                        &ws.bayer_rows[i3],
-                        &ws.bayer_rows[i4],
-                        src_w,
-                        dy,
-                        cfa,
-                        &mut ws.rgb_row0,
-                    );
+                    if quality == DngQuality::Fine {
+                        demosaic_row_fine(
+                            &ws.bayer_rows[i0],
+                            &ws.bayer_rows[i1],
+                            &ws.bayer_rows[i2],
+                            &ws.bayer_rows[i3],
+                            &ws.bayer_rows[i4],
+                            src_w,
+                            dy,
+                            cfa,
+                            &mut ws.rgb_row0,
+                        );
+                    } else {
+                        demosaic_row_malvar(
+                            &ws.bayer_rows[i0],
+                            &ws.bayer_rows[i1],
+                            &ws.bayer_rows[i2],
+                            &ws.bayer_rows[i3],
+                            &ws.bayer_rows[i4],
+                            src_w,
+                            dy,
+                            cfa,
+                            &mut ws.rgb_row0,
+                        );
+                    }
                     pack_row(
                         &ws.rgb_row0[..out_w],
                         &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
@@ -1388,7 +1408,7 @@ fn fill_yuv_strip(
                             src_w,
                             src_h,
                             sy0,
-                            half_size,
+                            quality,
                             cfa,
                             color_params,
                             shading,
@@ -1408,7 +1428,7 @@ fn fill_yuv_strip(
                             src_w,
                             src_h,
                             sy1,
-                            half_size,
+                            quality,
                             cfa,
                             color_params,
                             shading,
@@ -2093,13 +2113,14 @@ fn decode_any_row(
     src_w: usize,
     src_h: usize,
     row_y: usize,
-    half_size: bool,
+    quality: DngQuality,
     cfa: crate::tiff_dng::CfaPattern,
     color: &FrameColorParams,
     shading: Option<&LensShadingMap>,
     bayer_rows: &mut [Vec<f32>; 5],
     out_rgb: &mut [[f32; 3]],
 ) {
+    let half_size = quality == DngQuality::Fast;
     if linear_raw {
         normalize_linear_rgb_row(raw, src_w, src_h, row_y, half_size, color, out_rgb);
     } else if half_size {
@@ -2116,16 +2137,30 @@ fn decode_any_row(
                 row_buf,
             );
         }
-        demosaic_row_malvar(
-            &bayer_rows[0],
-            &bayer_rows[1],
-            &bayer_rows[2],
-            &bayer_rows[3],
-            &bayer_rows[4],
-            src_w,
-            row_y,
-            cfa,
-            out_rgb,
-        );
+        if quality == DngQuality::Fine {
+            demosaic_row_fine(
+                &bayer_rows[0],
+                &bayer_rows[1],
+                &bayer_rows[2],
+                &bayer_rows[3],
+                &bayer_rows[4],
+                src_w,
+                row_y,
+                cfa,
+                out_rgb,
+            );
+        } else {
+            demosaic_row_malvar(
+                &bayer_rows[0],
+                &bayer_rows[1],
+                &bayer_rows[2],
+                &bayer_rows[3],
+                &bayer_rows[4],
+                src_w,
+                row_y,
+                cfa,
+                out_rgb,
+            );
+        }
     }
 }

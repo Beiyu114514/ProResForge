@@ -414,6 +414,7 @@ fun HomeScreen(
             // ---------- 8. 音频与输出目录 ----------
             item(key = "audio_output") {
                 AudioAndOutputCard(
+                    format = state.format,
                     audio = state.audio,
                     outputDirName = state.outputDirName,
                     onSelectAudio = vm::setAudio,
@@ -1581,6 +1582,7 @@ private fun FrameAndTimingCard(
 // =========================================================================
 @Composable
 private fun AudioAndOutputCard(
+    format: OutFormat,
     audio: AudioMode,
     outputDirName: String?,
     onSelectAudio: (AudioMode) -> Unit,
@@ -1589,6 +1591,9 @@ private fun AudioAndOutputCard(
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
     val missing = outputDirName == null
+    val allowedModes = FormatCatalog.spec(format).audioModes
+    val currentAudio = if (audio in allowedModes) audio else AudioMode.DROP
+    val selectedIndex = allowedModes.indexOf(currentAudio).coerceAtLeast(0)
 
     ForgeCard {
         Row(
@@ -1610,14 +1615,26 @@ private fun AudioAndOutputCard(
 
         Spacer(Modifier.height(10.dp))
         DarkroomSegmentedBar(
-            options = listOf(
-                stringResource(R.string.audio_copy),
-                stringResource(R.string.audio_aac),
-                stringResource(R.string.audio_drop),
-            ),
-            selectedIndex = audio.ordinal,
-            onSelect = { onSelectAudio(AudioMode.entries[it]) },
+            options = allowedModes.map { mode ->
+                stringResource(
+                    when (mode) {
+                        AudioMode.COPY -> R.string.audio_copy
+                        AudioMode.AAC -> R.string.audio_aac
+                        AudioMode.DROP -> R.string.audio_drop
+                    },
+                )
+            },
+            selectedIndex = selectedIndex,
+            onSelect = { onSelectAudio(allowedModes[it]) },
         )
+        if (format == OutFormat.VP9) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = stringResource(R.string.audio_vp9_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.textMuted,
+            )
+        }
 
         Spacer(Modifier.height(12.dp))
         Row(

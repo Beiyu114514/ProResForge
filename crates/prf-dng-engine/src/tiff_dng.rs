@@ -8,7 +8,7 @@
 
 use crate::error::{EngineError, Result};
 
-const MAX_DIM: u32 = 16_384;
+pub(crate) const MAX_DIM: u32 = 16_384;
 const MAX_IFD_ENTRIES: usize = 2048;
 const MAX_SUBIFDS: usize = 16;
 
@@ -245,9 +245,12 @@ fn parse_ifd(r: Reader<'_>, ifd_off: usize) -> Result<(Vec<IfdEntry>, usize)> {
     }
     let entries_end = ifd_off
         .checked_add(2)
-        .and_then(|v| v.checked_add(n * 12))
+        .and_then(|v| v.checked_add(n.checked_mul(12)?))
         .ok_or_else(|| EngineError::invalid("TIFF IFD offset overflow"))?;
-    if entries_end + 4 > r.data.len() {
+    if entries_end
+        .checked_add(4)
+        .map_or(true, |end| end > r.data.len())
+    {
         return Err(EngineError::invalid("TIFF IFD truncated"));
     }
     let mut entries = Vec::with_capacity(n);
@@ -571,7 +574,13 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
             .ok_or_else(|| EngineError::invalid("Missing TileLength"))?;
         let offsets = read_u32_vec(r, toff_e)?;
         let byte_counts = read_u32_vec(r, tcnt_e)?;
-        if tile_w == 0 || tile_h == 0 || offsets.len() != byte_counts.len() || offsets.is_empty() {
+        if tile_w == 0
+            || tile_h == 0
+            || tile_w > MAX_DIM
+            || tile_h > MAX_DIM
+            || offsets.len() != byte_counts.len()
+            || offsets.is_empty()
+        {
             return Err(EngineError::invalid("Invalid TIFF tile geometry"));
         }
         DataLayout::Tiles {
@@ -825,7 +834,11 @@ pub fn validate_dng_payload(data: &[u8], meta: &DngMetadata) -> Result<()> {
                 ));
             }
             let spp = meta.samples_per_pixel as usize;
-            let row_bytes = (raw_w * spp * meta.bits_per_sample as usize).div_ceil(8);
+            let row_bits = raw_w
+                .checked_mul(spp)
+                .and_then(|v| v.checked_mul(meta.bits_per_sample as usize))
+                .ok_or_else(|| EngineError::invalid("Strip row size overflow"))?;
+            let row_bytes = row_bits.div_ceil(8);
             for s in 0..need_strips {
                 let y0 = s * rps;
                 let sh = rps.min(raw_h - y0);
@@ -862,6 +875,9 @@ pub fn validate_dng_payload(data: &[u8], meta: &DngMetadata) -> Result<()> {
         } => {
             let tw = *tile_w as usize;
             let th = *tile_h as usize;
+            if tw == 0 || th == 0 || tw > MAX_DIM as usize || th > MAX_DIM as usize {
+                return Err(EngineError::invalid("Invalid TIFF tile dimensions"));
+            }
             let tiles_x = raw_w.div_ceil(tw);
             let tiles_y = raw_h.div_ceil(th);
             let need_tiles = tiles_x
@@ -871,7 +887,11 @@ pub fn validate_dng_payload(data: &[u8], meta: &DngMetadata) -> Result<()> {
                 return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
             }
             let spp = meta.samples_per_pixel as usize;
-            let tile_row_bytes = (tw * spp * meta.bits_per_sample as usize).div_ceil(8);
+            let tile_row_bits = tw
+                .checked_mul(spp)
+                .and_then(|v| v.checked_mul(meta.bits_per_sample as usize))
+                .ok_or_else(|| EngineError::invalid("Tile row size overflow"))?;
+            let tile_row_bytes = tile_row_bits.div_ceil(8);
             for ty in 0..tiles_y {
                 let bh = th.min(raw_h - ty * th);
                 for tx in 0..tiles_x {

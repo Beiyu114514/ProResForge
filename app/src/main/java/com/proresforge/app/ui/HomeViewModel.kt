@@ -129,7 +129,7 @@ class HomeViewModel internal constructor(
             tier = settings.tier,
             scale = settings.scale,
             fps = settings.fps,
-            audio = settings.audio,
+            audio = resolveAudioForFormat(settings.format, settings.audio),
             tenBit = settings.tenBit && FormatCatalog.spec(settings.format).supports10Bit,
             faststart = settings.faststart,
             lut = null,
@@ -208,9 +208,13 @@ class HomeViewModel internal constructor(
                     PickedFile(uri = uri, name = name, size = size, facts = null, probed = false)
                 }
                 if (!isCurrentProbe(generation)) return@launch
+                var applied = false
                 var fpsReset = false
                 _state.update {
+                    applied = false
+                    fpsReset = false
                     if (!isCurrentProbe(generation)) return@update it
+                    applied = true
                     fpsReset = shouldResetFpsForSelection(it.files, picked, it.fps)
                     it.copy(
                         files = picked,
@@ -218,6 +222,7 @@ class HomeViewModel internal constructor(
                         fps = if (fpsReset) FpsMode.ORIG else it.fps,
                     )
                 }
+                if (!applied || !isCurrentProbe(generation)) return@launch
                 if (fpsReset) settings.fps = FpsMode.ORIG
                 postMessage(context.getString(R.string.msg_files_picked, picked.size))
                 for (file in picked) {
@@ -320,7 +325,7 @@ class HomeViewModel internal constructor(
                 tenBit = false,
                 scale = ScaleMode.P720,
                 fps = FpsMode.F30,
-                audio = AudioMode.AAC,
+                audio = AudioMode.DROP,
             )
 
             TranscodePreset.DNG_APPLE_LOG -> _state.value.copy(
@@ -360,7 +365,7 @@ class HomeViewModel internal constructor(
             tenBit = item.tenBit && supports10Bit,
             scale = item.scale,
             fps = resolvedFps,
-            audio = item.audio,
+            audio = resolveAudioForFormat(item.format, item.audio),
             dngQuality = item.dngQuality,
             dngColor = item.dngColor,
             dngMap = item.dngMap,
@@ -399,9 +404,11 @@ class HomeViewModel internal constructor(
     fun setFormat(f: OutFormat) {
         val supports10Bit = FormatCatalog.spec(f).supports10Bit
         val tenBit = _state.value.tenBit && supports10Bit
-        _state.update { it.copy(format = f, tenBit = tenBit) }
+        val audio = resolveAudioForFormat(f, _state.value.audio)
+        _state.update { it.copy(format = f, tenBit = tenBit, audio = audio) }
         settings.format = f
         settings.tenBit = tenBit
+        settings.audio = audio
     }
 
     fun setTier(t: QualityTier) {
@@ -420,8 +427,9 @@ class HomeViewModel internal constructor(
     }
 
     fun setAudio(a: AudioMode) {
-        _state.update { it.copy(audio = a) }
-        settings.audio = a
+        val resolved = resolveAudioForFormat(_state.value.format, a)
+        _state.update { it.copy(audio = resolved) }
+        settings.audio = resolved
     }
 
     fun setTenBit(v: Boolean) {
@@ -701,6 +709,12 @@ class HomeViewModel internal constructor(
         val PROBEABLE_EXTENSIONS =
             setOf("mov", "mp4", "mxf", "m4v", "webm", "mkv", "avi", "zip", "mcraw")
     }
+}
+
+/** 按输出格式支持的音频模式约束音频选择（如切到 VP9/WebM 时不可选 AAC，回落为 DROP）。 */
+internal fun resolveAudioForFormat(format: OutFormat, audio: AudioMode): AudioMode {
+    val supported = FormatCatalog.spec(format).audioModes
+    return if (audio in supported) audio else AudioMode.DROP
 }
 
 /** 文件名是否为 DNG 序列 zip 扩展名(与 HomeViewModel / HomeScreen 共用)。 */

@@ -106,14 +106,20 @@ class FormatCatalogTest {
         assertFalse(hasCq(OutFormat.PRORES))
     }
 
-    /** 每个格式都要能 copy/aac 音频;DROP 由引擎自行降级,不进表。 */
+    /**
+     * 音频模式表约束:
+     * - MP4 / MOV (H.264 / H.265 / ProRes) 支持 COPY / AAC / DROP；
+     * - WebM (VP9) 不接受 AAC 且当前构建未内置 Opus/Vorbis 编码器，仅开放 COPY 与 DROP。
+     */
     @Test
-    fun audioModesAlwaysContainCopyAndAac() {
-        for (spec in FormatCatalog.all()) {
-            assertTrue("${spec.format} copy", spec.audioModes.contains(AudioMode.COPY))
-            assertTrue("${spec.format} aac", spec.audioModes.contains(AudioMode.AAC))
-            assertFalse("${spec.format} drop", spec.audioModes.contains(AudioMode.DROP))
+    fun audioModesMatchContainerCapabilities() {
+        for (format in listOf(OutFormat.H264, OutFormat.H265, OutFormat.PRORES)) {
+            val modes = FormatCatalog.spec(format).audioModes
+            assertEquals(listOf(AudioMode.COPY, AudioMode.AAC, AudioMode.DROP), modes)
         }
+        val vp9Modes = FormatCatalog.spec(OutFormat.VP9).audioModes
+        assertEquals(listOf(AudioMode.COPY, AudioMode.DROP), vp9Modes)
+        assertFalse("VP9/WebM 不应宣称 AAC 可用", vp9Modes.contains(AudioMode.AAC))
     }
 
     /**

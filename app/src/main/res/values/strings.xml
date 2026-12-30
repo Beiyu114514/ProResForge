@@ -43,6 +43,7 @@
     <string name="audio_copy">直接拷贝</string>
     <string name="audio_aac">转为 AAC</string>
     <string name="audio_drop">丢弃音轨</string>
+    <string name="audio_vp9_hint">WebM 仅支持直接拷贝 Opus/Vorbis 音轨，其他音轨请选择丢弃或改用 MP4/MOV</string>
 
     <!-- 格式/缩放/帧率标签(model.kt 枚举 labelRes 引用,值本身不翻译容器名与数字) -->
     <string name="fmt_h264">MP4 · H.264</string>

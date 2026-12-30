@@ -1779,4 +1779,269 @@ mod tests {
             "expected strong gradient, got tl={r_tl} br={r_br}"
         );
     }
+
+    #[test]
+    fn cube_lut_rejects_huge_declared_size_on_tiny_input_and_excess_rows() {
+        // 16-byte malicious header must fail immediately without reserving ~201 MB.
+        let err = CubeLut3D::parse("LUT_3D_SIZE 256\n")
+            .expect_err("tiny file claiming 256^3 must be rejected");
+        assert_eq!(err.ffi_code(), 2);
+
+        // Duplicate LUT_3D_SIZE must be rejected.
+        let dup = "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert!(CubeLut3D::parse(dup).is_err());
+
+        // Extra rows beyond N^3 must be rejected.
+        let extra = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n0 0 0\n";
+        assert!(CubeLut3D::parse(extra).is_err());
+    }
+
+    fn build_synthetic_bayer_dng(w: u32, h: u32, bps: u16, strip_payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let data_off: u32 = 256;
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, w),
+            (257, 4, 1, h),
+            (258, 3, 1, bps as u32),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, data_off),
+            (277, 3, 1, 1),
+            (278, 4, 1, h),
+            (279, 4, 1, strip_payload.len() as u32),
+            (33422, 1, 4, 0x0201_0100), // RGGB
+        ];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&typ.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize(data_off as usize, 0);
+        out.extend_from_slice(strip_payload);
+        out
+    }
+
+    #[test]
+    fn tiff_dng_rejects_oversized_tile_geometry_without_overflow() {
+        let dng = build_synthetic_bayer_dng(16, 16, 16, &vec![0u8; 16 * 16 * 2]);
+        // Craft a minimal tiled DNG header with TileWidth = u32::MAX (0xFFFF_FFFF) to verify
+        // both parse_dng and validate_dng_payload reject it cleanly without overflow/OOM.
+        let mut buf = Vec::<u8>::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 16),          // ImageWidth
+            (257, 4, 1, 16),          // ImageLength
+            (258, 3, 1, 16),          // BitsPerSample
+            (259, 3, 1, 1),           // Compression = Uncompressed
+            (262, 3, 1, 32803),       // Photometric = CFA
+            (277, 3, 1, 1),           // SamplesPerPixel
+            (322, 4, 1, u32::MAX),    // TileWidth = 0xFFFF_FFFF (malicious!)
+            (323, 4, 1, 16),          // TileLength
+            (324, 4, 1, 200),         // TileOffsets
+            (325, 4, 1, 32),          // TileByteCounts
+            (33422, 1, 4, 0x0201_0100), // CFAPattern RGGB inline
+        ];
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        buf.resize(256, 0);
+        let err = tiff_dng::parse_dng(&buf).expect_err("oversized TileWidth must be rejected");
+        assert_eq!(err.ffi_code(), 2);
+
+        // Also validate_dng_payload directly rejects mutated oversized tile_w.
+        let mut meta = tiff_dng::parse_dng(&dng).unwrap();
+        meta.layout = tiff_dng::DataLayout::Tiles {
+            tile_w: u32::MAX,
+            tile_h: 16,
+            offsets: vec![0],
+            byte_counts: vec![16],
+        };
+        assert!(tiff_dng::validate_dng_payload(&dng, &meta).is_err());
+    }
+
+    #[test]
+    fn catch_unwind_is_active_even_in_release_profile() {
+        let caught = std::panic::catch_unwind(|| {
+            panic!("synthetic panic to verify unwind profile");
+        });
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn fine_demosaic_reduces_edge_zipper_and_differs_from_balanced_across_all_cfa() {
+        use crate::color::FrameColorParams;
+        use crate::demosaic::{
+            demosaic_row_fine, demosaic_row_malvar, normalize_bayer_row_padded,
+        };
+        use crate::tiff_dng::CfaPattern;
+
+        let w = 64usize;
+        let h = 64usize;
+        let color = FrameColorParams {
+            black: [0.0; 4],
+            scale: [1.0 / 65535.0; 4],
+            cam_to_target: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+            apply_apple_log: false,
+        };
+
+        // 1. Constant colored surface must be reconstructed accurately for all 4 Bayer CFAs.
+        for cfa in [
+            CfaPattern::RGGB,
+            CfaPattern::GRBG,
+            CfaPattern::GBRG,
+            CfaPattern::BGGR,
+        ] {
+            let target = [0.75f32, 0.45f32, 0.25f32];
+            let mut bayer = vec![0u16; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let c = cfa.color_at(x, y) as usize;
+                    bayer[y * w + x] = (target[c] * 65535.0).round() as u16;
+                }
+            }
+            let mut rows = [
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+            ];
+            let mut out = vec![[0.0f32; 3]; w];
+            for y in 4..h - 4 {
+                for (k, buf) in rows.iter_mut().enumerate() {
+                    normalize_bayer_row_padded(&bayer, w, h, y as isize + k as isize - 2, &color, buf);
+                }
+                demosaic_row_fine(&rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, cfa, &mut out);
+                for x in 4..w - 4 {
+                    for ch in 0..3 {
+                        assert!(
+                            (out[x][ch] - target[ch]).abs() < 1e-3,
+                            "CFA {:?} ({x},{y}) ch={ch}: got {} expect {}",
+                            cfa,
+                            out[x][ch],
+                            target[ch]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. High-contrast neutral vertical + horizontal step edges: Fine must suppress false
+        //    color / zipper artifacts significantly better than Malvar-He-Cutler (Balanced).
+        let mut edge_bayer = vec![0u16; w * h];
+        let mut truth = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Sharp vertical stripes (4px wide) on top half, horizontal stripes on bottom half.
+                let bright = if y < h / 2 {
+                    (x / 4) % 2 == 1
+                } else {
+                    (y / 4) % 2 == 1
+                };
+                let v = if bright { 0.9f32 } else { 0.1f32 };
+                truth[y * w + x] = v;
+                edge_bayer[y * w + x] = (v * 65535.0).round() as u16;
+            }
+        }
+
+        let mut rows = [
+            vec![0.0f32; w + 4],
+            vec![0.0f32; w + 4],
+            vec![0.0f32; w + 4],
+            vec![0.0f32; w + 4],
+            vec![0.0f32; w + 4],
+        ];
+        let mut out_bal = vec![[0.0f32; 3]; w];
+        let mut out_fine = vec![[0.0f32; 3]; w];
+        let mut mse_bal = 0.0f64;
+        let mut mse_fine = 0.0f64;
+        let mut chroma_err_bal = 0.0f64;
+        let mut chroma_err_fine = 0.0f64;
+        let mut count = 0usize;
+        for y in 4..h - 4 {
+            if (h / 2 - 2..=h / 2 + 2).contains(&y) {
+                continue;
+            }
+            for (k, buf) in rows.iter_mut().enumerate() {
+                normalize_bayer_row_padded(&edge_bayer, w, h, y as isize + k as isize - 2, &color, buf);
+            }
+            demosaic_row_malvar(
+                &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, CfaPattern::RGGB, &mut out_bal,
+            );
+            demosaic_row_fine(
+                &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, CfaPattern::RGGB, &mut out_fine,
+            );
+            for x in 4..w - 4 {
+                let t = truth[y * w + x] as f64;
+                for ch in 0..3 {
+                    let db = out_bal[x][ch] as f64 - t;
+                    let df = out_fine[x][ch] as f64 - t;
+                    mse_bal += db * db;
+                    mse_fine += df * df;
+                }
+                // False color on neutral edge = |R - G| + |B - G|
+                chroma_err_bal += ((out_bal[x][0] - out_bal[x][1]).abs()
+                    + (out_bal[x][2] - out_bal[x][1]).abs()) as f64;
+                chroma_err_fine += ((out_fine[x][0] - out_fine[x][1]).abs()
+                    + (out_fine[x][2] - out_fine[x][1]).abs()) as f64;
+                count += 1;
+            }
+        }
+        let psnr_bal = 10.0 * (1.0 / (mse_bal / (count * 3) as f64)).log10();
+        let psnr_fine = 10.0 * (1.0 / (mse_fine / (count * 3) as f64)).log10();
+        assert!(
+            psnr_fine > psnr_bal + 3.0,
+            "Fine demosaic must beat Balanced on sharp edges: fine={psnr_fine:.2} dB vs bal={psnr_bal:.2} dB"
+        );
+        assert!(
+            chroma_err_fine < chroma_err_bal * 0.5,
+            "Fine demosaic must sharply reduce false color: fine={chroma_err_fine:.3} vs bal={chroma_err_bal:.3}"
+        );
+
+        // 3. End-to-end StripFusedSession produces distinct ProRes packets for Balanced vs Fine.
+        let mut raw_le = Vec::with_capacity(w * h * 2);
+        for &px in &edge_bayer {
+            raw_le.extend_from_slice(&px.to_le_bytes());
+        }
+        let dng = build_synthetic_bayer_dng(w as u32, h as u32, 16, &raw_le);
+        let mk = |q| {
+            let mut s = StripFusedSession::new(PipelineConfig {
+                out_w: 0,
+                out_h: 0,
+                prores_profile: ProresProfile::Hq,
+                dng_quality: q,
+                dng_color: DngColorMode::D65,
+                dng_map: DngMap::None,
+                lut: None,
+                lut_intensity: 0.0,
+                threads: 1,
+                apply_lens_shading: false,
+            })
+            .unwrap();
+            s.encode_dng(&dng).unwrap().0.to_vec()
+        };
+        let pkt_bal = mk(DngQuality::Balanced);
+        let pkt_fine = mk(DngQuality::Fine);
+        assert_ne!(pkt_bal, pkt_fine, "dngq=2 (Fine) must differ from dngq=1 (Balanced)");
+
+        // 4. prf_rs_version returns valid UTF-8 C string without c"" MSRV bump.
+        let ver = unsafe { std::ffi::CStr::from_ptr(ffi::prf_rs_version()) }
+            .to_str()
+            .expect("valid UTF-8 version string");
+        assert!(ver.contains("prf-dng-engine"));
+    }
 }

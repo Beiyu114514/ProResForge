@@ -826,6 +826,119 @@ unsafe fn demosaic_row_malvar_neon(
     }
 }
 
+/// Smooth inverse-squared-gradient directional blend between two candidate values.
+/// Follows the lower-gradient direction cleanly on edges while blending 50/50 in flat areas.
+#[inline(always)]
+fn dir_blend(val_a: f32, val_b: f32, grad_a: f32, grad_b: f32) -> f32 {
+    const EPS: f32 = 1e-6;
+    let wa = 1.0 / (EPS + grad_a * grad_a);
+    let wb = 1.0 / (EPS + grad_b * grad_b);
+    (wa * val_a + wb * val_b) / (wa + wb)
+}
+
+/// 3x3 directional Green estimate at an R/B site from its 4 orthogonal Green neighbors.
+#[inline(always)]
+fn dir_g_3x3(g_l: f32, g_r: f32, g_u: f32, g_d: f32) -> f32 {
+    let dh = (g_l - g_r).abs();
+    let dv = (g_u - g_d).abs();
+    dir_blend(0.5 * (g_l + g_r), 0.5 * (g_u + g_d), dh, dv).clamp(0.0, 1.0)
+}
+
+/// 5x5 directional gradient-weighted Hamilton-Adams + color-difference demosaic for
+/// `DngQuality::Fine` (`dngq = 2`).
+///
+/// Uses the exact same 5-row L2-resident padded Bayer window (`w + 4` floats/row) as
+/// [`demosaic_row_malvar`], adding zero memory overhead while suppressing zipper artifacts
+/// and false color along high-contrast horizontal, vertical, and diagonal edges.
+#[allow(clippy::too_many_arguments)]
+pub fn demosaic_row_fine(
+    r_m2: &[f32],
+    r_m1: &[f32],
+    r_0: &[f32],
+    r_p1: &[f32],
+    r_p2: &[f32],
+    w: usize,
+    y: usize,
+    cfa: CfaPattern,
+    out_rgb: &mut [[f32; 3]],
+) {
+    assert!(
+        r_m2.len() >= w + 4
+            && r_m1.len() >= w + 4
+            && r_0.len() >= w + 4
+            && r_p1.len() >= w + 4
+            && r_p2.len() >= w + 4
+            && out_rgb.len() >= w
+    );
+    let c_even = cfa.color_at(0, y);
+    let c_odd = cfa.color_at(1, y);
+    let even_is_green = c_even == 1;
+    let row_is_red = c_even == 0 || c_odd == 0;
+
+    for (x, slot) in out_rgb.iter_mut().enumerate().take(w) {
+        let i = x + 2;
+        let is_green = if (x & 1) == 0 {
+            even_is_green
+        } else {
+            !even_is_green
+        };
+
+        if is_green {
+            let g = r_0[i];
+
+            // Horizontal R/B neighbors at (i-1, y) and (i+1, y) with directional G estimates.
+            let g_l = dir_g_3x3(r_0[i - 2], g, r_m1[i - 1], r_p1[i - 1]);
+            let g_r = dir_g_3x3(g, r_0[i + 2], r_m1[i + 1], r_p1[i + 1]);
+            let c_horiz = (g + 0.5 * ((r_0[i - 1] - g_l) + (r_0[i + 1] - g_r))).clamp(0.0, 1.0);
+
+            // Vertical B/R neighbors at (i, y-1) and (i, y+1) with directional G estimates.
+            let g_u = dir_g_3x3(r_m1[i - 1], r_m1[i + 1], r_m2[i], g);
+            let g_d = dir_g_3x3(r_p1[i - 1], r_p1[i + 1], g, r_p2[i]);
+            let c_vert = (g + 0.5 * ((r_m1[i] - g_u) + (r_p1[i] - g_d))).clamp(0.0, 1.0);
+
+            *slot = if row_is_red {
+                [c_horiz, g, c_vert]
+            } else {
+                [c_vert, g, c_horiz]
+            };
+        } else {
+            let c = r_0[i];
+
+            // 5x5 Hamilton-Adams directional Green interpolation.
+            let lap_h = 2.0 * c - r_0[i - 2] - r_0[i + 2];
+            let lap_v = 2.0 * c - r_m2[i] - r_p2[i];
+            let dh = (r_0[i - 1] - r_0[i + 1]).abs() + lap_h.abs();
+            let dv = (r_m1[i] - r_p1[i]).abs() + lap_v.abs();
+            let gh = 0.5 * (r_0[i - 1] + r_0[i + 1]) + 0.25 * lap_h;
+            let gv = 0.5 * (r_m1[i] + r_p1[i]) + 0.25 * lap_v;
+            let g = dir_blend(gh, gv, dh, dv).clamp(0.0, 1.0);
+
+            // Opposite chroma at 4 diagonal neighbors via directional color-difference blending.
+            let g_tl = dir_g_3x3(r_m1[i - 2], r_m1[i], r_m2[i - 1], r_0[i - 1]);
+            let g_tr = dir_g_3x3(r_m1[i], r_m1[i + 2], r_m2[i + 1], r_0[i + 1]);
+            let g_bl = dir_g_3x3(r_p1[i - 2], r_p1[i], r_0[i - 1], r_p2[i - 1]);
+            let g_br = dir_g_3x3(r_p1[i], r_p1[i + 2], r_0[i + 1], r_p2[i + 1]);
+
+            let diag_tl = r_m1[i - 1];
+            let diag_tr = r_m1[i + 1];
+            let diag_bl = r_p1[i - 1];
+            let diag_br = r_p1[i + 1];
+
+            let d_tl = diag_tl - g_tl;
+            let d_tr = diag_tr - g_tr;
+            let d_bl = diag_bl - g_bl;
+            let d_br = diag_br - g_br;
+
+            let grad_nwse = (diag_tl - diag_br).abs() + (g_tl - g_br).abs();
+            let grad_nesw = (diag_tr - diag_bl).abs() + (g_tr - g_bl).abs();
+            let opp_diff = dir_blend(0.5 * (d_tl + d_br), 0.5 * (d_tr + d_bl), grad_nwse, grad_nesw);
+            let opp = (g + opp_diff).clamp(0.0, 1.0);
+
+            *slot = if row_is_red { [c, g, opp] } else { [opp, g, c] };
+        }
+    }
+}
+
 /// Fast 2x2 Bayer binning for `DngQuality::Fast` (`half_size = 1`):
 /// produces one half-width row `hy` (`half_w = w / 2`) directly from Bayer rows `2*hy, 2*hy+1`.
 #[inline]

@@ -113,11 +113,15 @@ fn write_err(err_buf: *mut c_char, err_cap: usize, msg: &str) {
 pub extern "C" fn prf_rs_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
     {
-        c"prf-dng-engine 0.1.0 (aarch64-neon full-simd strip-fused)".as_ptr()
+        b"prf-dng-engine 0.1.0 (aarch64-neon full-simd strip-fused)\0"
+            .as_ptr()
+            .cast::<c_char>()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        c"prf-dng-engine 0.1.0 (portable strip-fused)".as_ptr()
+        b"prf-dng-engine 0.1.0 (portable strip-fused)\0"
+            .as_ptr()
+            .cast::<c_char>()
     }
 }
 
@@ -223,8 +227,8 @@ pub unsafe extern "C" fn prf_rs_session_destroy(sess: *mut PrfRsSession) {
 ///
 /// Validates TIFF/IFD geometry and strip/tile byte ranges without spawning a rayon thread
 /// pool or unpacking pixels. Returns `PRF_RS_OK` with active `(raw_w, raw_h)`,
-/// `PRF_RS_UNSUPPORTED` for non-fast-path DNG variants (LinearRaw / baseline JPEG / non-2x2 CFA)
-/// so the caller can fall back to LibRaw, or `PRF_RS_INVALID` for truncated/corrupt frames.
+/// `PRF_RS_UNSUPPORTED` for unsupported DNG variants (e.g. JPEG XL / baseline JPEG / non-2x2 CFA),
+/// or `PRF_RS_INVALID` for truncated/corrupt frames.
 ///
 /// # Safety
 /// `dng_bytes` must be valid for `dng_len` readable bytes; non-null output pointers must be writable.

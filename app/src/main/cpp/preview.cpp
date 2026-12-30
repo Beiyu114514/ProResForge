@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-// zip 分支的诊断日志(与 dngzip.cpp 同一出口:native-lib 的 pf_av_log)。
+// RAW 分支的诊断日志(统一出口:native-lib 的 pf_av_log)。
 // libavutil/log.h 没有 extern "C" 保护,必须自己包(否则 C++ 符号链接不上)。
 extern "C" {
 #include <libavutil/log.h>
@@ -226,7 +226,7 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
     if (fd < 0) return result;
 
     // R10-7:fd 契约 §2 —— native 拥有它,用完 close。正常路径在 cleanup 尾部
-    // close;但 mem_write 的 vector::insert / LibRaw 解码分配会抛 bad_alloc,
+    // close;但 mem_write 的 vector::insert 等堆分配可能抛 bad_alloc,
     // 异常跳过 goto cleanup(native-lib.cpp 的 catch 把异常收成「返回 null」,
     // Kotlin 的 MediaProbe 只在 Java 异常时 close —— 这条路 Java 侧看到的是
     // 正常 null,fd 就漏了)。用栈展开保证 close:goto/return 之前 close 过的

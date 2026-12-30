@@ -17,5 +17,7 @@ rayon = "1.10"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# FFI entry points rely on std::panic::catch_unwind so any unexpected panic returns
+# PRF_RS_INVALID instead of aborting the host Android app process.
+panic = "unwind"
 strip = false

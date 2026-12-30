@@ -42,7 +42,7 @@
 | 输出 | MP4·H.264 · MP4·H.265(可选 10bit) · WebM·VP9 · MOV·ProRes 422(HQ) 母版 |
 | 质量 | 三档预设(高/中/低)→ CRF/CQ;约 20 种分辨率/帧率选项(原始、1080p、720p、50%、25%、60/30/24fps) |
 | LUT | `.cube`(3D,任意点数)、`.3dl`;强度 0–100%;自动识别 `LUT_3D_SIZE`;前后对比预览 |
-| 音频 | 保留直通(自动加 aac_adtstoasc 等 bsf)/ 重编码 AAC / 丢弃 |
+| 音频 | 保留直通(自动加 aac_adtstoasc 等 bsf)/ 重编码 AAC(MP4·MOV)/ 丢弃；WebM 仅支持 Opus/Vorbis 直通拷贝或丢弃 |
 | 方向 | 按 display matrix 自动旋转(ProRes 常见横拍竖存) |
 | 色彩 | 输出流写 `bt709` 等 tag;DNG zip 可选内置 Apple Log(Rec.2020)映射;HDR(HLG/PQ)输入给提示,建议先套 tonemap LUT |
 | 其它 | 输出 moov 前置(faststart)、队列可取消(整队取消/单个任务取消)、历史记录、分享输出 |
@@ -198,26 +198,25 @@ ProResForge/
 - `hevc_mediacodec` 10bit 仅部分 SoC 支持;不支持的设备回退 `libx265`(慢,但正确)
 - 队列只存在于内存(JobBus):进程被杀后未完成任务不恢复,但已完成的记录已写入历史;
   通知栏/任务页可单个或整队取消
-- **DNG 序列 zip 是后台慢活,不是实时**:LibRaw 解 raw + prores_ks;ProRes 编码侧已通过
-  构建期补丁把 `prores_ks` 逐 slice trellis 码控搜索改为抽样二分帧级码控(宿主实测编码
-  快 6–21×,输出体积/质量基本持平,详见 `docs/INTERFACES.md` §10.7.4),剩余大头主要是
-  LibRaw 解马赛克(AHD 精细档 4K 每帧 1–4s,900 帧约 15–60 分钟;1080p 均衡档约
-  3–8fps,900 帧 < 20 分钟)。相机侧导出的 zip 建议直接选「快速/均衡 + 1080p」,
-  界面上有时长预估
-- 计划:**TODO** 波形/直方图监看、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听;
-  M6 之后再做多线程解马赛克与 MotionCam `.mcraw` 直读(契约 §10)
+- **RAW 序列(`.mcraw` / DNG 序列 zip)已由内置 Rust NEON 条带融合引擎承担**:
+  早期的 LibRaw + `dngzip.cpp` + `prores_ks` 管线已全面退役并移除(`crates/prf-dng-engine`
+  负责纯 Rust ZIP64/DEFLATE、`.mcraw` 直读、Bayer CFA & LinearRaw 解码、Apple Log OETF、
+  `.cube` 3D LUT 与 ProRes 422/4444 编码;详见 `docs/INTERFACES.md` §12)。三档画质分别为:
+  `快速`(2×2 半尺寸)、`均衡`(5×5 Malvar-He-Cutler NEON 全尺寸)、`精细`(5×5 方向自适应
+  Hamilton-Adams + 色差插值全尺寸)。4K 长序列仍属高负载后台任务,界面上提供时长预估
+- **WebM(VP9)音频限制**:当前构建未内置 Opus/Vorbis 编码器,WebM 容器仅支持源为 Opus/Vorbis
+  时的直通拷贝(`copy`)或丢弃音轨(`drop`);若对非 Opus/Vorbis 源强行保留/转 AAC 会显式报错,
+  不会静默丢弃音轨
+- 计划:**TODO** 波形/直方图监看、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
 
-### DNG 序列 zip 验收口径(`docs/INTERFACES.md` §10.7)
+### DNG 序列 zip / `.mcraw` 验收口径(`docs/INTERFACES.md` §10.8 / §12)
 
-- 输出 `.mov`、`prores_ks profile=hq`(按名)、`yuv422p10le`;输出帧数 == zip 内
-  `frame-NNNNN.dng` 帧数(md5 计数);`duration == nb_frames/fps`
-- 灰卡/白卡中性片 vs 桌面 LibRaw+ffmpeg 同参数:PSNR ≥ 40dB
-- zip → 媒体信息非空(正确的 w/h/nb_frames);非 DNG zip → 「不可解析」
-- 预览按帧号取帧(帧号即 seek),JPEG 与转码首帧一致
-- arm64 1080p60 900 帧 < 20 分钟;4K 900 帧 < 90 分钟(P50/均衡档)
-- 全程内存按分辨率分档:1080p ≤ 400MB / 4K ≤ 500MB(4096×3072 四线程实测 VmHWM 496MB,
-  预算 kBudget=1GB 由「单帧峰值 ≈ rgb×2.95+16MB」反推线程数),900 帧无 OOM;取消在帧边界生效(留残片,与既有行为一致)
-- 既有 .mov/.mxf 回归用用例不改动地全过
+- 输出 `.mov`(Rust ProRes 422 HQ `apch` / `yuv422p10le`,或 4444 `ap4h`);输出帧数 == 源序列帧数;
+  `duration == nb_frames/fps`
+- 灰卡/白卡中性片与标准色彩参考(Apple Log 锚点、Rec.709/Rec.2020 矩阵)校验通过(PSNR ≥ 40dB)
+- zip / `.mcraw` → 媒体信息非空(正确的 w/h/nb_frames);非 RAW zip → 「不可解析」
+- 预览按帧号取帧(帧号即 seek),JPEG 与转码首帧色彩同源
+- 取消在帧边界生效(清理残片),既有 `.mov`/`.mxf` 回归用例保持通过
 
 ## 8. 反馈与支持
 

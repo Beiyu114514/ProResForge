@@ -13,7 +13,7 @@ object FormatCatalog {
             vcodec = "h264_mediacodec",
             pixFmt = "yuv420p",
             supports10Bit = false,
-            audioModes = listOf(AudioMode.COPY, AudioMode.AAC),
+            audioModes = listOf(AudioMode.COPY, AudioMode.AAC, AudioMode.DROP),
             crfHigh = 18, crfMedium = 23, crfLow = 28,
             vp9CqHigh = 0, vp9CqMedium = 0, vp9CqLow = 0
         ),
@@ -22,7 +22,7 @@ object FormatCatalog {
             vcodec = "hevc_mediacodec",
             pixFmt = "yuv420p",
             supports10Bit = true,
-            audioModes = listOf(AudioMode.COPY, AudioMode.AAC),
+            audioModes = listOf(AudioMode.COPY, AudioMode.AAC, AudioMode.DROP),
             crfHigh = 20, crfMedium = 25, crfLow = 30,
             vp9CqHigh = 0, vp9CqMedium = 0, vp9CqLow = 0
         ),
@@ -31,7 +31,9 @@ object FormatCatalog {
             vcodec = "libvpx-vp9",
             pixFmt = "yuv420p",
             supports10Bit = false,
-            audioModes = listOf(AudioMode.COPY, AudioMode.AAC),
+            // WebM 容器仅接受 Opus/Vorbis 音频，不接受 AAC；当前构包未启用 Opus/Vorbis 编码器，
+            // 故仅提供 COPY(源为 Opus/Vorbis 时直通)与 DROP(丢弃音轨)。
+            audioModes = listOf(AudioMode.COPY, AudioMode.DROP),
             crfHigh = 0, crfMedium = 0, crfLow = 0,
             vp9CqHigh = 20, vp9CqMedium = 32, vp9CqLow = 40
         ),
@@ -41,8 +43,8 @@ object FormatCatalog {
             pixFmt = "yuv422p10le",
             // ProRes 输出恒为 10bit(由 pixfmt 承载),没有可选开关
             supports10Bit = false,
-            // quicktime 支持 aac/pcm;copy 仅在源音频被 mov 容器接受时有效,引擎侧自动降级
-            audioModes = listOf(AudioMode.COPY, AudioMode.AAC),
+            // quicktime 支持 aac/pcm;copy 仅在源音频被 mov 容器接受时有效,不兼容时自动降级 AAC
+            audioModes = listOf(AudioMode.COPY, AudioMode.AAC, AudioMode.DROP),
             // prores_ks 无 CRF,三档字段为 0、被忽略
             crfHigh = 0, crfMedium = 0, crfLow = 0,
             vp9CqHigh = 0, vp9CqMedium = 0, vp9CqLow = 0

@@ -150,6 +150,42 @@ static void test_filtergraph() {
     d.clear();
     pf_append_lut3d(d, "/a.cube", 0.0, "gbrp", false);
     assert(d.empty());
+
+    // pf_is_raw_source / pf_build_transcode_filter_descr:
+    // mcraw / mcraw_noshade 与 dngzip 必须走一致的 RAW filtergraph 路径
+    assert(pf_is_raw_source("dngzip"));
+    assert(pf_is_raw_source("mcraw"));
+    assert(pf_is_raw_source("mcraw_noshade"));
+    assert(!pf_is_raw_source(""));
+    assert(!pf_is_raw_source("video"));
+
+    for (const char *raw_mode : {"dngzip", "mcraw", "mcraw_noshade"}) {
+        // 1) Apple Log + .3dl LUT 回退: 在 gbrp16le 域直接套 LUT，加 bt2020nc，不插冗余 fps
+        const std::string g_al = pf_build_transcode_filter_descr(
+            raw_mode, "applelog", "lanczos", "/tmp/look.3dl", 1.0,
+            30000, 1001, "yuv420p10le", 10, 0, false, 1920, 1080, false, false);
+        assert(g_al == "[in]setsar=1,lut3d=file=/tmp/look.3dl:interp=tetrahedral,scale=out_color_matrix=bt2020nc,format=yuv420p10le[out]");
+        assert(g_al.find("fps=") == std::string::npos);
+
+        // 2) Apple Log 无 LUT + libavfilter>=10 (bt2020 短名)
+        const std::string g_al10 = pf_build_transcode_filter_descr(
+            raw_mode, "applelog", "lanczos", "", 0.0,
+            24, 1, "yuv422p10le", 10, 0, false, 3840, 2160, false, true);
+        assert(g_al10 == "[in]setsar=1,scale=out_color_matrix=bt2020,format=yuv422p10le[out]");
+
+        // 3) 线性 RAW 8bit + .3dl LUT: 先转 gbrp 再套 LUT，最后转 yuv420p，无冗余 fps
+        const std::string g_8b = pf_build_transcode_filter_descr(
+            raw_mode, "none", "lanczos", "/tmp/look.3dl", 0.5,
+            25, 1, "yuv420p", 8, 0, false, 1920, 1080, false, false);
+        assert(g_8b == "[in]setsar=1,format=gbrp,split=2[a][b];[a]lut3d=file=/tmp/look.3dl:interp=tetrahedral[ga];[ga][b]blend=all_mode=normal:all_opacity=0.5000,format=yuv420p[out]");
+        assert(g_8b.find("fps=") == std::string::npos);
+    }
+
+    // 4) 普通视频(非 RAW): 仍按 format=yuv -> lut3d -> format=yuv + fps 路径
+    const std::string g_vid = pf_build_transcode_filter_descr(
+        "", "applelog", "lanczos", "/tmp/look.3dl", 1.0,
+        30, 1, "yuv420p", 8, 0, false, 1920, 1080, false, false);
+    assert(g_vid == "[in]setsar=1,format=yuv420p,format=gbrp,lut3d=file=/tmp/look.3dl:interp=tetrahedral,format=yuv420p,fps=30/1[out]");
     std::printf("[ok] pf_filtergraph\n");
 }
 

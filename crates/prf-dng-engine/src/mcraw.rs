@@ -430,8 +430,14 @@ impl McrawReader {
                     let num_audio = i64::from_le_bytes(hdr[0..8].try_into().unwrap());
                     let start_ts_ms = i64::from_le_bytes(hdr[8..16].try_into().unwrap());
                     if num_audio > 0 && num_audio <= 5_000_000 {
-                        let byte_len = (num_audio as usize).saturating_mul(16);
-                        if pos + 16 + (byte_len as u64) <= self.file_len {
+                        let Some(byte_len) = (num_audio as usize).checked_mul(16) else {
+                            pos = payload_end;
+                            continue;
+                        };
+                        let table_end = pos
+                            .checked_add(16)
+                            .and_then(|v| v.checked_add(byte_len as u64));
+                        if table_end.map_or(false, |end| end <= self.file_len) {
                             let mut raw = vec![0u8; byte_len];
                             self.read_exact_at(pos + 16, &mut raw)?;
                             let mut aoffs = Vec::with_capacity(num_audio as usize);
@@ -511,7 +517,11 @@ impl McrawReader {
         if (bsize as usize) > MAX_FRAME_BYTES {
             return Err(EngineError::invalid("mcraw frame payload exceeds limit"));
         }
-        let meta_off = entry.offset + 8 + bsize as u64;
+        let meta_off = entry
+            .offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(bsize as u64))
+            .ok_or_else(|| EngineError::invalid("mcraw frame metadata offset overflow"))?;
         let (mtype, msize) = self.read_item_header(meta_off)?;
         if mtype != TYPE_METADATA {
             return Err(EngineError::invalid(format!(
@@ -521,7 +531,10 @@ impl McrawReader {
         if (msize as usize) > MAX_JSON_BYTES {
             return Err(EngineError::invalid("mcraw frame JSON exceeds limit"));
         }
-        Ok(4 + bsize as usize + msize as usize)
+        4usize
+            .checked_add(bsize as usize)
+            .and_then(|v| v.checked_add(msize as usize))
+            .ok_or_else(|| EngineError::invalid("mcraw frame blob size overflow"))
     }
 
     /// Thread-safe: read compressed RAW payload + frame metadata JSON into caller-provided `dst`
@@ -540,7 +553,13 @@ impl McrawReader {
         if (bsize as usize) > MAX_FRAME_BYTES {
             return Err(EngineError::invalid("mcraw frame payload exceeds limit"));
         }
-        let meta_off = entry.offset + 8 + bsize as u64;
+        let raw_data_off = entry
+            .offset
+            .checked_add(8)
+            .ok_or_else(|| EngineError::invalid("mcraw frame payload offset overflow"))?;
+        let meta_off = raw_data_off
+            .checked_add(bsize as u64)
+            .ok_or_else(|| EngineError::invalid("mcraw frame metadata offset overflow"))?;
         let (mtype, msize) = self.read_item_header(meta_off)?;
         if mtype != TYPE_METADATA {
             return Err(EngineError::invalid(format!(
@@ -550,15 +569,23 @@ impl McrawReader {
         if (msize as usize) > MAX_JSON_BYTES {
             return Err(EngineError::invalid("mcraw frame JSON exceeds limit"));
         }
-        let total = 4 + bsize as usize + msize as usize;
+        let raw_end = 4usize
+            .checked_add(bsize as usize)
+            .ok_or_else(|| EngineError::invalid("mcraw frame blob size overflow"))?;
+        let total = raw_end
+            .checked_add(msize as usize)
+            .ok_or_else(|| EngineError::invalid("mcraw frame blob size overflow"))?;
         if dst.len() < total {
             return Err(EngineError::nomem(
                 "mcraw blob destination buffer too small",
             ));
         }
+        let meta_data_off = meta_off
+            .checked_add(8)
+            .ok_or_else(|| EngineError::invalid("mcraw frame JSON offset overflow"))?;
         dst[0..4].copy_from_slice(&bsize.to_le_bytes());
-        self.read_exact_at(entry.offset + 8, &mut dst[4..4 + bsize as usize])?;
-        self.read_exact_at(meta_off + 8, &mut dst[4 + bsize as usize..total])?;
+        self.read_exact_at(raw_data_off, &mut dst[4..raw_end])?;
+        self.read_exact_at(meta_data_off, &mut dst[raw_end..total])?;
         Ok(total)
     }
 
@@ -580,11 +607,20 @@ impl McrawReader {
             return Err(EngineError::invalid("mcraw frame blob truncated"));
         }
         let raw_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
-        if 4 + raw_len > blob.len() {
+        if raw_len > MAX_FRAME_BYTES {
+            return Err(EngineError::invalid("mcraw frame blob payload exceeds limit"));
+        }
+        let raw_end = 4usize
+            .checked_add(raw_len)
+            .ok_or_else(|| EngineError::invalid("mcraw frame blob length overflow"))?;
+        if raw_end > blob.len() {
             return Err(EngineError::invalid("mcraw frame blob length mismatch"));
         }
-        let raw_bytes = &blob[4..4 + raw_len];
-        let json_bytes = &blob[4 + raw_len..];
+        let raw_bytes = &blob[4..raw_end];
+        let json_bytes = &blob[raw_end..];
+        if json_bytes.len() > MAX_JSON_BYTES {
+            return Err(EngineError::invalid("mcraw frame blob JSON exceeds limit"));
+        }
         let json = parse_json(json_bytes)?;
         let fmeta = parse_frame_meta(&json, 0)?;
         let dng_meta = build_dng_metadata(&self.container, &fmeta)?;
@@ -665,19 +701,24 @@ impl McrawReader {
             }
             let start = pcm_bytes.len();
             pcm_bytes.resize(new_len, 0);
-            self.read_exact_at(aoff.offset + 8, &mut pcm_bytes[start..new_len])?;
+            let audio_data_off = aoff
+                .offset
+                .checked_add(8)
+                .ok_or_else(|| EngineError::invalid("mcraw audio offset overflow"))?;
+            self.read_exact_at(audio_data_off, &mut pcm_bytes[start..new_len])?;
 
             // Optional trailing AUDIO_DATA_METADATA item carrying exact nanosecond start timestamp.
             if i == 0 {
-                let meta_off = aoff.offset + 8 + asize as u64;
-                if meta_off + 16 <= self.file_len {
-                    if let Ok((mtype, msize)) = self.read_item_header(meta_off) {
-                        if mtype == TYPE_AUDIO_DATA_METADATA && msize >= 8 {
-                            let mut ts_buf = [0u8; 8];
-                            if self.read_exact_at(meta_off + 8, &mut ts_buf).is_ok() {
-                                let ts = i64::from_le_bytes(ts_buf);
-                                if ts > 0 {
-                                    first_audio_ts_ns = Some(ts);
+                if let Some(meta_off) = audio_data_off.checked_add(asize as u64) {
+                    if meta_off.checked_add(16).map_or(false, |end| end <= self.file_len) {
+                        if let Ok((mtype, msize)) = self.read_item_header(meta_off) {
+                            if mtype == TYPE_AUDIO_DATA_METADATA && msize >= 8 {
+                                let mut ts_buf = [0u8; 8];
+                                if self.read_exact_at(meta_off + 8, &mut ts_buf).is_ok() {
+                                    let ts = i64::from_le_bytes(ts_buf);
+                                    if ts > 0 {
+                                        first_audio_ts_ns = Some(ts);
+                                    }
                                 }
                             }
                         }
@@ -1073,5 +1114,60 @@ mod tests {
             .collect();
         let (n2, d2, _) = compute_timing(&f303);
         assert_eq!((n2, d2), (30305, 1000));
+    }
+
+    #[test]
+    fn parse_frame_blob_rejects_u32_max_length_without_overflow_panic() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("prf_mcraw_ovf_{}.tmp", std::process::id()));
+        std::fs::write(&path, b"01234567").unwrap();
+        let file = File::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let reader = McrawReader {
+            source: FdSource::Owned(file),
+            file_len: 8,
+            container: McrawContainerMeta {
+                cfa: CfaPattern::RGGB,
+                black_level: [0.0; 4],
+                white_level: 1023.0,
+                color_matrix_1: None,
+                color_matrix_2: None,
+                calibration_matrix_1: None,
+                calibration_matrix_2: None,
+                forward_matrix_1: None,
+                forward_matrix_2: None,
+                illuminant_1: 21,
+                illuminant_2: 17,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                disable_shading_map: false,
+            },
+            frames: Vec::new(),
+            audio_offsets: Vec::new(),
+            audio_start_ts_ms: 0,
+            audio_is_float: false,
+            probe: McrawProbeInfo {
+                width: 0,
+                height: 0,
+                nb_frames: 0,
+                duration_us: 0,
+                fps_num: 0,
+                fps_den: 0,
+                has_audio: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                audio_is_float: false,
+            },
+        };
+        // On 32-bit targets `4 + u32::MAX as usize` wraps to 3 <= blob.len(); must return Err.
+        for bad_len in [u32::MAX, u32::MAX - 3, (MAX_FRAME_BYTES as u32) + 1] {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&bad_len.to_le_bytes());
+            blob.extend_from_slice(b"{}");
+            let err = reader
+                .parse_frame_blob(&blob)
+                .expect_err("malicious raw_len must fail cleanly");
+            assert_eq!(err.ffi_code(), 2);
+        }
     }
 }

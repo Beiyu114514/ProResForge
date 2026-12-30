@@ -1088,68 +1088,29 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
 {
     // [in]/[out] 标签把解析出的链连到手动创建的 buffersrc("in")/buffersink("out"):
     // 没有标签时 parse_ptr 不会自动连线,avfilter_graph_config 会报 pad 未连接。
-    std::string d = "[in]";
-    char b[160];
-
-    pf_append_rotation(d, rotation);
-
-    if (need_scale) {
-        const std::string flags = spec.get(SpecKeys::kScaleFlags);
-        std::snprintf(b, sizeof(b), "scale=%d:%d:flags=%s,", out_w, out_h,
-                      flags.empty() ? "lanczos" : flags.c_str());
-        d += b;
-    }
-
-    d += "setsar=1,";
-
-    // Apple Log 曲线已在 dng_decode_to_gbrp16_frame 解包时通过 128 KiB 查表
-    // 烘进 gbrp16le;此处不再插入 format=gbrp16 / lutrgb 节点。
-    // DNG zip 源进入滤镜图时本就是 gbrp16le:若有 LUT 则留在 RGB 域直接套用,
-    // 再统一转为目标 YUV(applelog 走 out_color_matrix=bt2020nc),消除旧路径
-    // RGB→YUV(bt2020nc)→RGB→LUT→YUV 的有损往返。
-    const bool zip_src = spec.get(SpecKeys::kSource) == "dngzip";
-    const bool applelog = zip_src && spec.get(SpecKeys::kDngMap) == "applelog";
-
     const char *pf = av_get_pix_fmt_name(out_fmt);
     const std::string pfname = (pf && *pf) ? pf : "yuv420p";
-
-    const std::string lut = spec.get(SpecKeys::kLut);
-    const double intensity = spec.get_d(SpecKeys::kLutIntensity, 1.0);
-    const bool use_lut = !skip_lut && !lut.empty() && intensity > 0.0;
-
-    if (zip_src) {
-        if (use_lut) {
-            // applelog 固定在 16-bit gbrp16le 域套 LUT(与预览同精度);
-            // 普通 DNG zip 10bit+ 走 gbrp16le(零转换),8bit 走 gbrp。
-            const char *rgb = (applelog || pix_depth(out_fmt) >= 10) ? nullptr : "gbrp";
-            pf_append_lut3d(d, lut, intensity, rgb, false);
-        }
 #if LIBAVFILTER_VERSION_MAJOR >= 10
-        if (applelog) d += "scale=out_color_matrix=bt2020,";
+    const bool use_bt2020_short_name = true;
 #else
-        if (applelog) d += "scale=out_color_matrix=bt2020nc,";
+    const bool use_bt2020_short_name = false;
 #endif
-        d += "format=" + pfname + ",";
-    } else {
-        d += "format=" + pfname + ",";
-        // LUT(lut3d 只接受 RGB planar,普通容器需要一次 YUV→RGB→YUV 往返)
-        if (use_lut) {
-            const char *rgb = (pix_depth(out_fmt) >= 10) ? "gbrp16" : "gbrp";
-            pf_append_lut3d(d, lut, intensity, rgb, intensity < 0.999);
-            d += "format=" + pfname + ",";
-        }
-    }
-
-    // DNG zip 源本身已是严格 CFR(time_base=1/fps, pts=0,1,2,...),
-    // 跳过冗余的 fps 滤镜既减少帧缓冲拷贝,也避免 AVFrame 引用计数被扣留。
-    if (!zip_src && fps_num > 0 && fps_den > 0) {
-        std::snprintf(b, sizeof(b), "fps=%d/%d,", fps_num, fps_den);
-        d += b;
-    }
-
-    while (!d.empty() && (d.back() == ',' || d.back() == ';')) d.erase(d.size() - 1);
-    d += "[out]";
-    return d;
+    return pf_build_transcode_filter_descr(
+        spec.get(SpecKeys::kSource),
+        spec.get(SpecKeys::kDngMap),
+        spec.get(SpecKeys::kScaleFlags),
+        spec.get(SpecKeys::kLut),
+        spec.get_d(SpecKeys::kLutIntensity, 1.0),
+        fps_num,
+        fps_den,
+        pfname,
+        pix_depth(out_fmt),
+        rotation,
+        need_scale,
+        out_w,
+        out_h,
+        skip_lut,
+        use_bt2020_short_name);
 }
 
 bool container_takes_audio(const AVOutputFormat *ofmt, enum AVCodecID id)
@@ -1907,11 +1868,11 @@ int run_transcode(const TranscodeParams &params)
     if (audio_mode.empty()) audio_mode = "copy";
     int faststart = (int)spec.get_i(SpecKeys::kFastStart, 1LL);
 
-    // DNG zip / MotionCam .mcraw 开关先于 avformat_open_input 判定(契约 §10.3)
+    // DNG zip / MotionCam .mcraw 开关先于 avformat_open_input 判定(契约 §10.3 / §12)
     const std::string src_mode = spec.get(SpecKeys::kSource);
     const bool mcraw_no_shade = (src_mode == "mcraw_noshade");
     const bool mcraw_src = (src_mode == "mcraw") || mcraw_no_shade;
-    const bool zip_src = (src_mode == "dngzip") || mcraw_src;
+    const bool zip_src = pf_is_raw_source(src_mode);
     if (zip_src) {
         {
             long v = spec.get_l(SpecKeys::kDngQuality, 1LL);
@@ -1990,10 +1951,11 @@ int run_transcode(const TranscodeParams &params)
 
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
         // 优先尝试 Rust 条带融合引擎(端到端零大帧中间缓冲):
-        //   * ProRes 422(Proxy/LT/Standard/HQ):首帧完整试编并缓存 seed_rs_pkt,直出 icpf 包;
+        //   * ProRes 422(Proxy/LT/Standard/HQ)与 4444:首帧完整试编并缓存 seed_rs_pkt,直出 icpf 包;
         //   * H.265/H.264/VP9 等其他编码家族:先探首帧几何与格式兼容性(rs_yuv_candidate),
-        //     编码器选定 pix_fmt 后再对首帧试解 YUV(use_rust_yuv),直喂硬编/软编、跳过 LibRaw 与 filtergraph。
-        // 任一不支持项均在写出容器字节前 100% 无损回退(dngzip 回退 LibRaw,mcraw 回退 Rust GBRP16+FFmpeg)。
+        //     编码器选定 pix_fmt 后再对首帧试解 YUV(use_rust_yuv),直喂硬编/软编、跳过 filtergraph。
+        // 任一不支持项(如 .3dl LUT 或非支持 YUV 格式)均在写出容器字节前 100% 无损回退
+        // Rust GBRP16 + FFmpeg filtergraph。
         {
             const bool want_rs_prores =
                 fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
@@ -2253,7 +2215,7 @@ int run_transcode(const TranscodeParams &params)
         oc->pb = out_pb;
         oc->flags |= AVFMT_FLAG_CUSTOM_IO;
 
-        // 解码器(DNG zip 分支没有 FFmpeg 视频解码器:帧由 LibRaw 出,type 是 rgb48le)
+        // 解码器(RAW 序列分支没有 FFmpeg 视频解码器:帧由 Rust 引擎输出)
         if (!zip_src) {
             const AVCodec *dcodec = avcodec_find_decoder(v_ist->codecpar->codec_id);
             if (!dcodec) {
@@ -2292,7 +2254,7 @@ int run_transcode(const TranscodeParams &params)
         int src_w = 0;
         int src_h = 0;
         if (zip_src) {
-            // DNG 帧没有容器旋转信息(传感器方向由相机侧处理),src 即 LibRaw 输出尺寸
+            // RAW 帧没有容器旋转信息(传感器方向由相机侧处理),src 即 Rust RAW 解码输出尺寸
             src_w = zip_w;
             src_h = zip_h;
         } else {
@@ -2835,7 +2797,7 @@ int run_transcode(const TranscodeParams &params)
                 v_ost->codecpar->color_primaries = AVCOL_PRI_BT2020;
                 v_ost->codecpar->color_trc = AVCOL_TRC_UNSPECIFIED;
             } else {
-                // 契约 §10.3:LibRaw 出的是 16bit sRGB,输出按 bt709 primaries/trc 打标
+                // 契约 §10.3 / §12:Rust 线性模式输出 sRGB,按 bt709 primaries/trc 打标
                 if (v_ost->codecpar->color_primaries == AVCOL_PRI_UNSPECIFIED)
                     v_ost->codecpar->color_primaries = AVCOL_PRI_BT709;
                 if (v_ost->codecpar->color_trc == AVCOL_TRC_UNSPECIFIED)
@@ -2861,9 +2823,25 @@ int run_transcode(const TranscodeParams &params)
         }
         if (astream >= 0 && a_ist && audio_mode != "drop") {
             enum AVCodecID aid = a_ist->codecpar->codec_id;
+            const char *cname = (oc->oformat && oc->oformat->name) ? oc->oformat->name : "unknown";
+            const char *aname = avcodec_get_name(aid);
 
             if (audio_mode == "copy" && !container_takes_audio(oc->oformat, aid)) {
-                audio_mode = "aac"; // 容器不匹配自动降级
+                if (container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) {
+                    av_log(nullptr, AV_LOG_INFO,
+                           "transcode: audio codec '%s' cannot copy into '%s', auto fallback to AAC\n",
+                           aname ? aname : "unknown", cname);
+                    audio_mode = "aac"; // 容器支持 AAC 时自动降级
+                } else {
+                    // 例如 WebM 仅接受 Opus/Vorbis，当前构建未内置 Opus/Vorbis 编码器；
+                    // 拒绝静默丢弃用户请求的音轨，明确返回不支持(RC_UNSUPPORTED=2)。
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: container '%s' does not accept audio codec '%s' for copy "
+                           "and does not support AAC fallback; select 'drop' audio or use MP4/MOV\n",
+                           cname, aname ? aname : "unknown");
+                    result = 2;
+                    goto done;
+                }
             }
 
             // PCM 族不能 copy 进 MP4(sowt/in24/in32 等是 MOV tag,MP4 只认压缩音频)
@@ -2872,18 +2850,23 @@ int run_transcode(const TranscodeParams &params)
             // 覆盖整个 PCM 块。
             if (audio_mode == "copy") {
                 bool is_pcm = (aid >= AV_CODEC_ID_FIRST_AUDIO && aid < AV_CODEC_ID_ADPCM_IMA_QT);
-                bool is_mp4 = (std::strcmp(oc->oformat->name, "mp4") == 0 || 
+                bool is_mp4 = (std::strcmp(oc->oformat->name, "mp4") == 0 ||
                               std::strcmp(oc->oformat->name, "ipod") == 0 ||
                               std::strcmp(oc->oformat->name, "m4v") == 0);
                 if (is_pcm && is_mp4) {
-                    av_log(nullptr, AV_LOG_INFO, 
+                    av_log(nullptr, AV_LOG_INFO,
                            "transcode: PCM audio cannot copy to MP4, auto fallback to AAC\n");
                     audio_mode = "aac";
                 }
             }
 
             if (audio_mode == "aac" && !container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) {
-                audio_mode = "drop";
+                av_log(nullptr, AV_LOG_ERROR,
+                       "transcode: container '%s' does not support AAC audio; "
+                       "select 'copy' (Opus/Vorbis source) or 'drop' audio\n",
+                       cname);
+                result = 2;
+                goto done;
             }
 
             if (audio_mode == "copy") {
@@ -3048,8 +3031,8 @@ int run_transcode(const TranscodeParams &params)
 
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
         // 编码器已选定目标像素格式 enc_fmt:若此前探针认为可走 Rust YUV 直出,
-        // 此处对首帧执行完整试解直写 seed_frame.avf,成功则彻底跳过 LibRaw 与 AVFilterGraph;
-        // 失败(或编码器选了非支持格式如 yuv444p10le)则无感回退 LibRaw 首帧解码。
+        // 此处对首帧执行完整试解直写 seed_frame.avf,成功则彻底跳过 AVFilterGraph;
+        // 失败(或编码器选了非支持格式如 yuv422p)则无感回退 Rust GBRP16 + filtergraph 首帧解码。
         if (zip_src && !use_rust_prores && rs_yuv_candidate) {
             if (rs_guard.sess && map_rust_pix_fmt(enc_fmt, rs_pix_fmt)) {
                 seed_frame.avf = av_frame_alloc();
@@ -3217,7 +3200,7 @@ int run_transcode(const TranscodeParams &params)
             }
             char bargs[512];
             if (zip_src) {
-                // LibRaw 直写 gbrp16le(applelog 已在解包时查表烘焙),time_base=1/fps,sar=1
+                // Rust RAW 引擎直写 gbrp16le(applelog 已在解包时烘焙),time_base=fps_den/fps_num,sar=1
                 std::snprintf(bargs, sizeof(bargs),
                               "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
                               zip_w, zip_h, (int)AV_PIX_FMT_GBRP16LE, fps_den, fps_num, 1, 1);

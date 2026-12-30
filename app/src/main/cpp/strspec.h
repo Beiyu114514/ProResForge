@@ -26,10 +26,10 @@
 //   audio=copy
 //   faststart=1
 //   title=
-//   src=dngzip              # DNG 序列 zip(MotionCam),见契约 §10;缺省 = 普通容器
-//   dngq=1                  # 0 快速/1 均衡/2 精细(仅 src=dngzip 有效)
-//   dngcolor=camera         # camera/auto/d65(仅 src=dngzip 有效)
-//   dngmap=none             # none/applelog(仅 src=dngzip 有效)
+//   src=dngzip              # RAW 序列源(dngzip / mcraw / mcraw_noshade),见契约 §10/§12;缺省 = 普通容器
+//   dngq=1                  # 0 快速/1 均衡/2 精细(仅 RAW 序列源有效)
+//   dngcolor=camera         # camera/auto/d65(仅 RAW 序列源有效)
+//   dngmap=none             # none/applelog(仅 RAW 序列源有效)
 //
 // 约定:
 //   * 键名区分大小写;value 可以含 '='(只按第一个 '=' 切分)。
@@ -74,12 +74,12 @@ struct SpecKeys {
     static const char *kAudio;        // audio    copy/aac/drop
     static const char *kFastStart;    // faststart 0/1
     static const char *kTitle;        // title   可空
-    static const char *kSource;       // src     dngzip = DNG 序列 zip(契约 §10)
-    static const char *kDngQuality;   // dngq    0 快速/1 均衡/2 精细(仅 src=dngzip)
-    static const char *kDngColor;     // dngcolor camera/auto/d65(仅 src=dngzip)
-    static const char *kDngMap;       // dngmap none/applelog(仅 src=dngzip)
-    static const char *kDngThreads;   // dngthreads 并行解码线程数,0=按内存预算自动(仅 src=dngzip)
-    static const char *kDngDepth;     // dngdepth  预取深度(已解码帧排队数),0=自动(仅 src=dngzip)
+    static const char *kSource;       // src     dngzip / mcraw / mcraw_noshade(契约 §10/§12)
+    static const char *kDngQuality;   // dngq    0 快速/1 均衡/2 精细(仅 RAW 序列源)
+    static const char *kDngColor;     // dngcolor camera/auto/d65(仅 RAW 序列源)
+    static const char *kDngMap;       // dngmap  none/applelog(仅 RAW 序列源)
+    static const char *kDngThreads;   // dngthreads 并行解码线程数,0=按内存预算自动(仅 RAW 序列源)
+    static const char *kDngDepth;     // dngdepth  预取深度(已解码帧排队数),0=自动(仅 RAW 序列源)
 
     // 全部键名(共 27 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
     static const char *const kAll[27];
@@ -297,12 +297,11 @@ inline const char *SpecKeys::kDngThreads = "dngthreads";
 inline const char *SpecKeys::kDngDepth = "dngdepth";
 
 // 键名清单(契约 §3 表顺序,共 27 个);inline 变量,不需要额外的 .cpp 定义。
-//   kSource/kDngQuality/kDngColor/kDngMap 是 DNG 序列 zip(契约 §10)新增的四个键:
-//   src=dngzip 时走 DngZip+LibRaw 单帧解码链;dngq=0|1|2 是 LibRaw 画质档,
+//   kSource/kDngQuality/kDngColor/kDngMap 是 RAW 序列源(dngzip / mcraw / mcraw_noshade,
+//   契约 §10/§12)使用的四个键:由 Rust 条带融合引擎(libprf_dng_engine.a)解码;
+//   dngq=0|1|2 是解马赛克画质档(快速半尺寸 / 均衡 Malvar / 精细方向自适应),
 //   dngcolor=camera|auto|d65 是白平衡档。
-//   kDngThreads/kDngDepth(2026-10-05 补)是并行解码的两个旋钮:解码是整条链里
-//   86% 的耗时(实测 4096x3072 BALANCED:read 0.056s / decode 0.351s),不并行就只能
-//   跑满一个核;0 表示按「内存预算 / 单帧峰值」自动推算,见 transcode.cpp 定参处。
+//   kDngThreads/kDngDepth 控制并行解码线程与队列预取深度;0 表示自动推导。
 inline const char *const SpecKeys::kAll[27] = {
     SpecKeys::kVideoCodec, SpecKeys::kPixFmt, SpecKeys::kWidth, SpecKeys::kHeight,
     SpecKeys::kFpsNum, SpecKeys::kFpsDen, SpecKeys::kRateControl, SpecKeys::kCrf,

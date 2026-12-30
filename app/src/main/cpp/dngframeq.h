@@ -1,20 +1,13 @@
 // dngframeq.h
 //
-// DNG 序列 zip 的**并行帧解码队列**(契约 §10.3 的性能支柱)。
+// RAW 序列(DNG 序列 zip / MotionCam .mcraw)的**并行帧解码队列**(契约 §10.7 / §12)。
 //
-// 为什么需要它:zip 路径原来是「read_frame → LibRaw decode → sws → encode」全串行,
-// 每帧 0.35s 的解码占掉 ~86% 耗时(实测 4096x3072 BALANCED:read 0.056s / decode 0.351s),
-// 于是整条转码只有一个核在跑,335 帧光解码就要 ~118s(本机 x86_64;arm 设备更慢)。
-//
-// 设计:N-1 个工作线程并行解码(每线程自己的 LibRaw 实例,LibRaw 0.21 各实例互相独立),
-// 主线程只负责「按帧号顺序取解好的帧 → 滤镜图(sws)→ 编码 → 写盘」。解码与编码
-// 天然重叠,多核同时吃满。
+// 设计:N 个工作线程并行预读/解码 RAW 帧(当前由 Rust 引擎 libprf_dng_engine.a 承担,
+// 早期版本曾为 LibRaw;保留模板 FrameQueue<Frame> 与 DngFrameQueue 兼容宿主单测),
+// 主线程按帧号严格有序消费 → 编码/滤镜 → 写盘，让 IO/解码与编码充分重叠。
 //
 // 关键约束与对应做法:
-//   * **内存**:一帧在飞峰值 ≈ rgb 字节数 × 3.0(实测 4096x3072 4096*3072*3*2=72MB
-//     → VmHWM 217MB,即 LibRaw 内部 raw 25MB + image 100MB + dng buf 15.7MB + rgb 72MB,
-//     部分 malloc 块 recycle 后不还给内核)。因此环形队列深度 depth 与线程数都由
-//     「内存预算 / 单帧峰值」推算,而不是无脑开满核(vm_budget_kb 控制)。
+//   * **内存**:环形队列深度 depth 与线程数由「内存预算 / 单帧峰值」推算，避免无界排队 OOM。
 //   * **顺序**:ProRes 需要恒定分辨率与严格递增 pts,所以消费端严格按帧号出队
 //     (槽位带 seq,拒绝读到上一轮的残留 ready)。
 //   * **失败不静默**:任一帧解不开立刻把错误扩散到主线程并唤醒所有等待方
@@ -48,9 +41,7 @@
 // 工作线程用 pthread 显式创建而不是 std::thread:std::thread 拿不到栈大小,
 // 而 Android(bionic)给新建原生线程的默认栈只有 **1MB**
 // (bionic/pthread_create.cpp: PTHREAD_STACK_SIZE_DEFAULT = 1024*1024)。
-// dng_decode_to_rgb48() 把 sizeof(LibRaw)=767,320 的实例放在堆上,避免单个栈对象
-// 吃掉默认栈的大部分空间。这里仍显式给 8MB,为 LibRaw/FFmpeg 的深调用链保留余量
-// (主线程本来就在跑同样的代码)。
+// 这里显式给 8MB，为 Rust/FFmpeg 深调用链保留充足栈余量。
 // std::thread 只作为非 POSIX 平台(如 Windows host 调试)的退路。
 #if defined(__linux__) || defined(__ANDROID__)
 #define PRFQ_USE_PTHREAD 1

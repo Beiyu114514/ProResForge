@@ -108,4 +108,15 @@ class HomeViewModelLogicTest {
         assertNull(compressionSavedPct(0L, 100L))
         assertNull(compressionSavedPct(1000L, 0L))
     }
+
+    @Test
+    fun resolveAudioForFormatClampsUnsupportedAacOnVp9ToDrop() {
+        assertEquals(AudioMode.COPY, resolveAudioForFormat(OutFormat.VP9, AudioMode.COPY))
+        assertEquals(AudioMode.DROP, resolveAudioForFormat(OutFormat.VP9, AudioMode.AAC))
+        assertEquals(AudioMode.DROP, resolveAudioForFormat(OutFormat.VP9, AudioMode.DROP))
+
+        assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.H264, AudioMode.AAC))
+        assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.H265, AudioMode.AAC))
+        assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.PRORES, AudioMode.AAC))
+    }
 }

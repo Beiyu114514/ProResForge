@@ -9,7 +9,7 @@
 //!   Bayer buffer (zero per-frame heap allocation).
 
 use crate::error::{EngineError, Result};
-use crate::tiff_dng::{DataLayout, DngCompression, DngMetadata};
+use crate::tiff_dng::{DataLayout, DngCompression, DngMetadata, MAX_DIM};
 use rayon::prelude::*;
 
 const HUFF_LUT_BITS: usize = 10;
@@ -427,7 +427,7 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             }
             0xC0..=0xC2 => {
                 return Err(EngineError::unsupported(
-                    "Lossy/baseline JPEG marker inside DNG (fallback to LibRaw)",
+                    "Lossy/baseline JPEG marker inside DNG is unsupported",
                 ));
             }
             _ => {}
@@ -439,10 +439,19 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
     if sof_w == 0 || sof_h == 0 || ncomp == 0 {
         return Err(EngineError::invalid("LJpeg missing SOF3"));
     }
+    let max_samples = (MAX_DIM as usize)
+        .checked_mul(MAX_DIM as usize)
+        .and_then(|v| v.checked_mul(4))
+        .unwrap_or(usize::MAX);
     let total_samples = sof_w
         .checked_mul(sof_h)
         .and_then(|v| v.checked_mul(ncomp))
         .ok_or_else(|| EngineError::nomem("LJpeg sample count overflow"))?;
+    if total_samples > max_samples {
+        return Err(EngineError::nomem(format!(
+            "LJpeg decoded sample count {total_samples} exceeds limit"
+        )));
+    }
     let mut out = vec![0u16; total_samples];
     let init_pred: i32 = 1i32 << (precision.saturating_sub(point_transform).saturating_sub(1));
     let row_stride = sof_w * ncomp;
@@ -925,12 +934,21 @@ pub fn unpack_dng_bayer(
         } => {
             let tw = *tile_w as usize;
             let th = *tile_h as usize;
+            if tw == 0 || th == 0 || tw > MAX_DIM as usize || th > MAX_DIM as usize {
+                return Err(EngineError::invalid("Invalid TIFF tile dimensions"));
+            }
             let tiles_x = raw_w.div_ceil(tw);
             let tiles_y = raw_h.div_ceil(th);
-            if offsets.len() < tiles_x * tiles_y {
+            let need_tiles = tiles_x
+                .checked_mul(tiles_y)
+                .ok_or_else(|| EngineError::invalid("Tile grid overflow"))?;
+            if offsets.len() < need_tiles || byte_counts.len() < need_tiles {
                 return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
             }
-            let tile_row_bytes = (tw * meta.bits_per_sample as usize).div_ceil(8);
+            let tile_row_bits = tw
+                .checked_mul(meta.bits_per_sample as usize)
+                .ok_or_else(|| EngineError::invalid("Tile row size overflow"))?;
+            let tile_row_bytes = tile_row_bits.div_ceil(8);
 
             // Split target into disjoint horizontal bands of `th` rows, then parallelize over bands & tiles!
             let mut band_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(tiles_y);
@@ -1189,13 +1207,24 @@ pub fn unpack_dng_linear_rgb(
         } => {
             let tw = *tile_w as usize;
             let th = *tile_h as usize;
+            if tw == 0 || th == 0 || tw > MAX_DIM as usize || th > MAX_DIM as usize {
+                return Err(EngineError::invalid("Invalid TIFF tile dimensions"));
+            }
             let tiles_x = raw_w.div_ceil(tw);
             let tiles_y = raw_h.div_ceil(th);
-            if offsets.len() < tiles_x * tiles_y {
+            let need_tiles = tiles_x
+                .checked_mul(tiles_y)
+                .ok_or_else(|| EngineError::invalid("Tile grid overflow"))?;
+            if offsets.len() < need_tiles || byte_counts.len() < need_tiles {
                 return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
             }
-            let tile_row_samples = tw * spp;
-            let tile_row_bytes = (tile_row_samples * meta.bits_per_sample as usize).div_ceil(8);
+            let tile_row_samples = tw
+                .checked_mul(spp)
+                .ok_or_else(|| EngineError::invalid("Tile row sample overflow"))?;
+            let tile_row_bits = tile_row_samples
+                .checked_mul(meta.bits_per_sample as usize)
+                .ok_or_else(|| EngineError::invalid("Tile row size overflow"))?;
+            let tile_row_bytes = tile_row_bits.div_ceil(8);
 
             let mut band_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(tiles_y);
             let mut rem = target.as_mut_slice();
