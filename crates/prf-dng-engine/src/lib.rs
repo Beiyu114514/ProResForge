@@ -466,4 +466,201 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn clipped_highlight_is_neutral_white_and_10bit_parallel_strip_unpacks_exact() {
+        use crate::color::{DngColorMode, DngMap, FrameColorParams};
+        use crate::demosaic::{demosaic_row_malvar, normalize_bayer_row_padded};
+        use crate::ljpeg::unpack_dng_bayer;
+        use crate::tiff_dng::{CfaPattern, DataLayout, DngCompression, DngMetadata};
+
+        // 128x96 single-strip 10-bit packed DNG (>= 64 rows -> exercises parallel single-strip unpack
+        // AND 8-pixel/10-byte fast unpacker!). Top half = neutral gray midtone, bottom half = blown window
+        // saturating at 812 (78% of 1023-64, triggering LibRaw `adjust_maximum(thr=0.75)`!).
+        let (w, h) = (128usize, 96usize);
+        let bl = 64u16;
+        let wl = 1023u16;
+        let raw_hi = 812u16; // (812 - 64) / (1023 - 64) = 0.780 > 0.75
+        let asn = [0.5f64, 1.0, 0.7];
+        let mut expected = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let cell = ((y & 1) << 1) | (x & 1);
+                let ch = [0, 1, 1, 2][cell];
+                let v = if y < h / 2 {
+                    (bl as f64 + 250.0 * asn[ch]).round() as u16
+                } else {
+                    raw_hi
+                };
+                expected[y * w + x] = v.min(wl);
+            }
+        }
+        let mut packed = Vec::with_capacity(w * h * 10 / 8);
+        for row in expected.chunks_exact(w) {
+            for g in row.chunks_exact(4) {
+                packed.push((g[0] >> 2) as u8);
+                packed.push((((g[0] & 3) << 6) | (g[1] >> 4)) as u8);
+                packed.push((((g[1] & 0xF) << 4) | (g[2] >> 6)) as u8);
+                packed.push((((g[2] & 0x3F) << 2) | (g[3] >> 8)) as u8);
+                packed.push((g[3] & 0xFF) as u8);
+            }
+        }
+
+        let meta = DngMetadata {
+            little_endian: true,
+            raw_w: w as u32,
+            raw_h: h as u32,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: w as u32,
+            crop_h: h as u32,
+            bits_per_sample: 10,
+            compression: DngCompression::Uncompressed,
+            layout: DataLayout::Strips {
+                rows_per_strip: h as u32,
+                offsets: vec![0],
+                byte_counts: vec![packed.len() as u32],
+            },
+            raw_cfa: CfaPattern::RGGB,
+            crop_cfa: CfaPattern::RGGB,
+            black_level: [bl as f32; 4],
+            white_level: wl as f32,
+            linearization_table: None,
+            color_matrix_1: Some([
+                0.7675, -0.2195, -0.0305, -0.5860, 1.4118, 0.1857, -0.2425, 0.4007, 0.6578,
+            ]),
+            color_matrix_2: None,
+            camera_calibration_1: None,
+            camera_calibration_2: None,
+            forward_matrix_1: None,
+            forward_matrix_2: None,
+            illuminant_1: 21,
+            illuminant_2: 0,
+            as_shot_neutral: Some(asn),
+            as_shot_white_xy: None,
+        };
+
+        let mut bayer = Vec::new();
+        let mut scratch = Vec::new();
+        unpack_dng_bayer(&packed, &meta, &mut bayer, &mut scratch).expect("10-bit unpack");
+        assert_eq!(bayer, expected, "10-bit single-strip unpack mismatch");
+
+        for &map in &[DngMap::None, DngMap::AppleLog] {
+            let color = FrameColorParams::from_dng(&meta, &bayer, DngColorMode::Camera, map);
+            // Verify adjust_maximum scaled effective range from 959 -> 748 (LibRaw parity!).
+            let expected_g_scale = 1.0f32 / (raw_hi - bl) as f32;
+            assert!(
+                (color.scale[1] - expected_g_scale).abs() < 1e-6,
+                "adjust_maximum scale mismatch: got {} expected {}",
+                color.scale[1],
+                expected_g_scale
+            );
+
+            // Demosaic a highlight row (y = 72) and verify pure neutral white (zero pink cast!).
+            let mut rows = [
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+                vec![0.0f32; w + 4],
+            ];
+            for (k, rbuf) in rows.iter_mut().enumerate() {
+                normalize_bayer_row_padded(&bayer, w, h, 72 + k as isize - 2, &color, rbuf);
+            }
+            let mut rgb_row = vec![[0.0f32; 3]; w];
+            demosaic_row_malvar(
+                &rows[0],
+                &rows[1],
+                &rows[2],
+                &rows[3],
+                &rows[4],
+                w,
+                72,
+                meta.crop_cfa,
+                &mut rgb_row,
+            );
+            let graded = color.grade_pixel(rgb_row[w / 2], None, None, 0.0);
+            for ch in 0..3 {
+                assert!(
+                    (graded[ch] - 1.0).abs() < 1e-5,
+                    "highlight cast in map={map:?}: got {graded:?}"
+                );
+            }
+
+            // Demosaic a midtone gray row (y = 24) and verify exact LibRaw exposure (~250/748).
+            for (k, rbuf) in rows.iter_mut().enumerate() {
+                normalize_bayer_row_padded(&bayer, w, h, 24 + k as isize - 2, &color, rbuf);
+            }
+            demosaic_row_malvar(
+                &rows[0],
+                &rows[1],
+                &rows[2],
+                &rows[3],
+                &rows[4],
+                w,
+                24,
+                meta.crop_cfa,
+                &mut rgb_row,
+            );
+            let mid = color.grade_pixel(rgb_row[w / 2], None, None, 0.0);
+            let expect_mid = 250.0f32 / (raw_hi - bl) as f32;
+            for ch in 0..3 {
+                assert!(
+                    (mid[ch] - expect_mid).abs() < 2e-3,
+                    "midtone exposure mismatch map={map:?}: got {mid:?} expect {expect_mid}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_fast_quant_and_ac_energy_match_scalar_bit_exact() {
+        use crate::prores::{
+            sum_luma_ac_energy, sum_luma_ac_energy_scalar, FastQuant, ProresProfile,
+        };
+
+        let mut blocks = [[0i32; 64]; 32];
+        for (b, blk) in blocks.iter_mut().enumerate() {
+            for (i, slot) in blk.iter_mut().enumerate() {
+                let raw = (((b * 131 + i * 977 + 19) % 40_000) as i32) - 20_000;
+                *slot = raw;
+            }
+            // Inject deadzone boundary stress values
+            blk[1] = 0;
+            blk[2] = 1;
+            blk[3] = -1;
+            blk[4] = 2;
+            blk[5] = -2;
+            blk[6] = 28_672;
+            blk[7] = -28_672;
+        }
+
+        for n in [1usize, 4, 8, 16, 32] {
+            let got_e = sum_luma_ac_energy(&blocks[..n]);
+            let exp_e = sum_luma_ac_energy_scalar(&blocks[..n]);
+            assert_eq!(got_e, exp_e, "AC energy mismatch for n={n}");
+        }
+
+        for prof in [
+            ProresProfile::Proxy,
+            ProresProfile::Lt,
+            ProresProfile::Standard,
+            ProresProfile::Hq,
+        ] {
+            let (lq, cq) = prof.qmats();
+            for qmat in [lq, cq] {
+                for &qs in &[1u8, 4, 5, 8, 16, 48, 128, 160, 224] {
+                    let fq = FastQuant::new(qmat, qs);
+                    for blk in &blocks[..8] {
+                        let mut got = [0i32; 64];
+                        let mut exp = [0i32; 64];
+                        fq.quantize_block(blk, &mut got);
+                        fq.quantize_block_scalar(blk, &mut exp);
+                        assert_eq!(got, exp, "FastQuant NEON mismatch prof={prof:?} qs={qs}");
+                    }
+                }
+            }
+        }
+    }
 }

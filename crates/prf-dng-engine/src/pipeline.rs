@@ -56,6 +56,8 @@ pub struct StripFusedSession {
     pool: rayon::ThreadPool,
     bayer_buf: Vec<u16>,
     raw_scratch: Vec<u16>,
+    /// Reusable per-MB-row encoded slice buffers (eliminates ~192 Vec alloc/free per frame!).
+    row_outputs: Vec<(Vec<u16>, Vec<u8>)>,
     out_buf: Vec<u8>,
 }
 
@@ -111,6 +113,7 @@ impl StripFusedSession {
             pool,
             bayer_buf: Vec::new(),
             raw_scratch: Vec::new(),
+            row_outputs: Vec::new(),
             out_buf: Vec::new(),
         })
     }
@@ -182,13 +185,11 @@ impl StripFusedSession {
         self.pool
             .install(|| unpack_dng_bayer(dng_bytes, &meta, bayer_buf, raw_scratch))?;
 
-        // 2. Compute per-frame white balance & Camera -> Target 3x3 matrix.
-        let color_params = FrameColorParams::from_dng(
-            &meta,
-            &self.bayer_buf,
-            self.cfg.dng_color,
-            self.cfg.dng_map,
-        );
+        // 2. Compute per-frame white balance, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix
+        //    inside our dedicated thread pool so `dngthreads`/thermal limits are respected.
+        let color_params = self.pool.install(|| {
+            FrameColorParams::from_dng(&meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+        });
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
         } else {
@@ -215,27 +216,77 @@ impl StripFusedSession {
         let cube_lut = self.cfg.lut.as_ref();
         let lut_int = self.cfg.lut_intensity.clamp(0.0, 1.0);
 
-        // 3. Strip-Fused parallel pass over all `mb_h` macroblock rows!
-        let row_outputs: Vec<(Vec<u16>, Vec<u8>)> = self.pool.install(|| {
-            (0..mb_h)
-                .into_par_iter()
-                .map_init(
-                    || WorkerStripScratch::new(src_w, dec_w, out_w, y_stride, c_stride),
-                    |ws, mb_y| {
-                        let y_start = mb_y * 16;
+        // Reuse per-MB-row slice buffers across frames (zero heap churn after frame 0!).
+        if self.row_outputs.len() < mb_h {
+            self.row_outputs
+                .resize_with(mb_h, || (Vec::new(), Vec::new()));
+        } else if self.row_outputs.len() > mb_h {
+            self.row_outputs.truncate(mb_h);
+        }
 
-                        if !need_scale {
-                            // === 1:1 Zero-Intermediate Fast Path ===
-                            if half_size {
-                                for r in 0..16 {
-                                    let dy = (y_start + r).min(dec_h - 1);
-                                    demosaic_row_half_size(
-                                        bayer,
+        // 3. Strip-Fused parallel pass over all `mb_h` macroblock rows!
+        let row_outputs = &mut self.row_outputs;
+        let est_row_bytes = mb_w * (profile.max_bytes_per_mb() + 24);
+        self.pool.install(|| {
+            row_outputs.par_iter_mut().enumerate().for_each_init(
+                || WorkerStripScratch::new(src_w, dec_w, out_w, y_stride, c_stride),
+                |ws, (mb_y, (sizes, bytes))| {
+                    let y_start = mb_y * 16;
+
+                    if !need_scale {
+                        // === 1:1 Zero-Intermediate Fast Path ===
+                        if half_size {
+                            for r in 0..16 {
+                                let dy = (y_start + r).min(dec_h - 1);
+                                demosaic_row_half_size(
+                                    bayer,
+                                    src_w,
+                                    src_h,
+                                    dy,
+                                    cfa,
+                                    &color_params,
+                                    &mut ws.rgb_row0,
+                                );
+                                color_params.grade_and_pack_yuv_row(
+                                    &ws.rgb_row0[..out_w],
+                                    apple_lut,
+                                    cube_lut,
+                                    lut_int,
+                                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                                );
+                            }
+                        } else {
+                            // Prime 5-row sliding Bayer window around `y_start`.
+                            for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
+                                normalize_bayer_row_padded(
+                                    bayer,
+                                    src_w,
+                                    src_h,
+                                    y_start as isize + k as isize - 2,
+                                    &color_params,
+                                    row_buf,
+                                );
+                            }
+                            let mut ring_head = 0usize;
+                            for r in 0..16 {
+                                let dy = y_start + r;
+                                if dy < dec_h {
+                                    let i0 = ring_head;
+                                    let i1 = (ring_head + 1) % 5;
+                                    let i2 = (ring_head + 2) % 5;
+                                    let i3 = (ring_head + 3) % 5;
+                                    let i4 = (ring_head + 4) % 5;
+                                    demosaic_row_malvar(
+                                        &ws.bayer_rows[i0],
+                                        &ws.bayer_rows[i1],
+                                        &ws.bayer_rows[i2],
+                                        &ws.bayer_rows[i3],
+                                        &ws.bayer_rows[i4],
                                         src_w,
-                                        src_h,
                                         dy,
                                         cfa,
-                                        &color_params,
                                         &mut ws.rgb_row0,
                                     );
                                     color_params.grade_and_pack_yuv_row(
@@ -247,175 +298,20 @@ impl StripFusedSession {
                                         &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
                                         &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
                                     );
-                                }
-                            } else {
-                                // Prime 5-row sliding Bayer window around `y_start`.
-                                for (k, row_buf) in ws.bayer_rows.iter_mut().enumerate() {
-                                    normalize_bayer_row_padded(
-                                        bayer,
-                                        src_w,
-                                        src_h,
-                                        y_start as isize + k as isize - 2,
-                                        &color_params,
-                                        row_buf,
-                                    );
-                                }
-                                let mut ring_head = 0usize;
-                                for r in 0..16 {
-                                    let dy = y_start + r;
-                                    if dy < dec_h {
-                                        let i0 = ring_head;
-                                        let i1 = (ring_head + 1) % 5;
-                                        let i2 = (ring_head + 2) % 5;
-                                        let i3 = (ring_head + 3) % 5;
-                                        let i4 = (ring_head + 4) % 5;
-                                        demosaic_row_malvar(
-                                            &ws.bayer_rows[i0],
-                                            &ws.bayer_rows[i1],
-                                            &ws.bayer_rows[i2],
-                                            &ws.bayer_rows[i3],
-                                            &ws.bayer_rows[i4],
+                                    // Advance sliding window by 1 row for next iteration.
+                                    if r < 15 && dy + 1 < dec_h {
+                                        normalize_bayer_row_padded(
+                                            bayer,
                                             src_w,
-                                            dy,
-                                            cfa,
-                                            &mut ws.rgb_row0,
+                                            src_h,
+                                            (dy + 3) as isize,
+                                            &color_params,
+                                            &mut ws.bayer_rows[ring_head],
                                         );
-                                        color_params.grade_and_pack_yuv_row(
-                                            &ws.rgb_row0[..out_w],
-                                            apple_lut,
-                                            cube_lut,
-                                            lut_int,
-                                            &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
-                                            &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
-                                            &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
-                                        );
-                                        // Advance sliding window by 1 row for next iteration.
-                                        if r < 15 && dy + 1 < dec_h {
-                                            normalize_bayer_row_padded(
-                                                bayer,
-                                                src_w,
-                                                src_h,
-                                                (dy + 3) as isize,
-                                                &color_params,
-                                                &mut ws.bayer_rows[ring_head],
-                                            );
-                                            ring_head = (ring_head + 1) % 5;
-                                        }
-                                    } else {
-                                        // Pad bottom partial MB row (e.g. 1080p) by replicating last valid row.
-                                        let prev_r = r.saturating_sub(1);
-                                        ws.y_strip.copy_within(
-                                            prev_r * y_stride..(prev_r + 1) * y_stride,
-                                            r * y_stride,
-                                        );
-                                        ws.u_strip.copy_within(
-                                            prev_r * c_stride..(prev_r + 1) * c_stride,
-                                            r * c_stride,
-                                        );
-                                        ws.v_strip.copy_within(
-                                            prev_r * c_stride..(prev_r + 1) * c_stride,
-                                            r * c_stride,
-                                        );
+                                        ring_head = (ring_head + 1) % 5;
                                     }
-                                }
-                            }
-                        } else {
-                            // === Strip-Fused Bilinear Resize Path (e.g. 4K -> 1080p / 720p) ===
-                            let scale_x = dec_w as f32 / out_w as f32;
-                            let scale_y = dec_h as f32 / out_h as f32;
-                            let mut cached_y0 = usize::MAX;
-                            let mut cached_y1 = usize::MAX;
-
-                            for r in 0..16 {
-                                let oy = y_start + r;
-                                if oy < out_h {
-                                    let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5)
-                                        .clamp(0.0, (dec_h - 1) as f32);
-                                    let sy0 = sy_f.floor() as usize;
-                                    let sy1 = (sy0 + 1).min(dec_h - 1);
-                                    let wy = sy_f - sy0 as f32;
-
-                                    if sy0 != cached_y0 {
-                                        if sy0 == cached_y1 {
-                                            std::mem::swap(&mut ws.rgb_row0, &mut ws.rgb_row1);
-                                            cached_y0 = sy0;
-                                            cached_y1 = usize::MAX;
-                                        } else {
-                                            demosaic_any_row(
-                                                bayer,
-                                                src_w,
-                                                src_h,
-                                                sy0,
-                                                half_size,
-                                                cfa,
-                                                &color_params,
-                                                &mut ws.bayer_rows,
-                                                &mut ws.rgb_row0,
-                                            );
-                                            cached_y0 = sy0;
-                                        }
-                                    }
-                                    if sy1 != cached_y1 {
-                                        if sy1 == sy0 {
-                                            ws.rgb_row1.copy_from_slice(&ws.rgb_row0);
-                                        } else {
-                                            demosaic_any_row(
-                                                bayer,
-                                                src_w,
-                                                src_h,
-                                                sy1,
-                                                half_size,
-                                                cfa,
-                                                &color_params,
-                                                &mut ws.bayer_rows,
-                                                &mut ws.rgb_row1,
-                                            );
-                                        }
-                                        cached_y1 = sy1;
-                                    }
-
-                                    let one_m_wy = 1.0 - wy;
-                                    for ox in 0..out_w {
-                                        let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5)
-                                            .clamp(0.0, (dec_w - 1) as f32);
-                                        let sx0 = sx_f.floor() as usize;
-                                        let sx1 = (sx0 + 1).min(dec_w - 1);
-                                        let wx = sx_f - sx0 as f32;
-                                        let one_m_wx = 1.0 - wx;
-                                        let p00 = ws.rgb_row0[sx0];
-                                        let p10 = ws.rgb_row0[sx1];
-                                        let p01 = ws.rgb_row1[sx0];
-                                        let p11 = ws.rgb_row1[sx1];
-                                        let w00 = one_m_wx * one_m_wy;
-                                        let w10 = wx * one_m_wy;
-                                        let w01 = one_m_wx * wy;
-                                        let w11 = wx * wy;
-                                        ws.rgb_scaled[ox] = [
-                                            p00[0] * w00
-                                                + p10[0] * w10
-                                                + p01[0] * w01
-                                                + p11[0] * w11,
-                                            p00[1] * w00
-                                                + p10[1] * w10
-                                                + p01[1] * w01
-                                                + p11[1] * w11,
-                                            p00[2] * w00
-                                                + p10[2] * w10
-                                                + p01[2] * w01
-                                                + p11[2] * w11,
-                                        ];
-                                    }
-
-                                    color_params.grade_and_pack_yuv_row(
-                                        &ws.rgb_scaled[..out_w],
-                                        apple_lut,
-                                        cube_lut,
-                                        lut_int,
-                                        &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
-                                        &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
-                                        &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
-                                    );
                                 } else {
+                                    // Pad bottom partial MB row (e.g. 1080p) by replicating last valid row.
                                     let prev_r = r.saturating_sub(1);
                                     ws.y_strip.copy_within(
                                         prev_r * y_stride..(prev_r + 1) * y_stride,
@@ -432,31 +328,139 @@ impl StripFusedSession {
                                 }
                             }
                         }
+                    } else {
+                        // === Strip-Fused Bilinear Resize Path (e.g. 4K -> 1080p / 720p) ===
+                        let scale_x = dec_w as f32 / out_w as f32;
+                        let scale_y = dec_h as f32 / out_h as f32;
+                        let mut cached_y0 = usize::MAX;
+                        let mut cached_y1 = usize::MAX;
 
-                        // Encode all slices in this 16-row macroblock strip right while in L2 cache!
-                        let mut sizes = Vec::with_capacity(slice_widths.len());
-                        let mut bytes = Vec::with_capacity(mb_w * 200);
-                        let mut mb_x = 0usize;
-                        for &mbs in &slice_widths {
-                            let sz = encode_slice_from_strip(
-                                &ws.y_strip,
-                                &ws.u_strip,
-                                &ws.v_strip,
-                                y_stride,
-                                c_stride,
-                                mb_x,
-                                mbs,
-                                profile,
-                                &mut ws.slice_scratch,
-                                &mut bytes,
-                            );
-                            sizes.push(sz);
-                            mb_x += mbs;
+                        for r in 0..16 {
+                            let oy = y_start + r;
+                            if oy < out_h {
+                                let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5)
+                                    .clamp(0.0, (dec_h - 1) as f32);
+                                let sy0 = sy_f.floor() as usize;
+                                let sy1 = (sy0 + 1).min(dec_h - 1);
+                                let wy = sy_f - sy0 as f32;
+
+                                if sy0 != cached_y0 {
+                                    if sy0 == cached_y1 {
+                                        std::mem::swap(&mut ws.rgb_row0, &mut ws.rgb_row1);
+                                        cached_y0 = sy0;
+                                        cached_y1 = usize::MAX;
+                                    } else {
+                                        demosaic_any_row(
+                                            bayer,
+                                            src_w,
+                                            src_h,
+                                            sy0,
+                                            half_size,
+                                            cfa,
+                                            &color_params,
+                                            &mut ws.bayer_rows,
+                                            &mut ws.rgb_row0,
+                                        );
+                                        cached_y0 = sy0;
+                                    }
+                                }
+                                if sy1 != cached_y1 {
+                                    if sy1 == sy0 {
+                                        ws.rgb_row1.copy_from_slice(&ws.rgb_row0);
+                                    } else {
+                                        demosaic_any_row(
+                                            bayer,
+                                            src_w,
+                                            src_h,
+                                            sy1,
+                                            half_size,
+                                            cfa,
+                                            &color_params,
+                                            &mut ws.bayer_rows,
+                                            &mut ws.rgb_row1,
+                                        );
+                                    }
+                                    cached_y1 = sy1;
+                                }
+
+                                let one_m_wy = 1.0 - wy;
+                                for ox in 0..out_w {
+                                    let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5)
+                                        .clamp(0.0, (dec_w - 1) as f32);
+                                    let sx0 = sx_f.floor() as usize;
+                                    let sx1 = (sx0 + 1).min(dec_w - 1);
+                                    let wx = sx_f - sx0 as f32;
+                                    let one_m_wx = 1.0 - wx;
+                                    let p00 = ws.rgb_row0[sx0];
+                                    let p10 = ws.rgb_row0[sx1];
+                                    let p01 = ws.rgb_row1[sx0];
+                                    let p11 = ws.rgb_row1[sx1];
+                                    let w00 = one_m_wx * one_m_wy;
+                                    let w10 = wx * one_m_wy;
+                                    let w01 = one_m_wx * wy;
+                                    let w11 = wx * wy;
+                                    ws.rgb_scaled[ox] = [
+                                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                                    ];
+                                }
+
+                                color_params.grade_and_pack_yuv_row(
+                                    &ws.rgb_scaled[..out_w],
+                                    apple_lut,
+                                    cube_lut,
+                                    lut_int,
+                                    &mut ws.y_strip[r * y_stride..(r + 1) * y_stride],
+                                    &mut ws.u_strip[r * c_stride..(r + 1) * c_stride],
+                                    &mut ws.v_strip[r * c_stride..(r + 1) * c_stride],
+                                );
+                            } else {
+                                let prev_r = r.saturating_sub(1);
+                                ws.y_strip.copy_within(
+                                    prev_r * y_stride..(prev_r + 1) * y_stride,
+                                    r * y_stride,
+                                );
+                                ws.u_strip.copy_within(
+                                    prev_r * c_stride..(prev_r + 1) * c_stride,
+                                    r * c_stride,
+                                );
+                                ws.v_strip.copy_within(
+                                    prev_r * c_stride..(prev_r + 1) * c_stride,
+                                    r * c_stride,
+                                );
+                            }
                         }
-                        (sizes, bytes)
-                    },
-                )
-                .collect()
+                    }
+
+                    // Encode all slices in this 16-row macroblock strip right while in L2 cache!
+                    sizes.clear();
+                    if sizes.capacity() < slice_widths.len() {
+                        sizes.reserve(slice_widths.len());
+                    }
+                    bytes.clear();
+                    if bytes.capacity() < est_row_bytes {
+                        bytes.reserve(est_row_bytes);
+                    }
+                    let mut mb_x = 0usize;
+                    for &mbs in &slice_widths {
+                        let sz = encode_slice_from_strip(
+                            &ws.y_strip,
+                            &ws.u_strip,
+                            &ws.v_strip,
+                            y_stride,
+                            c_stride,
+                            mb_x,
+                            mbs,
+                            profile,
+                            &mut ws.slice_scratch,
+                            bytes,
+                        );
+                        sizes.push(sz);
+                        mb_x += mbs;
+                    }
+                },
+            );
         });
 
         // 4. Gather per-strip slices into one contiguous SMPTE RDD 36 `icpf` ProRes packet.
@@ -466,7 +470,7 @@ impl StripFusedSession {
             out_h_u32 as u16,
             profile,
             color_tags,
-            &row_outputs,
+            &self.row_outputs,
             &mut self.out_buf,
         );
 

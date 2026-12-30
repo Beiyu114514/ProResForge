@@ -9,6 +9,7 @@
 
 use crate::error::{EngineError, Result};
 use crate::tiff_dng::DngMetadata;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::Read;
 use std::sync::OnceLock;
@@ -326,6 +327,8 @@ impl FrameColorParams {
             DngColorMode::Camera => {
                 if let Some([rn, gn, bn]) = meta.as_shot_neutral {
                     [1.0 / rn, 1.0 / gn, 1.0 / bn]
+                } else if let Some([wx, wy]) = meta.as_shot_white_xy {
+                    wb_from_white_xy(meta, wx, wy).unwrap_or([1.0, 1.0, 1.0])
                 } else {
                     [1.0, 1.0, 1.0]
                 }
@@ -340,15 +343,38 @@ impl FrameColorParams {
             (raw_wb[2] / min_g) as f32,
         ];
 
-        // 2. Per-2x2 cell `(black, scale)` fusing black-level subtraction, full-scale norm, and WB!
+        // 2. LibRaw 0.21.4 `adjust_maximum(thr = 0.75)` parity:
+        //    Real camera sensors often saturate below nominal `WhiteLevel - BlackLevel`
+        //    (e.g. 0.76-0.85 of nominal full scale). Without adjusting the ceiling down
+        //    to `data_max` when `0.75 * nom < data_max < nom`, blown-out highlights clip
+        //    green below 1.0 while R/B clip at 1.0 -> pink/magenta cast + ~0.4 EV darker!
+        let nom_min_black = meta
+            .black_level
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let nom_range = (meta.white_level - nom_min_black).max(1.0);
+        let data_max = compute_bayer_data_max(bayer, meta.crop_w as usize, &meta.black_level);
+        let adjusted_max = if data_max > 0.0 && data_max < nom_range && data_max > nom_range * 0.75
+        {
+            Some(data_max)
+        } else {
+            None
+        };
+
+        // 3. Per-2x2 cell `(black, scale)` fusing black-level subtraction, full-scale norm, and WB!
         let mut scale = [0.0f32; 4];
         for cell in 0..4 {
-            let range = (meta.white_level - meta.black_level[cell]).max(1.0);
+            let cell_nom = (meta.white_level - meta.black_level[cell]).max(1.0);
+            let range = match adjusted_max {
+                Some(adj) => adj.min(cell_nom).max(1.0),
+                None => cell_nom,
+            };
             let ch = meta.crop_cfa.0[cell] as usize;
             scale[cell] = wb[ch] / range;
         }
 
-        // 3. Camera -> Target Linear RGB 3x3 matrix (exact LibRaw `cam_xyz_coeff()` parity).
+        // 4. Camera -> Target Linear RGB 3x3 matrix (exact LibRaw `cam_xyz_coeff()` parity).
         let target_to_xyz_d65 = match dng_map {
             DngMap::None => SRGB_TO_XYZ_D65,
             DngMap::AppleLog => REC2020_TO_XYZ_D65,
@@ -841,9 +867,82 @@ fn estimate_auto_wb(meta: &DngMetadata, bayer: &[u16]) -> [f64; 3] {
     }
 }
 
-fn derive_cam_to_target(meta: &DngMetadata, target_to_xyz_d65: [f64; 9]) -> [f64; 9] {
-    // Choose the daylight-closest ColorMatrix (handles both DNG conventions:
-    // standard CM1=StdA/CM2=D65 and MotionCam CM1=D65(21)/CM2=StdA(17)).
+/// Compute the maximum post-black-subtraction sample across the active Bayer image,
+/// matching LibRaw `subtract_black()` -> `imgdata.color.data_maximum`.
+///
+/// Tracks per-2x2-CFA integer maxima `[tl, tr, bl, br]` in parallel (monotone in `raw - black`)
+/// so a 4096x3072 frame scans in <0.5 ms with zero float conversion in the inner loop.
+fn compute_bayer_data_max(bayer: &[u16], w: usize, black: &[f32; 4]) -> f32 {
+    if bayer.is_empty() || w == 0 {
+        return 0.0;
+    }
+    let h = bayer.len() / w;
+    if h == 0 {
+        return 0.0;
+    }
+
+    let scan_band = |start_row: usize, slice: &[u16]| -> [u16; 4] {
+        let mut m = [0u16; 4];
+        let rows = slice.len() / w;
+        for r in 0..rows {
+            let y = start_row + r;
+            let row = &slice[r * w..(r + 1) * w];
+            let base = (y & 1) << 1;
+            let mut m0 = m[base];
+            let mut m1 = m[base | 1];
+            let mut chunks = row.chunks_exact(2);
+            for pair in &mut chunks {
+                if pair[0] > m0 {
+                    m0 = pair[0];
+                }
+                if pair[1] > m1 {
+                    m1 = pair[1];
+                }
+            }
+            if let Some(&last) = chunks.remainder().first() {
+                if last > m0 {
+                    m0 = last;
+                }
+            }
+            m[base] = m0;
+            m[base | 1] = m1;
+        }
+        m
+    };
+
+    let cell_max = if bayer.len() >= 65_536 && h >= 64 {
+        // Chunk by 64 rows (always even!) so row parity matches `start_row` cleanly.
+        let chunk_rows = 64usize;
+        bayer
+            .par_chunks(w * chunk_rows)
+            .enumerate()
+            .map(|(idx, slice)| scan_band(idx * chunk_rows, slice))
+            .reduce(
+                || [0u16; 4],
+                |a, b| {
+                    [
+                        a[0].max(b[0]),
+                        a[1].max(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                },
+            )
+    } else {
+        scan_band(0, bayer)
+    };
+
+    let mut data_max = 0.0f32;
+    for cell in 0..4 {
+        let v = (cell_max[cell] as f32 - black[cell]).max(0.0);
+        if v > data_max {
+            data_max = v;
+        }
+    }
+    data_max
+}
+
+fn choose_daylight_xyz_to_cam(meta: &DngMetadata) -> Option<[f64; 9]> {
     let chosen_cm: Option<([f64; 9], Option<[f64; 9]>)> =
         match (meta.color_matrix_1, meta.color_matrix_2) {
             (Some(cm1), Some(cm2)) => {
@@ -859,8 +958,33 @@ fn derive_cam_to_target(meta: &DngMetadata, target_to_xyz_d65: [f64; 9]) -> [f64
             (None, Some(cm2)) => Some((cm2, meta.camera_calibration_2)),
             (None, None) => None,
         };
+    chosen_cm.map(|(cm, cal_opt)| {
+        if let Some(cal) = cal_opt {
+            mul3x3(cal, cm)
+        } else {
+            cm
+        }
+    })
+}
 
-    let Some((cm, cal_opt)) = chosen_cm else {
+fn wb_from_white_xy(meta: &DngMetadata, wx: f64, wy: f64) -> Option<[f64; 3]> {
+    if wy <= 1e-6 {
+        return None;
+    }
+    let xyz_to_cam = choose_daylight_xyz_to_cam(meta)?;
+    let xyz = [wx / wy, 1.0, (1.0 - wx - wy) / wy];
+    let r = xyz_to_cam[0] * xyz[0] + xyz_to_cam[1] * xyz[1] + xyz_to_cam[2] * xyz[2];
+    let g = xyz_to_cam[3] * xyz[0] + xyz_to_cam[4] * xyz[1] + xyz_to_cam[5] * xyz[2];
+    let b = xyz_to_cam[6] * xyz[0] + xyz_to_cam[7] * xyz[1] + xyz_to_cam[8] * xyz[2];
+    if r > 1e-6 && g > 1e-6 && b > 1e-6 {
+        Some([1.0 / r, 1.0 / g, 1.0 / b])
+    } else {
+        None
+    }
+}
+
+fn derive_cam_to_target(meta: &DngMetadata, target_to_xyz_d65: [f64; 9]) -> [f64; 9] {
+    let Some(xyz_to_cam) = choose_daylight_xyz_to_cam(meta) else {
         return IDENTITY_3X3;
     };
 
@@ -870,12 +994,6 @@ fn derive_cam_to_target(meta: &DngMetadata, target_to_xyz_d65: [f64; 9]) -> [f64
     // 3. Row-normalize target_to_cam BEFORE inversion so D65 white maps to (1,1,1) in
     //    white-balanced camera RGB (removes un-WB'd sensor channel sensitivity ratios!).
     // 4. cam_to_target = inv(target_to_cam)
-    let xyz_to_cam = if let Some(cal) = cal_opt {
-        mul3x3(cal, cm)
-    } else {
-        cm
-    };
-
     let mut target_to_cam = mul3x3(xyz_to_cam, target_to_xyz_d65);
     for row in 0..3 {
         let s = target_to_cam[row * 3] + target_to_cam[row * 3 + 1] + target_to_cam[row * 3 + 2];

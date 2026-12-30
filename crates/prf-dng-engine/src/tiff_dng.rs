@@ -582,10 +582,15 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     };
 
     // BlackLevel (1 or 2x2 values, shifted to crop_x/crop_y relative to active_x/active_y).
+    // Check raw_ifd first, then IFD0 fallback for non-standard DNG writers.
     let mut black_level = [0.0f32; 4];
-    if let Some(bl_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL) {
+    if let Some(bl_e) =
+        find_tag(raw_ifd, TAG_BLACK_LEVEL).or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL))
+    {
         let vals = read_f64_vec(r, bl_e)?;
-        let (rep_r, rep_c) = if let Some(dim_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL_REPEAT_DIM) {
+        let (rep_r, rep_c) = if let Some(dim_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL_REPEAT_DIM)
+            .or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL_REPEAT_DIM))
+        {
             let d = read_u32_vec(r, dim_e)?;
             if d.len() == 2 && d[0] >= 1 && d[1] >= 1 {
                 (d[0] as usize, d[1] as usize)
@@ -623,7 +628,9 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     } else {
         ((1u32 << bps) - 1) as f32
     };
-    let white_level = if let Some(wl_e) = find_tag(raw_ifd, TAG_WHITE_LEVEL) {
+    let white_level = if let Some(wl_e) =
+        find_tag(raw_ifd, TAG_WHITE_LEVEL).or_else(|| find_tag(&ifd0, TAG_WHITE_LEVEL))
+    {
         let v = read_f64_vec(r, wl_e)?;
         if !v.is_empty() && v[0] > 0.0 {
             v[0] as f32

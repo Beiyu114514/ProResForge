@@ -58,16 +58,17 @@ impl ProresProfile {
         }
     }
 
-    /// Official SMPTE RDD 36 per-macroblock slice bitrate ceiling (~1.25x nominal target).
+    /// Official SMPTE RDD 36 per-macroblock slice bitrate ceiling matching FFmpeg `prores_ks`
+    /// nominal targets (`Proxy ~23`, `LT ~52`, `Standard ~75`, `HQ ~112` bytes/MB).
     /// Clean/normal scenes finish in 1 pass at `default_qscale()`; high-ISO grain or sharp
-    /// synthetic detail uses an O(1) L1-cache AC-energy estimator so even noisy slices
-    /// converge in 1 pass without bloating file size.
+    /// synthetic detail uses an O(1) L1-cache AC-energy estimator so noisy slices converge in
+    /// 1 pass without bloating file size or triggering extra flash writes / thermal throttling.
     pub fn max_bytes_per_mb(self) -> usize {
         match self {
-            Self::Proxy => 40,
-            Self::Lt => 80,
-            Self::Standard => 115,
-            Self::Hq => 170,
+            Self::Proxy => 32,
+            Self::Lt => 66,
+            Self::Standard => 92,
+            Self::Hq => 116,
         }
     }
 
@@ -75,10 +76,10 @@ impl ProresProfile {
     /// `qscale` before VLC so noisy/high-entropy slices hit budget on the first pass.
     pub fn ac_energy_per_mb_ref(self) -> u64 {
         match self {
-            Self::Proxy => 18_000,
-            Self::Lt => 45_000,
-            Self::Standard => 75_000,
-            Self::Hq => 135_000,
+            Self::Proxy => 12_000,
+            Self::Lt => 32_000,
+            Self::Standard => 54_000,
+            Self::Hq => 82_000,
         }
     }
 }
@@ -277,10 +278,11 @@ fn mult_to_qscale_code(mult: i32) -> u8 {
 }
 
 /// Precomputed reciprocal fixed-point quantization multipliers for one plane & qscale,
-/// replacing 64 integer divisions per block with a single multiply-shift!
-struct FastQuant {
+/// replacing 64 integer divisions per block with a single multiply-shift (4-wide NEON on AArch64!).
+pub(crate) struct FastQuant {
+    /// Quantizer step per DCT frequency (`>= 1`, always fits in `u32`).
+    q: [u32; 64],
     /// Fixed-point reciprocal: `round(c / q) ≈ ((c * recip + round) >> shift)` for `|c| <= 65535`.
-    q: [i32; 64],
     recip: [u32; 64],
 }
 
@@ -288,12 +290,12 @@ impl FastQuant {
     const SHIFT: u32 = 22;
 
     #[inline]
-    fn new(qmat: &[u8; 64], qscale_code: u8) -> Self {
-        let mult = qscale_code_to_mult(qscale_code);
-        let mut q = [1i32; 64];
+    pub(crate) fn new(qmat: &[u8; 64], qscale_code: u8) -> Self {
+        let mult = qscale_code_to_mult(qscale_code) as u32;
+        let mut q = [1u32; 64];
         let mut recip = [0u32; 64];
         for i in 0..64 {
-            let qi = (qmat[i] as i32 * mult).max(1);
+            let qi = (qmat[i] as u32 * mult).max(1);
             q[i] = qi;
             recip[i] = (((1u64 << Self::SHIFT) + (qi as u64 / 2)) / (qi as u64)) as u32;
         }
@@ -301,10 +303,11 @@ impl FastQuant {
     }
 
     /// Nearest-integer division `round(c / q[i])` using exact fast multiply-shift.
+    #[cfg(any(not(target_arch = "aarch64"), test))]
     #[inline(always)]
-    fn quantize(&self, c: i32, i: usize) -> i32 {
+    fn quantize_scalar(&self, c: i32, i: usize) -> i32 {
         let sign = c >> 31;
-        let abs_c = (c ^ sign) - sign;
+        let abs_c = ((c ^ sign) - sign) as u32;
         let qi = self.q[i];
         // Fast path for exact zero deadzone (most high-frequency AC coeffs!).
         if abs_c * 2 < qi {
@@ -314,6 +317,117 @@ impl FastQuant {
             >> Self::SHIFT) as i32;
         (mag ^ sign) - sign
     }
+
+    /// Quantize one 8x8 DCT block (branchless 4-wide NEON on AArch64, bit-exact with scalar).
+    #[inline]
+    pub(crate) fn quantize_block(&self, src: &[i32; 64], dst: &mut [i32; 64]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON (ASIMD) is mandatory on all AArch64 CPUs (Android arm64-v8a).
+            unsafe {
+                self.quantize_block_neon(src, dst);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            self.quantize_block_scalar(src, dst);
+        }
+    }
+
+    #[cfg(any(not(target_arch = "aarch64"), test))]
+    #[inline]
+    pub(crate) fn quantize_block_scalar(&self, src: &[i32; 64], dst: &mut [i32; 64]) {
+        for i in 0..64 {
+            dst[i] = self.quantize_scalar(src[i], i);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn quantize_block_neon(&self, src: &[i32; 64], dst: &mut [i32; 64]) {
+        use std::arch::aarch64::*;
+
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let qp = self.q.as_ptr();
+        let rp = self.recip.as_ptr();
+        let v_half64 = vdupq_n_u64(1u64 << (Self::SHIFT - 1));
+
+        let mut i = 0usize;
+        while i < 64 {
+            let vc = vld1q_s32(sp.add(i));
+            let vsign = vshrq_n_s32::<31>(vc);
+            let vabs = vreinterpretq_u32_s32(vabsq_s32(vc));
+            let vq = vld1q_u32(qp.add(i));
+            let vr = vld1q_u32(rp.add(i));
+
+            // Exact zero deadzone mask: `(abs_c * 2) >= qi`.
+            let vnz = vcgeq_u32(vshlq_n_u32::<1>(vabs), vq);
+
+            // Widening u32*u32 -> u64 multiply-add + narrowing shift by 22.
+            let p_lo = vmlal_u32(v_half64, vget_low_u32(vabs), vget_low_u32(vr));
+            let p_hi = vmlal_high_u32(v_half64, vabs, vr);
+            let mag = vandq_u32(
+                vcombine_u32(vshrn_n_u64::<22>(p_lo), vshrn_n_u64::<22>(p_hi)),
+                vnz,
+            );
+            let signed = vsubq_s32(veorq_s32(vreinterpretq_s32_u32(mag), vsign), vsign);
+            vst1q_s32(dp.add(i), signed);
+            i += 4;
+        }
+    }
+}
+
+/// Sum L1 energy (`sum(|AC|)`) across all luma 8x8 DCT blocks in a slice.
+/// On `aarch64`, runs a 4-wide NEON loop (`vabsq_s32` + `vaddq_u32` + `vaddvq_u32`).
+#[inline]
+pub(crate) fn sum_luma_ac_energy(blocks: &[[i32; 64]]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON (ASIMD) is mandatory on all AArch64 CPUs (Android arm64-v8a).
+        unsafe { sum_luma_ac_energy_neon(blocks) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        sum_luma_ac_energy_scalar(blocks)
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+pub(crate) fn sum_luma_ac_energy_scalar(blocks: &[[i32; 64]]) -> u64 {
+    let mut ac_energy: u64 = 0;
+    for blk in blocks {
+        for &c in &blk[1..64] {
+            ac_energy += c.unsigned_abs() as u64;
+        }
+    }
+    ac_energy
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sum_luma_ac_energy_neon(blocks: &[[i32; 64]]) -> u64 {
+    use std::arch::aarch64::*;
+
+    // Max per 10-bit 8x8 block <= 64 * 28,672 = 1.83M; 32 blocks <= 58.7M << u32::MAX.
+    let mut acc = vdupq_n_u32(0);
+    let mut dc_sum: u64 = 0;
+    for blk in blocks {
+        dc_sum += blk[0].unsigned_abs() as u64;
+        let p = blk.as_ptr();
+        let mut i = 0usize;
+        while i < 64 {
+            let v0 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(p.add(i))));
+            let v1 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(p.add(i + 4))));
+            let v2 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(p.add(i + 8))));
+            let v3 = vreinterpretq_u32_s32(vabsq_s32(vld1q_s32(p.add(i + 12))));
+            acc = vaddq_u32(acc, vaddq_u32(vaddq_u32(v0, v1), vaddq_u32(v2, v3)));
+            i += 16;
+        }
+    }
+    let total = vaddvq_u32(acc) as u64;
+    total.saturating_sub(dc_sum)
 }
 
 /// Encode quantized DCT blocks of one plane (Y: `4*mbs` blocks, Cb/Cr: `2*mbs` blocks) into `out`.
@@ -327,11 +441,7 @@ fn encode_plane_vlc(
     debug_assert!(qblocks.len() >= nblocks);
 
     for b in 0..nblocks {
-        let src = &dct_blocks[b];
-        let dst = &mut qblocks[b];
-        for i in 0..64 {
-            dst[i] = fq.quantize(src[i], i);
-        }
+        fq.quantize_block(&dct_blocks[b], &mut qblocks[b]);
     }
 
     let mut bw = BitWriter::new(out);
@@ -484,12 +594,7 @@ pub fn encode_slice_from_strip(
 
     // O(1) L1-cache luma AC energy pre-estimate: avoids redundant multi-pass VLC on high-ISO
     // noisy or ultra-textured slices while keeping clean/normal footage at exact `base_q`.
-    let mut ac_energy: u64 = 0;
-    for blk in &scratch.y_blocks[..mbs * 4] {
-        for &c in &blk[1..64] {
-            ac_energy += c.unsigned_abs() as u64;
-        }
-    }
+    let ac_energy = sum_luma_ac_energy(&scratch.y_blocks[..mbs * 4]);
     let ref_energy = profile.ac_energy_per_mb_ref() * (mbs as u64);
     let mut qscale = if ac_energy > ref_energy {
         let est_mult =

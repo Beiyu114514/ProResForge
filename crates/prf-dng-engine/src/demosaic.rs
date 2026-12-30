@@ -31,12 +31,13 @@ fn clamp_idx(idx: isize, len: usize) -> usize {
     }
 }
 
-/// Normalize a single Bayer sample at `(x, y)` into white-balanced linear camera space.
+/// Normalize a single Bayer sample at `(x, y)` into clipped `[0.0, 1.0]` white-balanced
+/// linear camera space (matches LibRaw `scale_colors()` highlight clipping before demosaic).
 #[inline(always)]
 fn norm_bayer(bayer: &[u16], w: usize, x: usize, y: usize, color: &FrameColorParams) -> f32 {
     let cell = ((y & 1) << 1) | (x & 1);
     let raw = bayer[y * w + x] as f32;
-    ((raw - color.black[cell]) * color.scale[cell]).max(0.0)
+    ((raw - color.black[cell]) * color.scale[cell]).clamp(0.0, 1.0)
 }
 
 /// Fill one normalized Bayer float row (`w + 4` entries with 2-pixel left/right halo)
@@ -103,12 +104,12 @@ pub(crate) fn normalize_bayer_row_padded_scalar(
     let pairs = w / 2;
     for i in 0..pairs {
         let x0 = i * 2;
-        dst[x0] = ((row[x0] as f32 - b0) * s0).max(0.0);
-        dst[x0 + 1] = ((row[x0 + 1] as f32 - b1) * s1).max(0.0);
+        dst[x0] = ((row[x0] as f32 - b0) * s0).clamp(0.0, 1.0);
+        dst[x0 + 1] = ((row[x0 + 1] as f32 - b1) * s1).clamp(0.0, 1.0);
     }
     if (w & 1) != 0 {
         let x = w - 1;
-        dst[x] = ((row[x] as f32 - b0) * s0).max(0.0);
+        dst[x] = ((row[x] as f32 - b0) * s0).clamp(0.0, 1.0);
     }
     fill_bayer_halo(out_padded, w);
 }
@@ -141,6 +142,7 @@ unsafe fn normalize_bayer_row_padded_neon(
     let v_b = vld1q_f32(b_arr.as_ptr());
     let v_s = vld1q_f32(s_arr.as_ptr());
     let v_zero = vdupq_n_f32(0.0);
+    let v_one = vdupq_n_f32(1.0);
 
     let row_ptr = row.as_ptr();
     let dst_ptr = dst.as_mut_ptr();
@@ -149,19 +151,19 @@ unsafe fn normalize_bayer_row_padded_neon(
         let raw8 = vld1q_u16(row_ptr.add(x));
         let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(raw8)));
         let hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(raw8)));
-        let out_lo = vmaxq_f32(vmulq_f32(vsubq_f32(lo, v_b), v_s), v_zero);
-        let out_hi = vmaxq_f32(vmulq_f32(vsubq_f32(hi, v_b), v_s), v_zero);
+        let out_lo = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(lo, v_b), v_s), v_zero), v_one);
+        let out_hi = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(hi, v_b), v_s), v_zero), v_one);
         vst1q_f32(dst_ptr.add(x), out_lo);
         vst1q_f32(dst_ptr.add(x + 4), out_hi);
         x += 8;
     }
     while x + 1 < w {
-        dst[x] = ((row[x] as f32 - b0) * s0).max(0.0);
-        dst[x + 1] = ((row[x + 1] as f32 - b1) * s1).max(0.0);
+        dst[x] = ((row[x] as f32 - b0) * s0).clamp(0.0, 1.0);
+        dst[x + 1] = ((row[x + 1] as f32 - b1) * s1).clamp(0.0, 1.0);
         x += 2;
     }
     if x < w {
-        dst[x] = ((row[x] as f32 - b0) * s0).max(0.0);
+        dst[x] = ((row[x] as f32 - b0) * s0).clamp(0.0, 1.0);
     }
     fill_bayer_halo(out_padded, w);
 }
@@ -240,11 +242,11 @@ fn malvar_pair_scalar(
                 + 0.5 * (r_0[k1 - 2] + r_0[k1 + 2]));
 
         if row_is_red {
-            out_rgb[x0] = [c0, g_at_rb.max(0.0), opp_at_rb.max(0.0)];
-            out_rgb[x0 + 1] = [horiz.max(0.0), c1, vert.max(0.0)];
+            out_rgb[x0] = [c0, g_at_rb.clamp(0.0, 1.0), opp_at_rb.clamp(0.0, 1.0)];
+            out_rgb[x0 + 1] = [horiz.clamp(0.0, 1.0), c1, vert.clamp(0.0, 1.0)];
         } else {
-            out_rgb[x0] = [opp_at_rb.max(0.0), g_at_rb.max(0.0), c0];
-            out_rgb[x0 + 1] = [vert.max(0.0), c1, horiz.max(0.0)];
+            out_rgb[x0] = [opp_at_rb.clamp(0.0, 1.0), g_at_rb.clamp(0.0, 1.0), c0];
+            out_rgb[x0 + 1] = [vert.clamp(0.0, 1.0), c1, horiz.clamp(0.0, 1.0)];
         }
     } else {
         let c0 = r_0[k0];
@@ -276,11 +278,11 @@ fn malvar_pair_scalar(
                 - 1.5 * (r_m2[k1] + r_p2[k1] + r_0[k1 - 2] + r_0[k1 + 2]));
 
         if row_is_red {
-            out_rgb[x0] = [horiz.max(0.0), c0, vert.max(0.0)];
-            out_rgb[x0 + 1] = [c1, g_at_rb.max(0.0), opp_at_rb.max(0.0)];
+            out_rgb[x0] = [horiz.clamp(0.0, 1.0), c0, vert.clamp(0.0, 1.0)];
+            out_rgb[x0 + 1] = [c1, g_at_rb.clamp(0.0, 1.0), opp_at_rb.clamp(0.0, 1.0)];
         } else {
-            out_rgb[x0] = [vert.max(0.0), c0, horiz.max(0.0)];
-            out_rgb[x0 + 1] = [opp_at_rb.max(0.0), g_at_rb.max(0.0), c1];
+            out_rgb[x0] = [vert.clamp(0.0, 1.0), c0, horiz.clamp(0.0, 1.0)];
+            out_rgb[x0 + 1] = [opp_at_rb.clamp(0.0, 1.0), g_at_rb.clamp(0.0, 1.0), c1];
         }
     }
 }
@@ -348,6 +350,7 @@ unsafe fn malvar_row_neon_const<const EVEN_GREEN: bool, const ROW_RED: bool>(
     use std::arch::aarch64::*;
 
     let v_zero = vdupq_n_f32(0.0);
+    let v_one = vdupq_n_f32(1.0);
     let v_0125 = vdupq_n_f32(0.125);
     let v_05 = vdupq_n_f32(0.5);
     let v_15 = vdupq_n_f32(1.5);
@@ -390,20 +393,26 @@ unsafe fn malvar_row_neon_const<const EVEN_GREEN: bool, const ROW_RED: bool>(
             let c0 = r0_c.0;
             let cross2 = vaddq_f32(vaddq_f32(m2_c.0, p2_c.0), vaddq_f32(r0_l.0, r0_r.0));
             let nbr_g = vaddq_f32(vaddq_f32(m1_c.0, p1_c.0), vaddq_f32(r0_l.1, r0_c.1));
-            let g_at_rb = vmaxq_f32(
-                vmulq_f32(
-                    vsubq_f32(vfmaq_f32(vmulq_f32(v_4, c0), v_2, nbr_g), cross2),
-                    v_0125,
+            let g_at_rb = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vsubq_f32(vfmaq_f32(vmulq_f32(v_4, c0), v_2, nbr_g), cross2),
+                        v_0125,
+                    ),
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
             let diag_rb = vaddq_f32(vaddq_f32(m1_l.1, m1_c.1), vaddq_f32(p1_l.1, p1_c.1));
-            let opp_at_rb = vmaxq_f32(
-                vmulq_f32(
-                    vfmsq_f32(vfmaq_f32(vmulq_f32(v_6, c0), v_2, diag_rb), v_15, cross2),
-                    v_0125,
+            let opp_at_rb = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmsq_f32(vfmaq_f32(vmulq_f32(v_6, c0), v_2, diag_rb), v_15, cross2),
+                        v_0125,
+                    ),
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
 
             let c1 = r0_c.1;
@@ -411,33 +420,39 @@ unsafe fn malvar_row_neon_const<const EVEN_GREEN: bool, const ROW_RED: bool>(
             let h2 = vaddq_f32(r0_l.1, r0_r.1);
             let v2 = vaddq_f32(m2_c.1, p2_c.1);
             let c1_5 = vmulq_f32(v_5, c1);
-            let horiz = vmaxq_f32(
-                vmulq_f32(
-                    vfmaq_f32(
-                        vsubq_f32(
-                            vfmaq_f32(c1_5, v_4, vaddq_f32(r0_c.0, r0_r.0)),
-                            vaddq_f32(h2, diag_g),
+            let horiz = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmaq_f32(
+                            vsubq_f32(
+                                vfmaq_f32(c1_5, v_4, vaddq_f32(r0_c.0, r0_r.0)),
+                                vaddq_f32(h2, diag_g),
+                            ),
+                            v_05,
+                            v2,
                         ),
-                        v_05,
-                        v2,
+                        v_0125,
                     ),
-                    v_0125,
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
-            let vert = vmaxq_f32(
-                vmulq_f32(
-                    vfmaq_f32(
-                        vsubq_f32(
-                            vfmaq_f32(c1_5, v_4, vaddq_f32(m1_c.1, p1_c.1)),
-                            vaddq_f32(v2, diag_g),
+            let vert = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmaq_f32(
+                            vsubq_f32(
+                                vfmaq_f32(c1_5, v_4, vaddq_f32(m1_c.1, p1_c.1)),
+                                vaddq_f32(v2, diag_g),
+                            ),
+                            v_05,
+                            h2,
                         ),
-                        v_05,
-                        h2,
+                        v_0125,
                     ),
-                    v_0125,
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
 
             if ROW_RED {
@@ -452,52 +467,64 @@ unsafe fn malvar_row_neon_const<const EVEN_GREEN: bool, const ROW_RED: bool>(
             let h2 = vaddq_f32(r0_l.0, r0_r.0);
             let v2 = vaddq_f32(m2_c.0, p2_c.0);
             let c0_5 = vmulq_f32(v_5, c0);
-            let horiz = vmaxq_f32(
-                vmulq_f32(
-                    vfmaq_f32(
-                        vsubq_f32(
-                            vfmaq_f32(c0_5, v_4, vaddq_f32(r0_l.1, r0_c.1)),
-                            vaddq_f32(h2, diag_g),
+            let horiz = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmaq_f32(
+                            vsubq_f32(
+                                vfmaq_f32(c0_5, v_4, vaddq_f32(r0_l.1, r0_c.1)),
+                                vaddq_f32(h2, diag_g),
+                            ),
+                            v_05,
+                            v2,
                         ),
-                        v_05,
-                        v2,
+                        v_0125,
                     ),
-                    v_0125,
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
-            let vert = vmaxq_f32(
-                vmulq_f32(
-                    vfmaq_f32(
-                        vsubq_f32(
-                            vfmaq_f32(c0_5, v_4, vaddq_f32(m1_c.0, p1_c.0)),
-                            vaddq_f32(v2, diag_g),
+            let vert = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmaq_f32(
+                            vsubq_f32(
+                                vfmaq_f32(c0_5, v_4, vaddq_f32(m1_c.0, p1_c.0)),
+                                vaddq_f32(v2, diag_g),
+                            ),
+                            v_05,
+                            h2,
                         ),
-                        v_05,
-                        h2,
+                        v_0125,
                     ),
-                    v_0125,
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
 
             let c1 = r0_c.1;
             let cross2 = vaddq_f32(vaddq_f32(m2_c.1, p2_c.1), vaddq_f32(r0_l.1, r0_r.1));
             let nbr_g = vaddq_f32(vaddq_f32(m1_c.1, p1_c.1), vaddq_f32(r0_c.0, r0_r.0));
-            let g_at_rb = vmaxq_f32(
-                vmulq_f32(
-                    vsubq_f32(vfmaq_f32(vmulq_f32(v_4, c1), v_2, nbr_g), cross2),
-                    v_0125,
+            let g_at_rb = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vsubq_f32(vfmaq_f32(vmulq_f32(v_4, c1), v_2, nbr_g), cross2),
+                        v_0125,
+                    ),
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
             let diag_rb = vaddq_f32(vaddq_f32(m1_c.0, m1_r.0), vaddq_f32(p1_c.0, p1_r.0));
-            let opp_at_rb = vmaxq_f32(
-                vmulq_f32(
-                    vfmsq_f32(vfmaq_f32(vmulq_f32(v_6, c1), v_2, diag_rb), v_15, cross2),
-                    v_0125,
+            let opp_at_rb = vminq_f32(
+                vmaxq_f32(
+                    vmulq_f32(
+                        vfmsq_f32(vfmaq_f32(vmulq_f32(v_6, c1), v_2, diag_rb), v_15, cross2),
+                        v_0125,
+                    ),
+                    v_zero,
                 ),
-                v_zero,
+                v_one,
             );
 
             if ROW_RED {
@@ -681,6 +708,7 @@ unsafe fn demosaic_row_half_size_neon(
     let v_s2 = vdupq_n_f32(color.scale[cell2]);
     let v_s3 = vdupq_n_f32(color.scale[cell2 | 1]);
     let v_zero = vdupq_n_f32(0.0);
+    let v_one = vdupq_n_f32(1.0);
     let v_half = vdupq_n_f32(0.5);
 
     let r0_ptr = bayer.as_ptr().add(y0 * w);
@@ -693,21 +721,33 @@ unsafe fn demosaic_row_half_size_neon(
         let q0 = vld2_u16(r0_ptr.add(x));
         let q1 = vld2_u16(r1_ptr.add(x));
 
-        let v0 = vmaxq_f32(
-            vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q0.0)), v_b0), v_s0),
-            v_zero,
+        let v0 = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q0.0)), v_b0), v_s0),
+                v_zero,
+            ),
+            v_one,
         );
-        let v1 = vmaxq_f32(
-            vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q0.1)), v_b1), v_s1),
-            v_zero,
+        let v1 = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q0.1)), v_b1), v_s1),
+                v_zero,
+            ),
+            v_one,
         );
-        let v2 = vmaxq_f32(
-            vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q1.0)), v_b2), v_s2),
-            v_zero,
+        let v2 = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q1.0)), v_b2), v_s2),
+                v_zero,
+            ),
+            v_one,
         );
-        let v3 = vmaxq_f32(
-            vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q1.1)), v_b3), v_s3),
-            v_zero,
+        let v3 = vminq_f32(
+            vmaxq_f32(
+                vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(q1.1)), v_b3), v_s3),
+                v_zero,
+            ),
+            v_one,
         );
 
         let (r, g, b) = match cfa.0 {

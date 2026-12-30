@@ -682,8 +682,9 @@ fn gradient_psnr_against_ideal_prores_hq_exceeds_50db() {
     let mut ref_y = vec![0f64; w * h];
     for y in 0..h {
         for x in 0..w {
-            // Smooth neutral ramp from 0.05 to 0.95 (zero Bayer aliasing!)
-            let v = 0.05 + 0.90 * ((x as f64 / w as f64) * 0.6 + (y as f64 / h as f64) * 0.4);
+            // Smooth neutral ramp from 0.05 to 1.00 (hits WhiteLevel=65535 at corner, zero Bayer aliasing!)
+            let v = 0.05
+                + 0.95 * ((x as f64 / (w - 1) as f64) * 0.6 + (y as f64 / (h - 1) as f64) * 0.4);
             bayer[y * w + x] = (v * 65535.0).round() as u16;
             ref_y[y * w + x] = (64.0 + 876.0 * v).round();
         }
@@ -727,6 +728,107 @@ fn gradient_psnr_against_ideal_prores_hq_exceeds_50db() {
         .max()
         .unwrap();
     assert!(max_chroma_err <= 2, "Neutral chroma err = {max_chroma_err}");
+}
+
+#[test]
+fn blown_out_window_10bit_dng_decodes_neutral_white_in_ffmpeg() {
+    let (w, h) = (128usize, 96usize);
+    let bl = 64u16;
+    let wl = 1023u16;
+    let raw_hi = 812u16; // 78% sensor ceiling -> triggers LibRaw adjust_maximum(0.75)
+    let asn = [0.5f64, 1.0, 0.7];
+    let mut pixels = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let ch = [0, 1, 1, 2][((y & 1) << 1) | (x & 1)];
+            let v = if y < h / 2 {
+                (bl as f64 + 250.0 * asn[ch]).round() as u16
+            } else {
+                raw_hi
+            };
+            pixels[y * w + x] = v.min(wl);
+        }
+    }
+    let mut packed = Vec::with_capacity(w * h * 10 / 8);
+    for row in pixels.chunks_exact(w) {
+        for g in row.chunks_exact(4) {
+            packed.push((g[0] >> 2) as u8);
+            packed.push((((g[0] & 3) << 6) | (g[1] >> 4)) as u8);
+            packed.push((((g[1] & 0xF) << 4) | (g[2] >> 6)) as u8);
+            packed.push((((g[2] & 0x3F) << 2) | (g[3] >> 8)) as u8);
+            packed.push((g[3] & 0xFF) as u8);
+        }
+    }
+    let cm1_bytes: Vec<u8> = [7675i32, -2195, -305, -5860, 14118, 1857, -2425, 4007, 6578]
+        .iter()
+        .flat_map(|&n| [n.to_le_bytes(), 10000i32.to_le_bytes()].concat())
+        .collect();
+    let make_entries = |base: u32| -> Vec<TiffEntrySpec> {
+        vec![
+            tag_u32(254, &[0]),
+            tag_u32(256, &[w as u32]),
+            tag_u32(257, &[h as u32]),
+            tag_u16(258, &[10]),
+            tag_u16(259, &[1]),
+            tag_u16(262, &[32803]),
+            tag_u32(273, &[base]),
+            tag_u16(277, &[1]),
+            tag_u32(278, &[h as u32]),
+            tag_u32(279, &[packed.len() as u32]),
+            tag_u16(33421, &[2, 2]),
+            tag_bytes(33422, &[0, 1, 1, 2]),
+            tag_u32(50714, &[bl as u32]),
+            tag_u32(50717, &[wl as u32]),
+            TiffEntrySpec {
+                tag: 50721,
+                typ: 10,
+                count: 9,
+                bytes: cm1_bytes.clone(),
+            },
+            tag_rationals(
+                50728,
+                &[(50_000, 100_000), (100_000, 100_000), (70_000, 100_000)],
+            ),
+            tag_u16(50778, &[21]),
+        ]
+    };
+    let (_, payload_off) = build_dng(make_entries(0), &[]);
+    let (dng, actual_off) = build_dng(make_entries(payload_off as u32), &packed);
+    assert_eq!(payload_off, actual_off);
+
+    let mut sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::Camera,
+        dng_map: DngMap::AppleLog,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 4,
+    })
+    .unwrap();
+    let (pkt, meta) = sess.encode_dng(&dng).expect("encode 10-bit highlight DNG");
+    let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+    let (dec_y, dec_u, dec_v) = decode_mov_with_ffmpeg(&mov, w, h);
+
+    // Highlight region center (y = 72, x = 64): must be pure neutral Apple Log white (Y~672, U=512, V=512)!
+    let hy = dec_y[72 * w + 64] as i32;
+    let hu = dec_u[72 * (w / 2) + 32] as i32;
+    let hv = dec_v[72 * (w / 2) + 32] as i32;
+    assert!(
+        (hy - 672).abs() <= 4 && (hu - 512).abs() <= 2 && (hv - 512).abs() <= 2,
+        "Blown highlight not neutral white! Y={hy} U={hu} V={hv}"
+    );
+
+    // Midtone gray center (y = 24, x = 64): must match LibRaw adjust_maximum exposure (250/748 -> Y~557, U=512, V=512)!
+    let my = dec_y[24 * w + 64] as i32;
+    let mu = dec_u[24 * (w / 2) + 32] as i32;
+    let mv = dec_v[24 * (w / 2) + 32] as i32;
+    assert!(
+        (my - 557).abs() <= 4 && (mu - 512).abs() <= 2 && (mv - 512).abs() <= 2,
+        "Midtone exposure/neutrality mismatch! Y={my} U={mu} V={mv}"
+    );
 }
 
 #[test]

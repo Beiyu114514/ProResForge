@@ -492,12 +492,12 @@ fn unpack_raw_row(src: &[u8], bps: u16, le: bool, dst: &mut [u16]) -> Result<()>
                 return Err(EngineError::invalid("Truncated 16-bit raw row"));
             }
             if le {
-                for (i, d) in dst.iter_mut().enumerate() {
-                    *d = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                for (pair, d) in src.chunks_exact(2).zip(dst.iter_mut()) {
+                    *d = u16::from_le_bytes([pair[0], pair[1]]);
                 }
             } else {
-                for (i, d) in dst.iter_mut().enumerate() {
-                    *d = u16::from_be_bytes([src[i * 2], src[i * 2 + 1]]);
+                for (pair, d) in src.chunks_exact(2).zip(dst.iter_mut()) {
+                    *d = u16::from_be_bytes([pair[0], pair[1]]);
                 }
             }
         }
@@ -507,29 +507,47 @@ fn unpack_raw_row(src: &[u8], bps: u16, le: bool, dst: &mut [u16]) -> Result<()>
             if src.len() < need {
                 return Err(EngineError::invalid("Truncated 12-bit raw row"));
             }
-            let mut si = 0usize;
-            let mut x = 0usize;
-            while x + 1 < w {
-                let b0 = src[si] as u16;
-                let b1 = src[si + 1] as u16;
-                let b2 = src[si + 2] as u16;
-                dst[x] = (b0 << 4) | (b1 >> 4);
-                dst[x + 1] = ((b1 & 0x0F) << 8) | b2;
-                si += 3;
-                x += 2;
+            let pairs = w / 2;
+            for (s, d) in src[..pairs * 3]
+                .chunks_exact(3)
+                .zip(dst[..pairs * 2].chunks_exact_mut(2))
+            {
+                let b0 = s[0] as u16;
+                let b1 = s[1] as u16;
+                let b2 = s[2] as u16;
+                d[0] = (b0 << 4) | (b1 >> 4);
+                d[1] = ((b1 & 0x0F) << 8) | b2;
             }
-            if x < w {
-                dst[x] = ((src[si] as u16) << 4) | ((src[si + 1] as u16) >> 4);
+            if (w & 1) != 0 {
+                let si = pairs * 3;
+                dst[w - 1] = ((src[si] as u16) << 4) | ((src[si + 1] as u16) >> 4);
             }
         }
         10 => {
-            // Standard TIFF MSB-first 10-bit packing: 4 pixels per 5 bytes.
+            // Standard TIFF MSB-first 10-bit packing: 4 pixels per 5 bytes (8 pixels per 10 bytes).
             let need = (w * 10).div_ceil(8);
             if src.len() < need {
                 return Err(EngineError::invalid("Truncated 10-bit raw row"));
             }
-            let mut si = 0usize;
-            let mut x = 0usize;
+            // Fast 8-pixel/10-byte unrolled loop (1 u64 load + 1 u16 load, zero bounds checks).
+            let groups8 = w / 8;
+            for (s, d) in src[..groups8 * 10]
+                .chunks_exact(10)
+                .zip(dst[..groups8 * 8].chunks_exact_mut(8))
+            {
+                let hi64 = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                let lo16 = u16::from_be_bytes([s[8], s[9]]);
+                d[0] = ((hi64 >> 54) & 0x3FF) as u16;
+                d[1] = ((hi64 >> 44) & 0x3FF) as u16;
+                d[2] = ((hi64 >> 34) & 0x3FF) as u16;
+                d[3] = ((hi64 >> 24) & 0x3FF) as u16;
+                d[4] = ((hi64 >> 14) & 0x3FF) as u16;
+                d[5] = ((hi64 >> 4) & 0x3FF) as u16;
+                d[6] = ((((hi64 & 0xF) as u16) << 6) | (lo16 >> 10)) & 0x3FF;
+                d[7] = lo16 & 0x3FF;
+            }
+            let mut si = groups8 * 10;
+            let mut x = groups8 * 8;
             while x + 3 < w {
                 let b0 = src[si] as u16;
                 let b1 = src[si + 1] as u16;
@@ -721,16 +739,43 @@ pub fn unpack_dng_bayer(
                     let sh = dst.len() / raw_w;
                     match meta.compression {
                         DngCompression::Uncompressed => {
-                            for r in 0..sh {
-                                let row_src = src
-                                    .get(r * row_bytes..(r + 1) * row_bytes)
-                                    .ok_or_else(|| EngineError::invalid("Strip row truncated"))?;
-                                unpack_raw_row(
-                                    row_src,
-                                    meta.bits_per_sample,
-                                    meta.little_endian,
-                                    &mut dst[r * raw_w..(r + 1) * raw_w],
-                                )?;
+                            let need_bytes = sh
+                                .checked_mul(row_bytes)
+                                .ok_or_else(|| EngineError::invalid("Strip size overflow"))?;
+                            if src.len() < need_bytes {
+                                return Err(EngineError::invalid("Strip row truncated"));
+                            }
+                            if sh >= 64 {
+                                // Parallelize rows inside large strips (e.g. single-strip MotionCam
+                                // 10-bit/12-bit/16-bit 4K DNGs where nstrips == 1!).
+                                const ROWS_PER_CHUNK: usize = 32;
+                                dst.par_chunks_mut(raw_w * ROWS_PER_CHUNK)
+                                    .enumerate()
+                                    .try_for_each(|(ci, chunk)| -> Result<()> {
+                                        let r0 = ci * ROWS_PER_CHUNK;
+                                        let chunk_rows = chunk.len() / raw_w;
+                                        for dr in 0..chunk_rows {
+                                            let r = r0 + dr;
+                                            let row_src = &src[r * row_bytes..(r + 1) * row_bytes];
+                                            unpack_raw_row(
+                                                row_src,
+                                                meta.bits_per_sample,
+                                                meta.little_endian,
+                                                &mut chunk[dr * raw_w..(dr + 1) * raw_w],
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })?;
+                            } else {
+                                for r in 0..sh {
+                                    let row_src = &src[r * row_bytes..(r + 1) * row_bytes];
+                                    unpack_raw_row(
+                                        row_src,
+                                        meta.bits_per_sample,
+                                        meta.little_endian,
+                                        &mut dst[r * raw_w..(r + 1) * raw_w],
+                                    )?;
+                                }
                             }
                         }
                         DngCompression::LosslessJpeg => {
