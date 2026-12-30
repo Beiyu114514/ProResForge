@@ -20,7 +20,6 @@ const TAG_BITS_PER_SAMPLE: u16 = 258;
 const TAG_COMPRESSION: u16 = 259;
 const TAG_PHOTOMETRIC: u16 = 262;
 const TAG_STRIP_OFFSETS: u16 = 273;
-const TAG_ORIENTATION: u16 = 274;
 const TAG_SAMPLES_PER_PIXEL: u16 = 277;
 const TAG_ROWS_PER_STRIP: u16 = 278;
 const TAG_STRIP_BYTE_COUNTS: u16 = 279;
@@ -359,8 +358,13 @@ fn read_matrix9(r: Reader<'_>, entries: &[IfdEntry], tag: u16) -> Result<Option<
 /// Parse a CinemaDNG file buffer into [`DngMetadata`].
 ///
 /// Returns `EngineError::Unsupported` for valid DNG variants outside our fast path
-/// (e.g. LinearRaw, baseline JPEG compression=8, non-2x2 CFA, non-identity Orientation)
-/// so C++ can transparently fall back to LibRaw.
+/// (e.g. LinearRaw, baseline JPEG compression=8, non-2x2 CFA) so C++ can transparently
+/// fall back to LibRaw.
+///
+/// Orientation handling: ProResForge's LibRaw pipeline (`dngzip.cpp`) reads
+/// `LibRaw::imgdata.image` directly without `dcraw_make_mem_image()`, so output pixels
+/// always remain in unrotated sensor orientation regardless of TIFF `Orientation`
+/// (verified pixel-for-pixel against LibRaw 0.21.4 for Orientation 1/3/6/8).
 pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     if data.len() < 8 {
         return Err(EngineError::invalid("DNG buffer smaller than 8 bytes"));
@@ -432,16 +436,9 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         }
     };
 
-    // Orientation check (prefer raw IFD, fallback IFD0). Only 0/1 supported on fast path.
-    let orientation = read_u32_first(r, raw_ifd, TAG_ORIENTATION)?
-        .or(read_u32_first(r, &ifd0, TAG_ORIENTATION)?)
-        .unwrap_or(1);
-    if orientation != 0 && orientation != 1 {
-        return Err(EngineError::unsupported(format!(
-            "DNG orientation={orientation} requires rotation (fallback to LibRaw)"
-        )));
-    }
-
+    // Note: Do NOT reject TIFF Orientation != 1 (Android/MotionCam sensors commonly tag
+    // Orientation=6/3/8). ProResForge's LibRaw path reads `imgdata.image` directly without
+    // rotating pixels, so keeping raw sensor orientation matches LibRaw 100% pixel-for-pixel.
     let raw_w = read_u32_first(r, raw_ifd, TAG_IMAGE_WIDTH)?
         .ok_or_else(|| EngineError::invalid("Missing ImageWidth"))?;
     let raw_h = read_u32_first(r, raw_ifd, TAG_IMAGE_LENGTH)?

@@ -983,5 +983,6 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - 仅在 `src=dngzip` 且目标为 ProRes 422(`proxy`/`lt`/`standard`/`hq`,非 4444)时尝试启用。
 - `transcode.cpp` 在 `avformat_write_header` 之前对首帧执行完整 `prf_rs_encode_dng` 预检并
   缓存首帧 `icpf` 包(`seed_rs_pkt`,主循环零重复编码):遇 LinearRaw、有损 JPEG、非 2×2 CFA、
-  非标准 Orientation、不支持的 LUT 格式或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退
-  既有 LibRaw + FFmpeg `prores_ks` 管线。
+  不支持的 LUT 格式或任意非 `PRF_RS_OK` 状态时,自动销毁会话并无损回退既有 LibRaw + FFmpeg
+  `prores_ks` 管线(TIFF `Orientation` 对齐 `dngzip.cpp` 的 `LibRaw::imgdata.image` 原始方向语义,
+  `3`/`6`/`8` 等 Android 手机传感器标记直接命中快路径)。

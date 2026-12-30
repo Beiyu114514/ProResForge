@@ -424,17 +424,17 @@ fn make_synthetic_ljpeg_dng(w: usize, h: usize, bayer: &[u16]) -> Vec<u8> {
             tag_u16(258, &[14]),                             // BitsPerSample
             tag_u16(259, &[7]),                              // Compression = 7 (Lossless JPEG)
             tag_u16(262, &[32803]),                          // Photometric = CFA
-            tag_u16(274, &[1]),                              // Orientation = 1
-            tag_u16(277, &[1]),                              // SamplesPerPixel = 1
-            tag_u32(322, &[tile_w as u32]),                  // TileWidth
-            tag_u32(323, &[tile_h as u32]),                  // TileLength
-            tag_u32(324, &abs_offs),                         // TileOffsets
-            tag_u32(325, &counts),                           // TileByteCounts
-            tag_u16(33421, &[2, 2]),                         // CFARepeatPatternDim
-            tag_bytes(33422, &[0, 1, 1, 2]),                 // CFAPattern = RGGB
-            tag_u16(50713, &[2, 2]),                         // BlackLevelRepeatDim
-            tag_u32(50714, &[64, 64, 64, 64]),               // BlackLevel
-            tag_u32(50717, &[16383]),                        // WhiteLevel
+            tag_u16(274, &[6]), // Orientation = 6 (Android MotionCam 90° sensor tag)
+            tag_u16(277, &[1]), // SamplesPerPixel = 1
+            tag_u32(322, &[tile_w as u32]), // TileWidth
+            tag_u32(323, &[tile_h as u32]), // TileLength
+            tag_u32(324, &abs_offs), // TileOffsets
+            tag_u32(325, &counts), // TileByteCounts
+            tag_u16(33421, &[2, 2]), // CFARepeatPatternDim
+            tag_bytes(33422, &[0, 1, 1, 2]), // CFAPattern = RGGB
+            tag_u16(50713, &[2, 2]), // BlackLevelRepeatDim
+            tag_u32(50714, &[64, 64, 64, 64]), // BlackLevel
+            tag_u32(50717, &[16383]), // WhiteLevel
             tag_rationals(50728, &[(1, 1), (1, 1), (1, 1)]), // AsShotNeutral = neutral
         ]
     };

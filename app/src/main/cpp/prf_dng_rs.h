@@ -3,9 +3,10 @@
 // 对应静态库: crates/prf-dng-engine → libprf_dng_engine.a
 // 设计原则:
 //   * 仅在「DNG 序列 zip → ProRes 422 (Proxy/LT/Standard/HQ)」快路径启用；
-//   * 任何不支持的 DNG 变体（非 2x2 Bayer CFA、LinearRaw、基线 JPEG、旋转方向等）
-//     或非 .cube LUT 均在首帧 probe 阶段返回 PRF_RS_UNSUPPORTED，由 transcode.cpp
-//     无感回落到既有 LibRaw + FFmpeg 管线；
+//   * 任何不支持的 DNG 变体（非 2x2 Bayer CFA、LinearRaw、基线 JPEG 等）
+//     或非 .cube LUT 均在首帧预检阶段返回 PRF_RS_UNSUPPORTED，由 transcode.cpp
+//     无感回落到既有 LibRaw + FFmpeg 管线（Orientation 按 LibRaw imgdata.image
+//     语义保持传感器原始方向，不拒绝 3/6/8）；
 //   * 不改动 6 个 JNI 入口、27 个 spec 键及 MOV/audio.wav/faststart 封装链路。
 #ifndef PRORESFORGE_PRF_DNG_RS_H
 #define PRORESFORGE_PRF_DNG_RS_H

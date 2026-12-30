@@ -610,8 +610,8 @@ fn scatter_ljpeg_to_region(
     copy_w: usize,
     copy_h: usize,
 ) -> Result<()> {
-    if sof_w * ncomp == box_w && sof_h == box_h {
-        // Row-aligned interleaved (1, 2, or 4 horizontal components).
+    if (sof_w * ncomp == box_w || sof_w * ncomp == copy_w) && (sof_h == box_h || sof_h == copy_h) {
+        // Row-aligned interleaved (1, 2, or 4 horizontal components; padded or unpadded edge).
         let row_len = sof_w * ncomp;
         for y in 0..copy_h {
             let src_row = &samples[y * row_len..y * row_len + copy_w];
@@ -619,7 +619,10 @@ fn scatter_ljpeg_to_region(
         }
         return Ok(());
     }
-    if ncomp == 4 && sof_w * 2 == box_w && sof_h * 2 == box_h {
+    if ncomp == 4
+        && (sof_w * 2 == box_w || sof_w * 2 == copy_w)
+        && (sof_h * 2 == box_h || sof_h * 2 == copy_h)
+    {
         // 2x2 interleaved quad per MCU: [TL, TR, BL, BR].
         for qy in 0..sof_h {
             let y0 = qy * 2;
