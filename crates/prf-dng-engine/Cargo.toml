@@ -1,0 +1,21 @@
+[package]
+name = "prf-dng-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Strip-fused CinemaDNG to Apple ProRes 422 engine for ProResForge"
+
+[lib]
+name = "prf_dng_engine"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

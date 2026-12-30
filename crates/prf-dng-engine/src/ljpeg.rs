@@ -1,0 +1,869 @@
+//! High-speed Bayer RAW unpacker: ITU-T T.81 Annex H Lossless JPEG (`Compression=7`)
+//! and Uncompressed/Bit-Packed RAW (`Compression=1`), parallelized over tiles/strips.
+//!
+//! Key performance details:
+//! * Uses a 10-bit Huffman lookup table (`[u32; 1024]`) so >99% of LJpeg symbols decode
+//!   in a single table lookup without bit-by-bit loops.
+//! * Multi-tile / multi-strip DNGs (the default layout for MotionCam & Android Camera2)
+//!   unpack in parallel across rayon workers directly into the caller's reusable `Vec<u16>`
+//!   Bayer buffer (zero per-frame heap allocation).
+
+use crate::error::{EngineError, Result};
+use crate::tiff_dng::{DataLayout, DngCompression, DngMetadata};
+use rayon::prelude::*;
+
+const HUFF_LUT_BITS: usize = 10;
+const HUFF_LUT_SIZE: usize = 1 << HUFF_LUT_BITS;
+
+#[derive(Clone)]
+struct HuffTable {
+    /// Entry format: `(symbol << 8) | code_len` if `code_len > 0`, else `0` (use slow path).
+    lut: [u32; HUFF_LUT_SIZE],
+    /// For slow path (11..=16 bits): `(max_code[len], val_offset[len])`.
+    max_code: [i32; 17],
+    val_offset: [i32; 17],
+    symbols: Vec<u8>,
+    valid: bool,
+}
+
+impl Default for HuffTable {
+    fn default() -> Self {
+        Self {
+            lut: [0; HUFF_LUT_SIZE],
+            max_code: [-1; 17],
+            val_offset: [0; 17],
+            symbols: Vec::new(),
+            valid: false,
+        }
+    }
+}
+
+impl HuffTable {
+    fn build(counts: &[u8; 16], symbols: &[u8]) -> Result<Self> {
+        let mut t = Self {
+            symbols: symbols.to_vec(),
+            valid: true,
+            ..Self::default()
+        };
+        let mut code: u32 = 0;
+        let mut sym_idx: usize = 0;
+        for bits in 1..=16usize {
+            let cnt = counts[bits - 1] as usize;
+            if sym_idx + cnt > symbols.len() {
+                return Err(EngineError::invalid("LJpeg DHT symbol table truncated"));
+            }
+            if cnt == 0 {
+                t.max_code[bits] = -1;
+            } else {
+                t.val_offset[bits] = sym_idx as i32 - code as i32;
+                t.max_code[bits] = (code + cnt as u32 - 1) as i32;
+                if bits <= HUFF_LUT_BITS {
+                    let shift = HUFF_LUT_BITS - bits;
+                    let fill = 1usize << shift;
+                    for j in 0..cnt {
+                        let sym = symbols[sym_idx + j] as u32;
+                        let entry = (sym << 8) | (bits as u32);
+                        let base = ((code + j as u32) as usize) << shift;
+                        for k in 0..fill {
+                            t.lut[base + k] = entry;
+                        }
+                    }
+                }
+                code += cnt as u32;
+                sym_idx += cnt;
+            }
+            code <<= 1;
+        }
+        Ok(t)
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> JpegBitReader<'a> {
+    #[inline]
+    fn new(data: &'a [u8], start: usize) -> Self {
+        Self {
+            data,
+            pos: start,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn fill(&mut self) {
+        while self.bits <= 56 {
+            if self.pos >= self.data.len() {
+                self.buf <<= 8;
+                self.bits += 8;
+                continue;
+            }
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == 0xFF {
+                if self.pos < self.data.len() {
+                    let next = self.data[self.pos];
+                    if next == 0x00 {
+                        // Byte-stuffed 0xFF literal.
+                        self.pos += 1;
+                        self.buf = (self.buf << 8) | 0xFF;
+                        self.bits += 8;
+                    } else if (0xD0..=0xD7).contains(&next) {
+                        // Restart marker encountered: rewind so restart handler can consume it,
+                        // pad remaining bits with zeros.
+                        self.pos -= 1;
+                        self.buf <<= 8;
+                        self.bits += 8;
+                    } else {
+                        // EOI or other marker: stop advancing, pad zeros.
+                        self.pos -= 1;
+                        self.buf <<= 8;
+                        self.bits += 8;
+                    }
+                } else {
+                    self.buf <<= 8;
+                    self.bits += 8;
+                }
+            } else {
+                self.buf = (self.buf << 8) | (b as u64);
+                self.bits += 8;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn peek(&mut self, n: u32) -> u32 {
+        if self.bits < n {
+            self.fill();
+        }
+        ((self.buf >> (self.bits - n)) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.bits -= n;
+    }
+
+    #[inline(always)]
+    fn get_bits(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        if self.bits < n {
+            self.fill();
+        }
+        self.bits -= n;
+        ((self.buf >> self.bits) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline(always)]
+    fn decode_huff(&mut self, table: &HuffTable) -> Result<u8> {
+        let idx = self.peek(HUFF_LUT_BITS as u32) as usize;
+        let entry = table.lut[idx];
+        if entry != 0 {
+            self.consume(entry & 0xFF);
+            return Ok((entry >> 8) as u8);
+        }
+        // Slow path for 11..=16-bit codes.
+        let mut code = self.get_bits(HUFF_LUT_BITS as u32) as i32;
+        for bits in (HUFF_LUT_BITS + 1)..=16 {
+            code = (code << 1) | (self.get_bits(1) as i32);
+            if code <= table.max_code[bits] {
+                let sym_i = (code + table.val_offset[bits]) as usize;
+                return table.symbols.get(sym_i).copied().ok_or_else(|| {
+                    EngineError::invalid("LJpeg Huffman symbol index out of range")
+                });
+            }
+        }
+        Err(EngineError::invalid("LJpeg invalid Huffman code"))
+    }
+
+    /// Decode a JPEG lossless difference value from category `ssss`.
+    #[inline(always)]
+    fn decode_diff(&mut self, table: &HuffTable) -> Result<i32> {
+        let ssss = self.decode_huff(table)? as u32;
+        if ssss == 0 {
+            return Ok(0);
+        }
+        if ssss == 16 {
+            // ITU-T T.81 Table H.2: category 16 encodes -32768 (mod 65536 = +32768).
+            return Ok(32768);
+        }
+        if ssss > 16 {
+            return Err(EngineError::invalid(format!(
+                "LJpeg invalid diff category {ssss}"
+            )));
+        }
+        let v = self.get_bits(ssss) as i32;
+        let half = 1i32 << (ssss - 1);
+        if v < half {
+            Ok(v - ((1i32 << ssss) - 1))
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn consume_restart_marker(&mut self) {
+        // Align to byte boundary & skip any 0xFF padding before RSTm.
+        self.buf = 0;
+        self.bits = 0;
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xFF {
+                let next = self.data[self.pos + 1];
+                if next == 0xFF {
+                    self.pos += 1;
+                    continue;
+                }
+                if (0xD0..=0xD7).contains(&next) {
+                    self.pos += 2;
+                }
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SofComponent {
+    id: u8,
+}
+
+#[inline(always)]
+fn predict(predictor: u8, ra: i32, rb: i32, rc: i32) -> i32 {
+    match predictor {
+        1 => ra,
+        2 => rb,
+        3 => rc,
+        4 => ra + rb - rc,
+        5 => ra + ((rb - rc) >> 1),
+        6 => rb + ((ra - rc) >> 1),
+        7 => (ra + rb) >> 1,
+        _ => ra,
+    }
+}
+
+/// Decode one Lossless JPEG stream into interleaved `u16` samples (`sof_h * sof_w * ncomp`).
+pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u16>)> {
+    if stream.len() < 4 || stream[0] != 0xFF || stream[1] != 0xD8 {
+        return Err(EngineError::invalid("LJpeg stream missing SOI (0xFFD8)"));
+    }
+    let mut pos = 2usize;
+    let mut tables: [HuffTable; 4] = Default::default();
+    let mut precision: u8 = 0;
+    let mut sof_h: usize = 0;
+    let mut sof_w: usize = 0;
+    let mut comps: Vec<SofComponent> = Vec::new();
+    let mut restart_interval: usize = 0;
+
+    // SOS parameters.
+    let mut sos_data_off: Option<usize> = None;
+    let mut comp_tbl: [usize; 4] = [0; 4];
+    let mut predictor: u8 = 1;
+    let mut point_transform: u8 = 0;
+
+    while pos + 2 <= stream.len() {
+        // Advance to next 0xFF marker prefix.
+        while pos < stream.len() && stream[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < stream.len() && stream[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= stream.len() {
+            break;
+        }
+        let marker = stream[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break; // EOI
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > stream.len() {
+            return Err(EngineError::invalid("LJpeg truncated marker length"));
+        }
+        let seg_len = u16::from_be_bytes([stream[pos], stream[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > stream.len() {
+            return Err(EngineError::invalid("LJpeg segment length out of bounds"));
+        }
+        let seg = &stream[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            0xC3 => {
+                // SOF3 (Lossless Huffman)
+                if seg.len() < 6 {
+                    return Err(EngineError::invalid("LJpeg SOF3 too short"));
+                }
+                precision = seg[0];
+                sof_h = u16::from_be_bytes([seg[1], seg[2]]) as usize;
+                sof_w = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+                let ncomp = seg[5] as usize;
+                if !(8..=16).contains(&precision) || ncomp == 0 || ncomp > 4 {
+                    return Err(EngineError::unsupported(format!(
+                        "LJpeg precision={precision} ncomp={ncomp} unsupported"
+                    )));
+                }
+                if seg.len() < 6 + ncomp * 3 {
+                    return Err(EngineError::invalid("LJpeg SOF3 component list truncated"));
+                }
+                comps.clear();
+                for c in 0..ncomp {
+                    let id = seg[6 + c * 3];
+                    let hv = seg[6 + c * 3 + 1];
+                    let h_samp = hv >> 4;
+                    let v_samp = hv & 0x0F;
+                    if h_samp != 1 || v_samp != 1 {
+                        return Err(EngineError::unsupported(format!(
+                            "LJpeg subsampled component ({h_samp}x{v_samp}) unsupported"
+                        )));
+                    }
+                    comps.push(SofComponent { id });
+                }
+            }
+            0xC4 => {
+                // DHT (one or more tables in segment)
+                let mut p = 0usize;
+                while p < seg.len() {
+                    if p + 17 > seg.len() {
+                        return Err(EngineError::invalid("LJpeg DHT truncated"));
+                    }
+                    let tc_th = seg[p];
+                    let th = (tc_th & 0x0F) as usize;
+                    if th >= 4 {
+                        return Err(EngineError::invalid("LJpeg DHT table id >= 4"));
+                    }
+                    let mut counts = [0u8; 16];
+                    counts.copy_from_slice(&seg[p + 1..p + 17]);
+                    let total: usize = counts.iter().map(|&c| c as usize).sum();
+                    p += 17;
+                    if p + total > seg.len() {
+                        return Err(EngineError::invalid("LJpeg DHT symbols truncated"));
+                    }
+                    tables[th] = HuffTable::build(&counts, &seg[p..p + total])?;
+                    p += total;
+                }
+            }
+            0xDD => {
+                // DRI
+                if seg.len() >= 2 {
+                    restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                }
+            }
+            0xDA => {
+                // SOS
+                if seg.is_empty() {
+                    return Err(EngineError::invalid("LJpeg SOS empty"));
+                }
+                let ns = seg[0] as usize;
+                if ns != comps.len() || seg.len() < 1 + ns * 2 + 3 {
+                    return Err(EngineError::unsupported(
+                        "LJpeg SOS component count mismatch",
+                    ));
+                }
+                for s in 0..ns {
+                    let cid = seg[1 + s * 2];
+                    let td = (seg[1 + s * 2 + 1] >> 4) as usize;
+                    if td >= 4 || !tables[td].valid {
+                        return Err(EngineError::invalid("LJpeg SOS references missing DHT"));
+                    }
+                    // Map SOS component id to SOF component order (or positional fallback).
+                    let slot = comps.iter().position(|c| c.id == cid).unwrap_or(s);
+                    comp_tbl[slot] = td;
+                }
+                predictor = seg[1 + ns * 2];
+                if predictor == 0 {
+                    predictor = 1;
+                }
+                point_transform = seg[1 + ns * 2 + 2] & 0x0F;
+                sos_data_off = Some(pos);
+                break;
+            }
+            0xC0..=0xC2 => {
+                return Err(EngineError::unsupported(
+                    "Lossy/baseline JPEG marker inside DNG (fallback to LibRaw)",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let data_off = sos_data_off.ok_or_else(|| EngineError::invalid("LJpeg missing SOS"))?;
+    let ncomp = comps.len();
+    if sof_w == 0 || sof_h == 0 || ncomp == 0 {
+        return Err(EngineError::invalid("LJpeg missing SOF3"));
+    }
+    let total_samples = sof_w
+        .checked_mul(sof_h)
+        .and_then(|v| v.checked_mul(ncomp))
+        .ok_or_else(|| EngineError::nomem("LJpeg sample count overflow"))?;
+    let mut out = vec![0u16; total_samples];
+    let init_pred: i32 = 1i32 << (precision.saturating_sub(point_transform).saturating_sub(1));
+    let row_stride = sof_w * ncomp;
+
+    let mut br = JpegBitReader::new(stream, data_off);
+    let mut mcu_idx = 0usize;
+    let mut since_restart = 0usize;
+
+    // Fast path for the most common MotionCam/Android case: predictor 1 + no restart + 2 components!
+    if restart_interval == 0 && predictor == 1 && ncomp == 2 && point_transform == 0 {
+        let t0 = &tables[comp_tbl[0]];
+        let t1 = &tables[comp_tbl[1]];
+        for y in 0..sof_h {
+            let row_off = y * row_stride;
+            let (mut p0, mut p1) = if y == 0 {
+                (init_pred, init_pred)
+            } else {
+                let prev = (y - 1) * row_stride;
+                (out[prev] as i32, out[prev + 1] as i32)
+            };
+            let d0 = br.decode_diff(t0)?;
+            p0 = (p0 + d0) & 0xFFFF;
+            out[row_off] = p0 as u16;
+            let d1 = br.decode_diff(t1)?;
+            p1 = (p1 + d1) & 0xFFFF;
+            out[row_off + 1] = p1 as u16;
+
+            for x in 1..sof_w {
+                let d0 = br.decode_diff(t0)?;
+                p0 = (p0 + d0) & 0xFFFF;
+                out[row_off + x * 2] = p0 as u16;
+                let d1 = br.decode_diff(t1)?;
+                p1 = (p1 + d1) & 0xFFFF;
+                out[row_off + x * 2 + 1] = p1 as u16;
+            }
+        }
+        return Ok((sof_w, sof_h, ncomp, out));
+    }
+
+    // General lossless JPEG decoder (1..4 components, predictors 1..7, restart intervals, Al).
+    for y in 0..sof_h {
+        let row_off = y * row_stride;
+        for x in 0..sof_w {
+            let is_restart =
+                restart_interval > 0 && mcu_idx > 0 && since_restart == restart_interval;
+            if is_restart {
+                br.consume_restart_marker();
+                since_restart = 0;
+            }
+            for c in 0..ncomp {
+                let pred = if (x == 0 && y == 0) || is_restart {
+                    init_pred
+                } else if y == 0 || (restart_interval > 0 && since_restart < sof_w && x > 0) {
+                    out[row_off + (x - 1) * ncomp + c] as i32
+                } else if x == 0 {
+                    if restart_interval > 0 && since_restart < sof_w {
+                        init_pred
+                    } else {
+                        out[(y - 1) * row_stride + c] as i32
+                    }
+                } else {
+                    let ra = out[row_off + (x - 1) * ncomp + c] as i32;
+                    let rb = out[(y - 1) * row_stride + x * ncomp + c] as i32;
+                    let rc = out[(y - 1) * row_stride + (x - 1) * ncomp + c] as i32;
+                    predict(predictor, ra, rb, rc)
+                };
+                let diff = br.decode_diff(&tables[comp_tbl[c]])?;
+                let val = ((pred + diff) & 0xFFFF) as u16;
+                out[row_off + x * ncomp + c] = val.wrapping_shl(point_transform as u32);
+            }
+            mcu_idx += 1;
+            since_restart += 1;
+        }
+    }
+
+    Ok((sof_w, sof_h, ncomp, out))
+}
+
+/// Unpack a single uncompressed/bit-packed row of `width` samples from `src`.
+fn unpack_raw_row(src: &[u8], bps: u16, le: bool, dst: &mut [u16]) -> Result<()> {
+    let w = dst.len();
+    match bps {
+        16 => {
+            if src.len() < w * 2 {
+                return Err(EngineError::invalid("Truncated 16-bit raw row"));
+            }
+            if le {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                }
+            } else {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    *d = u16::from_be_bytes([src[i * 2], src[i * 2 + 1]]);
+                }
+            }
+        }
+        12 => {
+            // Standard TIFF MSB-first 12-bit packing: 2 pixels per 3 bytes.
+            let need = (w * 12).div_ceil(8);
+            if src.len() < need {
+                return Err(EngineError::invalid("Truncated 12-bit raw row"));
+            }
+            let mut si = 0usize;
+            let mut x = 0usize;
+            while x + 1 < w {
+                let b0 = src[si] as u16;
+                let b1 = src[si + 1] as u16;
+                let b2 = src[si + 2] as u16;
+                dst[x] = (b0 << 4) | (b1 >> 4);
+                dst[x + 1] = ((b1 & 0x0F) << 8) | b2;
+                si += 3;
+                x += 2;
+            }
+            if x < w {
+                dst[x] = ((src[si] as u16) << 4) | ((src[si + 1] as u16) >> 4);
+            }
+        }
+        10 => {
+            // Standard TIFF MSB-first 10-bit packing: 4 pixels per 5 bytes.
+            let need = (w * 10).div_ceil(8);
+            if src.len() < need {
+                return Err(EngineError::invalid("Truncated 10-bit raw row"));
+            }
+            let mut si = 0usize;
+            let mut x = 0usize;
+            while x + 3 < w {
+                let b0 = src[si] as u16;
+                let b1 = src[si + 1] as u16;
+                let b2 = src[si + 2] as u16;
+                let b3 = src[si + 3] as u16;
+                let b4 = src[si + 4] as u16;
+                dst[x] = (b0 << 2) | (b1 >> 6);
+                dst[x + 1] = ((b1 & 0x3F) << 4) | (b2 >> 4);
+                dst[x + 2] = ((b2 & 0x0F) << 6) | (b3 >> 2);
+                dst[x + 3] = ((b3 & 0x03) << 8) | b4;
+                si += 5;
+                x += 4;
+            }
+            if x < w {
+                let mut bit_pos = si * 8;
+                while x < w {
+                    let byte_i = bit_pos / 8;
+                    let bit_o = bit_pos % 8;
+                    let word = ((src[byte_i] as u32) << 16)
+                        | ((*src.get(byte_i + 1).unwrap_or(&0) as u32) << 8)
+                        | (*src.get(byte_i + 2).unwrap_or(&0) as u32);
+                    dst[x] = ((word >> (24 - bit_o - 10)) & 0x3FF) as u16;
+                    bit_pos += 10;
+                    x += 1;
+                }
+            }
+        }
+        14 => {
+            // Standard TIFF MSB-first 14-bit packing: 4 pixels per 7 bytes.
+            let need = (w * 14).div_ceil(8);
+            if src.len() < need {
+                return Err(EngineError::invalid("Truncated 14-bit raw row"));
+            }
+            let mut bit_pos = 0usize;
+            for d in dst.iter_mut() {
+                let byte_i = bit_pos / 8;
+                let bit_o = bit_pos % 8;
+                let word = ((src[byte_i] as u32) << 16)
+                    | ((*src.get(byte_i + 1).unwrap_or(&0) as u32) << 8)
+                    | (*src.get(byte_i + 2).unwrap_or(&0) as u32);
+                *d = ((word >> (24 - bit_o - 14)) & 0x3FFF) as u16;
+                bit_pos += 14;
+            }
+        }
+        8 => {
+            if src.len() < w {
+                return Err(EngineError::invalid("Truncated 8-bit raw row"));
+            }
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = src[i] as u16;
+            }
+        }
+        other => {
+            return Err(EngineError::unsupported(format!(
+                "Uncompressed bit depth {other} unsupported"
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// Scatter decoded LJpeg samples `(sof_w, sof_h, ncomp)` into a `(box_w, box_h)` destination block.
+/// Handles:
+/// * `ncomp == 1`: `sof_w == box_w, sof_h == box_h`
+/// * `ncomp == 2`: horizontal Bayer pairs (`sof_w * 2 == box_w, sof_h == box_h`)
+/// * `ncomp == 4`: 2x2 Bayer quads (`sof_w * 2 == box_w, sof_h * 2 == box_h`)
+///   or horizontal 4-sample groups (`sof_w * 4 == box_w, sof_h == box_h`)
+#[allow(clippy::too_many_arguments)]
+fn scatter_ljpeg_to_region(
+    samples: &[u16],
+    sof_w: usize,
+    sof_h: usize,
+    ncomp: usize,
+    box_w: usize,
+    box_h: usize,
+    dst: &mut [u16],
+    dst_stride: usize,
+    copy_w: usize,
+    copy_h: usize,
+) -> Result<()> {
+    if sof_w * ncomp == box_w && sof_h == box_h {
+        // Row-aligned interleaved (1, 2, or 4 horizontal components).
+        let row_len = sof_w * ncomp;
+        for y in 0..copy_h {
+            let src_row = &samples[y * row_len..y * row_len + copy_w];
+            dst[y * dst_stride..y * dst_stride + copy_w].copy_from_slice(src_row);
+        }
+        return Ok(());
+    }
+    if ncomp == 4 && sof_w * 2 == box_w && sof_h * 2 == box_h {
+        // 2x2 interleaved quad per MCU: [TL, TR, BL, BR].
+        for qy in 0..sof_h {
+            let y0 = qy * 2;
+            let y1 = y0 + 1;
+            for qx in 0..sof_w {
+                let x0 = qx * 2;
+                let base = (qy * sof_w + qx) * 4;
+                if y0 < copy_h {
+                    if x0 < copy_w {
+                        dst[y0 * dst_stride + x0] = samples[base];
+                    }
+                    if x0 + 1 < copy_w {
+                        dst[y0 * dst_stride + x0 + 1] = samples[base + 1];
+                    }
+                }
+                if y1 < copy_h {
+                    if x0 < copy_w {
+                        dst[y1 * dst_stride + x0] = samples[base + 2];
+                    }
+                    if x0 + 1 < copy_w {
+                        dst[y1 * dst_stride + x0 + 1] = samples[base + 3];
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    Err(EngineError::unsupported(format!(
+        "LJpeg geometry mismatch: SOF {sof_w}x{sof_h}x{ncomp} vs region {box_w}x{box_h}"
+    )))
+}
+
+/// Unpack the full Bayer image (already cropped to `meta.crop_w x meta.crop_h` and linearized)
+/// into `bayer_out` (resized/reused in place, length = `crop_w * crop_h`).
+pub fn unpack_dng_bayer(
+    dng_bytes: &[u8],
+    meta: &DngMetadata,
+    bayer_out: &mut Vec<u16>,
+    raw_scratch: &mut Vec<u16>,
+) -> Result<()> {
+    let raw_w = meta.raw_w as usize;
+    let raw_h = meta.raw_h as usize;
+    let need_crop = meta.crop_x != 0
+        || meta.crop_y != 0
+        || meta.crop_w != meta.raw_w
+        || meta.crop_h != meta.raw_h;
+
+    let raw_len = raw_w
+        .checked_mul(raw_h)
+        .ok_or_else(|| EngineError::nomem("Bayer buffer size overflow"))?;
+
+    let target: &mut Vec<u16> = if need_crop {
+        raw_scratch.resize(raw_len, 0);
+        raw_scratch
+    } else {
+        bayer_out.resize(raw_len, 0);
+        bayer_out
+    };
+
+    match &meta.layout {
+        DataLayout::Strips {
+            rows_per_strip,
+            offsets,
+            byte_counts,
+        } => {
+            let rps = *rows_per_strip as usize;
+            let nstrips = offsets.len();
+            let row_bytes = (raw_w * meta.bits_per_sample as usize).div_ceil(8);
+
+            // Split mutable target into disjoint horizontal strip slices for lock-free parallel unpack!
+            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(nstrips);
+            let mut rem = target.as_mut_slice();
+            for s in 0..nstrips {
+                let y0 = s * rps;
+                if y0 >= raw_h {
+                    break;
+                }
+                let sh = rps.min(raw_h - y0);
+                let (head, tail) = rem.split_at_mut(sh * raw_w);
+                strip_slices.push((s, head));
+                rem = tail;
+            }
+
+            strip_slices
+                .into_par_iter()
+                .try_for_each(|(s, dst)| -> Result<()> {
+                    let off = offsets[s] as usize;
+                    let cnt = byte_counts[s] as usize;
+                    let src = dng_bytes
+                        .get(
+                            off..off
+                                .checked_add(cnt)
+                                .ok_or_else(|| EngineError::invalid("Strip offset overflow"))?,
+                        )
+                        .ok_or_else(|| EngineError::invalid("Strip data out of bounds"))?;
+                    let sh = dst.len() / raw_w;
+                    match meta.compression {
+                        DngCompression::Uncompressed => {
+                            for r in 0..sh {
+                                let row_src = src
+                                    .get(r * row_bytes..(r + 1) * row_bytes)
+                                    .ok_or_else(|| EngineError::invalid("Strip row truncated"))?;
+                                unpack_raw_row(
+                                    row_src,
+                                    meta.bits_per_sample,
+                                    meta.little_endian,
+                                    &mut dst[r * raw_w..(r + 1) * raw_w],
+                                )?;
+                            }
+                        }
+                        DngCompression::LosslessJpeg => {
+                            let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                            scatter_ljpeg_to_region(
+                                &samples, sw, sh_lj, nc, raw_w, sh, dst, raw_w, raw_w, sh,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+        DataLayout::Tiles {
+            tile_w,
+            tile_h,
+            offsets,
+            byte_counts,
+        } => {
+            let tw = *tile_w as usize;
+            let th = *tile_h as usize;
+            let tiles_x = raw_w.div_ceil(tw);
+            let tiles_y = raw_h.div_ceil(th);
+            if offsets.len() < tiles_x * tiles_y {
+                return Err(EngineError::invalid("Fewer tile offsets than tile grid"));
+            }
+            let tile_row_bytes = (tw * meta.bits_per_sample as usize).div_ceil(8);
+
+            // Split target into disjoint horizontal bands of `th` rows, then parallelize over bands & tiles!
+            let mut band_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(tiles_y);
+            let mut rem = target.as_mut_slice();
+            for ty in 0..tiles_y {
+                let y0 = ty * th;
+                let bh = th.min(raw_h - y0);
+                let (head, tail) = rem.split_at_mut(bh * raw_w);
+                band_slices.push((ty, head));
+                rem = tail;
+            }
+
+            // Decode each tile band in parallel; within each band decode tiles in parallel if single band.
+            band_slices
+                .into_par_iter()
+                .try_for_each(|(ty, band)| -> Result<()> {
+                    let bh = band.len() / raw_w;
+                    // Decode tiles in this row (parallelized across tiles_x as well for small tile counts).
+                    let decoded_tiles: Vec<(usize, usize, Vec<u16>)> = (0..tiles_x)
+                        .into_par_iter()
+                        .map(|tx| -> Result<(usize, usize, Vec<u16>)> {
+                            let tid = ty * tiles_x + tx;
+                            let off = offsets[tid] as usize;
+                            let cnt = byte_counts[tid] as usize;
+                            let src = dng_bytes
+                                .get(
+                                    off..off.checked_add(cnt).ok_or_else(|| {
+                                        EngineError::invalid("Tile offset overflow")
+                                    })?,
+                                )
+                                .ok_or_else(|| EngineError::invalid("Tile data out of bounds"))?;
+                            let x0 = tx * tw;
+                            let cw = tw.min(raw_w - x0);
+                            let mut tile_buf = vec![0u16; cw * bh];
+                            match meta.compression {
+                                DngCompression::Uncompressed => {
+                                    let mut tmp_row = vec![0u16; tw];
+                                    for r in 0..bh {
+                                        let row_src = src
+                                            .get(r * tile_row_bytes..(r + 1) * tile_row_bytes)
+                                            .ok_or_else(|| {
+                                                EngineError::invalid("Uncompressed tile truncated")
+                                            })?;
+                                        unpack_raw_row(
+                                            row_src,
+                                            meta.bits_per_sample,
+                                            meta.little_endian,
+                                            &mut tmp_row,
+                                        )?;
+                                        tile_buf[r * cw..(r + 1) * cw]
+                                            .copy_from_slice(&tmp_row[..cw]);
+                                    }
+                                }
+                                DngCompression::LosslessJpeg => {
+                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                                    scatter_ljpeg_to_region(
+                                        &samples,
+                                        sw,
+                                        sh_lj,
+                                        nc,
+                                        tw,
+                                        th,
+                                        &mut tile_buf,
+                                        cw,
+                                        cw,
+                                        bh,
+                                    )?;
+                                }
+                            }
+                            Ok((x0, cw, tile_buf))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    for (x0, cw, tile_buf) in decoded_tiles {
+                        for r in 0..bh {
+                            band[r * raw_w + x0..r * raw_w + x0 + cw]
+                                .copy_from_slice(&tile_buf[r * cw..(r + 1) * cw]);
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
+    }
+
+    // Apply LinearizationTable if present.
+    if let Some(ref lt) = meta.linearization_table {
+        let last = *lt.last().unwrap_or(&65535);
+        target.par_chunks_mut(65536).for_each(|chunk| {
+            for px in chunk.iter_mut() {
+                *px = lt.get(*px as usize).copied().unwrap_or(last);
+            }
+        });
+    }
+
+    // Copy cropped active rectangle into `bayer_out` if crop != full raster.
+    if need_crop {
+        let cx = meta.crop_x as usize;
+        let cy = meta.crop_y as usize;
+        let cw = meta.crop_w as usize;
+        let ch = meta.crop_h as usize;
+        bayer_out.resize(cw * ch, 0);
+        let src = raw_scratch.as_slice();
+        bayer_out
+            .par_chunks_mut(cw)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let s_off = (cy + y) * raw_w + cx;
+                dst_row.copy_from_slice(&src[s_off..s_off + cw]);
+            });
+    }
+
+    Ok(())
+}

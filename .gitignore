@@ -23,10 +23,12 @@ app/src/main/cpp/prebuilt/*/*
 # 本地 SDK / NDK 路径(带本机绝对路径,切勿提交)
 local.properties
 
-# Gradle
+# Gradle / Rust target artifacts
 .gradle/
 build/
 app/build/
+crates/*/target/
+target/
 captures/
 .cxx/
 .kotlin/

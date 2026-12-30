@@ -1,0 +1,937 @@
+//! End-to-end verification of the Rust strip-fused DNG -> ProRes 422 engine
+//! against the real `ffmpeg` ProRes decoder & `ffprobe`.
+
+use prf_dng_engine::{
+    CubeLut3D, DngColorMode, DngMap, DngQuality, EngineError, PipelineConfig, ProresProfile,
+    StripFusedSession,
+};
+use std::io::Write;
+use std::process::Command;
+
+// ---------------------------------------------------------------------------
+// Minimal QuickTime MOV wrapper for feeding raw icpf frames to ffmpeg/ffprobe
+// ---------------------------------------------------------------------------
+
+fn mov_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + payload.len());
+    b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    b.extend_from_slice(tag);
+    b.extend_from_slice(payload);
+    b
+}
+
+fn mov_fullbox(tag: &[u8; 4], ver_flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4 + payload.len());
+    p.extend_from_slice(&ver_flags.to_be_bytes());
+    p.extend_from_slice(payload);
+    mov_box(tag, &p)
+}
+
+fn wrap_mov(frames: &[&[u8]], w: u32, h: u32, fourcc: &[u8; 4]) -> Vec<u8> {
+    let mut ftyp_p = Vec::new();
+    ftyp_p.extend_from_slice(b"qt  ");
+    ftyp_p.extend_from_slice(&0x20050300u32.to_be_bytes());
+    ftyp_p.extend_from_slice(b"qt  ");
+    let ftyp = mov_box(b"ftyp", &ftyp_p);
+
+    let mdat_off = ftyp.len() + 8;
+    let mut mdat_p = Vec::new();
+    for f in frames {
+        mdat_p.extend_from_slice(f);
+    }
+    let mdat = mov_box(b"mdat", &mdat_p);
+
+    let timescale = 25u32;
+    let dur = frames.len() as u32;
+
+    let mut mvhd_p = Vec::new();
+    for v in [0u32, 0, timescale, dur, 0x00010000, 0x01000000] {
+        mvhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    mvhd_p.extend_from_slice(&[0u8; 8]);
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] {
+        mvhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    mvhd_p.extend_from_slice(&[0u8; 24]);
+    mvhd_p.extend_from_slice(&2u32.to_be_bytes());
+    let mvhd = mov_fullbox(b"mvhd", 0, &mvhd_p);
+
+    let mut tkhd_p = Vec::new();
+    for v in [0u32, 0, 1, 0, dur, 0] {
+        tkhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    tkhd_p.extend_from_slice(&[0u8; 16]);
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] {
+        tkhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    tkhd_p.extend_from_slice(&(w << 16).to_be_bytes());
+    tkhd_p.extend_from_slice(&(h << 16).to_be_bytes());
+    let tkhd = mov_fullbox(b"tkhd", 3, &tkhd_p);
+
+    let mut mdhd_p = Vec::new();
+    for v in [0u32, 0, timescale, dur] {
+        mdhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    mdhd_p.extend_from_slice(&0x55c4u16.to_be_bytes());
+    mdhd_p.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mov_fullbox(b"mdhd", 0, &mdhd_p);
+
+    let mut hdlr_p = Vec::new();
+    hdlr_p.extend_from_slice(b"mhlrvide");
+    hdlr_p.extend_from_slice(&[0u8; 13]);
+    let hdlr = mov_fullbox(b"hdlr", 0, &hdlr_p);
+
+    let vmhd = mov_fullbox(b"vmhd", 1, &[0u8; 8]);
+    let mut dref_p = Vec::new();
+    dref_p.extend_from_slice(&1u32.to_be_bytes());
+    dref_p.extend_from_slice(&mov_fullbox(b"alis", 1, &[]));
+    let dinf = mov_box(b"dinf", &mov_fullbox(b"dref", 0, &dref_p));
+
+    let mut entry_p = Vec::new();
+    entry_p.extend_from_slice(&[0u8; 6]);
+    entry_p.extend_from_slice(&1u16.to_be_bytes());
+    entry_p.extend_from_slice(&[0u8; 16]);
+    entry_p.extend_from_slice(&(w as u16).to_be_bytes());
+    entry_p.extend_from_slice(&(h as u16).to_be_bytes());
+    entry_p.extend_from_slice(&0x00480000u32.to_be_bytes());
+    entry_p.extend_from_slice(&0x00480000u32.to_be_bytes());
+    entry_p.extend_from_slice(&0u32.to_be_bytes());
+    entry_p.extend_from_slice(&1u16.to_be_bytes());
+    entry_p.extend_from_slice(&[0u8; 32]);
+    entry_p.extend_from_slice(&24u16.to_be_bytes());
+    entry_p.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    let mut stsd_p = Vec::new();
+    stsd_p.extend_from_slice(&1u32.to_be_bytes());
+    stsd_p.extend_from_slice(&mov_box(fourcc, &entry_p));
+    let stsd = mov_fullbox(b"stsd", 0, &stsd_p);
+
+    let mut stts_p = Vec::new();
+    for v in [1u32, frames.len() as u32, 1] {
+        stts_p.extend_from_slice(&v.to_be_bytes());
+    }
+    let stts = mov_fullbox(b"stts", 0, &stts_p);
+
+    let mut stsc_p = Vec::new();
+    for v in [1u32, 1, 1, 1] {
+        stsc_p.extend_from_slice(&v.to_be_bytes());
+    }
+    let stsc = mov_fullbox(b"stsc", 0, &stsc_p);
+
+    let mut stsz_p = Vec::new();
+    stsz_p.extend_from_slice(&0u32.to_be_bytes());
+    stsz_p.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    for f in frames {
+        stsz_p.extend_from_slice(&(f.len() as u32).to_be_bytes());
+    }
+    let stsz = mov_fullbox(b"stsz", 0, &stsz_p);
+
+    let mut stco_p = Vec::new();
+    stco_p.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    let mut cur = mdat_off as u32;
+    for f in frames {
+        stco_p.extend_from_slice(&cur.to_be_bytes());
+        cur += f.len() as u32;
+    }
+    let stco = mov_fullbox(b"stco", 0, &stco_p);
+
+    let mut stbl_p = Vec::new();
+    for b in [&stsd, &stts, &stsc, &stsz, &stco] {
+        stbl_p.extend_from_slice(b);
+    }
+    let stbl = mov_box(b"stbl", &stbl_p);
+
+    let mut minf_p = Vec::new();
+    for b in [&vmhd, &dinf, &stbl] {
+        minf_p.extend_from_slice(b);
+    }
+    let minf = mov_box(b"minf", &minf_p);
+
+    let mut mdia_p = Vec::new();
+    for b in [&mdhd, &hdlr, &minf] {
+        mdia_p.extend_from_slice(b);
+    }
+    let mdia = mov_box(b"mdia", &mdia_p);
+
+    let mut trak_p = Vec::new();
+    trak_p.extend_from_slice(&tkhd);
+    trak_p.extend_from_slice(&mdia);
+    let trak = mov_box(b"trak", &trak_p);
+
+    let mut moov_p = Vec::new();
+    moov_p.extend_from_slice(&mvhd);
+    moov_p.extend_from_slice(&trak);
+    let moov = mov_box(b"moov", &moov_p);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&mdat);
+    out.extend_from_slice(&moov);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic CinemaDNG generator (Uncompressed 16-bit / 12-bit packed / LJpeg!)
+// ---------------------------------------------------------------------------
+
+struct TiffEntrySpec {
+    tag: u16,
+    typ: u16,
+    count: u32,
+    bytes: Vec<u8>,
+}
+
+fn build_dng(mut entries: Vec<TiffEntrySpec>, payload: &[u8]) -> (Vec<u8>, usize) {
+    entries.sort_by_key(|e| e.tag);
+    // Layout: [8-byte TIFF hdr][IFD: 2 + N*12 + 4][extra tag values][payload]
+    let ifd_off = 8usize;
+    let ifd_size = 2 + entries.len() * 12 + 4;
+    let mut extra = Vec::new();
+    let mut ifd = Vec::with_capacity(ifd_size);
+    ifd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+
+    let extra_base = ifd_off + ifd_size;
+    for e in &entries {
+        ifd.extend_from_slice(&e.tag.to_le_bytes());
+        ifd.extend_from_slice(&e.typ.to_le_bytes());
+        ifd.extend_from_slice(&e.count.to_le_bytes());
+        if e.bytes.len() <= 4 {
+            let mut inline = [0u8; 4];
+            inline[..e.bytes.len()].copy_from_slice(&e.bytes);
+            ifd.extend_from_slice(&inline);
+        } else {
+            // Align extra offset to 4 bytes.
+            while extra.len() % 4 != 0 {
+                extra.push(0);
+            }
+            let off = (extra_base + extra.len()) as u32;
+            ifd.extend_from_slice(&off.to_le_bytes());
+            extra.extend_from_slice(&e.bytes);
+        }
+    }
+    ifd.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+    while (extra_base + extra.len()) % 16 != 0 {
+        extra.push(0);
+    }
+    let payload_off = extra_base + extra.len();
+
+    let mut out = Vec::with_capacity(payload_off + payload.len());
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&(ifd_off as u32).to_le_bytes());
+    out.extend_from_slice(&ifd);
+    out.extend_from_slice(&extra);
+    out.extend_from_slice(payload);
+    (out, payload_off)
+}
+
+fn tag_u16(tag: u16, vals: &[u16]) -> TiffEntrySpec {
+    let mut b = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    TiffEntrySpec {
+        tag,
+        typ: 3,
+        count: vals.len() as u32,
+        bytes: b,
+    }
+}
+
+fn tag_u32(tag: u16, vals: &[u32]) -> TiffEntrySpec {
+    let mut b = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    TiffEntrySpec {
+        tag,
+        typ: 4,
+        count: vals.len() as u32,
+        bytes: b,
+    }
+}
+
+fn tag_bytes(tag: u16, vals: &[u8]) -> TiffEntrySpec {
+    TiffEntrySpec {
+        tag,
+        typ: 1,
+        count: vals.len() as u32,
+        bytes: vals.to_vec(),
+    }
+}
+
+fn tag_rationals(tag: u16, vals: &[(u32, u32)]) -> TiffEntrySpec {
+    let mut b = Vec::with_capacity(vals.len() * 8);
+    for &(n, d) in vals {
+        b.extend_from_slice(&n.to_le_bytes());
+        b.extend_from_slice(&d.to_le_bytes());
+    }
+    TiffEntrySpec {
+        tag,
+        typ: 5,
+        count: vals.len() as u32,
+        bytes: b,
+    }
+}
+
+/// Encode a 2-component Lossless JPEG (SOF3, predictor 1, precision=14) matching MotionCam DNGs!
+fn encode_ljpeg_2comp(bayer: &[u16], w: usize, h: usize, precision: u8) -> Vec<u8> {
+    assert_eq!(w % 2, 0);
+    let sof_w = w / 2;
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    // SOF3 (length = 8 + 2*3 = 14)
+    out.extend_from_slice(&[0xFF, 0xC3, 0x00, 14, precision]);
+    out.extend_from_slice(&(h as u16).to_be_bytes());
+    out.extend_from_slice(&(sof_w as u16).to_be_bytes());
+    out.push(2); // 2 components
+    out.extend_from_slice(&[1, 0x11, 0]);
+    out.extend_from_slice(&[2, 0x11, 0]);
+
+    // Fixed balanced Huffman table covering categories 0..=16:
+    // 16 codes of length 4 (categories 0..=14) + 2 codes of length 5 (15, 16).
+    let mut counts = [0u8; 16];
+    counts[3] = 15; // 15 codes of length 4 (0000..1110)
+    counts[4] = 2; // 2 codes of length 5 (11110, 11111)
+    let syms: [u8; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut code_bits = [(0u32, 0u32); 17];
+    for (c, slot) in code_bits.iter_mut().enumerate().take(15) {
+        *slot = (c as u32, 4);
+    }
+    code_bits[15] = (0b11110, 5);
+    code_bits[16] = (0b11111, 5);
+
+    // DHT (length = 2 + 1 + 16 + 17 = 36)
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 36, 0x00]);
+    out.extend_from_slice(&counts);
+    out.extend_from_slice(&syms);
+
+    // SOS (length = 6 + 2*2 = 10)
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 10, 2, 1, 0x00, 2, 0x00, 1, 0, 0]);
+
+    // Bitstream writer with 0xFF00 byte stuffing.
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut put = |bits: u32, val: u32, dst: &mut Vec<u8>| {
+        if bits == 0 {
+            return;
+        }
+        acc = (acc << bits) | ((val as u64) & ((1u64 << bits) - 1));
+        nbits += bits;
+        while nbits >= 8 {
+            nbits -= 8;
+            let byte = ((acc >> nbits) & 0xFF) as u8;
+            dst.push(byte);
+            if byte == 0xFF {
+                dst.push(0x00);
+            }
+        }
+    };
+
+    let init_pred = 1i32 << (precision - 1);
+    for y in 0..h {
+        let mut p0 = if y == 0 {
+            init_pred
+        } else {
+            bayer[(y - 1) * w] as i32
+        };
+        let mut p1 = if y == 0 {
+            init_pred
+        } else {
+            bayer[(y - 1) * w + 1] as i32
+        };
+        for x in 0..sof_w {
+            let s0 = bayer[y * w + x * 2] as i32;
+            let s1 = bayer[y * w + x * 2 + 1] as i32;
+            for (s, p) in [(s0, &mut p0), (s1, &mut p1)] {
+                let mut diff = (s - *p) & 0xFFFF;
+                if diff >= 32768 {
+                    diff -= 65536;
+                }
+                *p = s;
+                if diff == 0 {
+                    let (cw, cl) = code_bits[0];
+                    put(cl, cw, &mut out);
+                } else if diff == -32768 {
+                    let (cw, cl) = code_bits[16];
+                    put(cl, cw, &mut out);
+                } else {
+                    let mag = diff.unsigned_abs();
+                    let ssss = 32 - mag.leading_zeros();
+                    let (cw, cl) = code_bits[ssss as usize];
+                    put(cl, cw, &mut out);
+                    let extra = if diff > 0 {
+                        diff as u32
+                    } else {
+                        ((diff + ((1i32 << ssss) - 1)) as u32) & ((1u32 << ssss) - 1)
+                    };
+                    put(ssss, extra, &mut out);
+                }
+            }
+        }
+    }
+    if nbits > 0 {
+        let byte = ((acc << (8 - nbits)) & 0xFF) as u8;
+        out.push(byte);
+        if byte == 0xFF {
+            out.push(0x00);
+        }
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    out
+}
+
+/// Build a synthetic MotionCam-style tiled Lossless JPEG DNG (14-bit, RGGB, BlackLevel=64, WhiteLevel=16383).
+fn make_synthetic_ljpeg_dng(w: usize, h: usize, bayer: &[u16]) -> Vec<u8> {
+    // 4 horizontal tiles across width so parallel tile LJpeg unpack is exercised!
+    let tile_w = (w / 2).max(16);
+    let tile_h = (h / 2).max(16);
+    let tiles_x = w.div_ceil(tile_w);
+    let tiles_y = h.div_ceil(tile_h);
+
+    let mut tile_blobs: Vec<Vec<u8>> = Vec::with_capacity(tiles_x * tiles_y);
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let mut tile = vec![0u16; tile_w * tile_h];
+            for r in 0..tile_h {
+                let sy = (ty * tile_h + r).min(h - 1);
+                for c in 0..tile_w {
+                    let sx = (tx * tile_w + c).min(w - 1);
+                    tile[r * tile_w + c] = bayer[sy * w + sx];
+                }
+            }
+            tile_blobs.push(encode_ljpeg_2comp(&tile, tile_w, tile_h, 14));
+        }
+    }
+
+    let mut payload = Vec::new();
+    let mut rel_offs = Vec::new();
+    let mut counts = Vec::new();
+    for blob in &tile_blobs {
+        rel_offs.push(payload.len() as u32);
+        counts.push(blob.len() as u32);
+        payload.extend_from_slice(blob);
+    }
+
+    // Two-pass offset fixup: build once with placeholder offsets to discover exact payload_off.
+    let make_entries = |base: u32| -> Vec<TiffEntrySpec> {
+        let abs_offs: Vec<u32> = rel_offs.iter().map(|&o| base + o).collect();
+        vec![
+            tag_u32(254, &[0]),                              // NewSubfileType = full-res
+            tag_u32(256, &[w as u32]),                       // ImageWidth
+            tag_u32(257, &[h as u32]),                       // ImageLength
+            tag_u16(258, &[14]),                             // BitsPerSample
+            tag_u16(259, &[7]),                              // Compression = 7 (Lossless JPEG)
+            tag_u16(262, &[32803]),                          // Photometric = CFA
+            tag_u16(274, &[1]),                              // Orientation = 1
+            tag_u16(277, &[1]),                              // SamplesPerPixel = 1
+            tag_u32(322, &[tile_w as u32]),                  // TileWidth
+            tag_u32(323, &[tile_h as u32]),                  // TileLength
+            tag_u32(324, &abs_offs),                         // TileOffsets
+            tag_u32(325, &counts),                           // TileByteCounts
+            tag_u16(33421, &[2, 2]),                         // CFARepeatPatternDim
+            tag_bytes(33422, &[0, 1, 1, 2]),                 // CFAPattern = RGGB
+            tag_u16(50713, &[2, 2]),                         // BlackLevelRepeatDim
+            tag_u32(50714, &[64, 64, 64, 64]),               // BlackLevel
+            tag_u32(50717, &[16383]),                        // WhiteLevel
+            tag_rationals(50728, &[(1, 1), (1, 1), (1, 1)]), // AsShotNeutral = neutral
+        ]
+    };
+
+    let (_, payload_off) = build_dng(make_entries(0), &[]);
+    let (dng, actual_off) = build_dng(make_entries(payload_off as u32), &payload);
+    assert_eq!(payload_off, actual_off);
+    dng
+}
+
+fn make_synthetic_uncompressed_dng(w: usize, h: usize, bayer: &[u16]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(bayer.len() * 2);
+    for &v in bayer {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let make_entries = |base: u32| -> Vec<TiffEntrySpec> {
+        vec![
+            tag_u32(254, &[0]),
+            tag_u32(256, &[w as u32]),
+            tag_u32(257, &[h as u32]),
+            tag_u16(258, &[16]),
+            tag_u16(259, &[1]), // Uncompressed 16-bit LE
+            tag_u16(262, &[32803]),
+            tag_u32(273, &[base]), // StripOffsets
+            tag_u16(274, &[1]),
+            tag_u16(277, &[1]),
+            tag_u32(278, &[h as u32]),             // RowsPerStrip
+            tag_u32(279, &[payload.len() as u32]), // StripByteCounts
+            tag_u16(33421, &[2, 2]),
+            tag_bytes(33422, &[0, 1, 1, 2]),
+            tag_u32(50714, &[0]),
+            tag_u32(50717, &[65535]),
+            tag_rationals(50728, &[(1, 1), (1, 1), (1, 1)]),
+        ]
+    };
+    let (_, payload_off) = build_dng(make_entries(0), &[]);
+    let (dng, actual_off) = build_dng(make_entries(payload_off as u32), &payload);
+    assert_eq!(payload_off, actual_off);
+    dng
+}
+
+/// Decode a MOV file via real `ffmpeg` into `yuv422p10le` u16 planes and assert zero warnings/errors.
+fn decode_mov_with_ffmpeg(
+    mov: &[u8],
+    expect_w: usize,
+    expect_h: usize,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let pid = std::process::id();
+    let tid = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("prf_rs_test_{pid}_{tid}.mov"));
+    {
+        let mut f = std::fs::File::create(&path).expect("create temp mov");
+        f.write_all(mov).expect("write temp mov");
+    }
+
+    // 1. Verify ffprobe sees valid ProRes yuv422p10le with exact dimensions.
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,pix_fmt,width,height",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&path)
+        .output()
+        .expect("ffprobe failed to spawn");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probe_out = String::from_utf8_lossy(&probe.stdout);
+    let lines: Vec<&str> = probe_out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "prores",
+            &expect_w.to_string(),
+            &expect_h.to_string(),
+            "yuv422p10le"
+        ],
+        "unexpected ffprobe stream metadata: {lines:?}"
+    );
+
+    // 2. Decode with ffmpeg and assert zero decoder errors.
+    let dec = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv422p10le", "pipe:1"])
+        .output()
+        .expect("ffmpeg failed to spawn");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        dec.status.success(),
+        "ffmpeg decode failed: {}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
+    assert!(
+        dec.stderr.is_empty(),
+        "ffmpeg reported decode errors/warnings: {}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
+
+    let expected_samples = expect_w * expect_h * 2; // Y (w*h) + U (w/2*h) + V (w/2*h)
+    assert_eq!(dec.stdout.len(), expected_samples * 2);
+
+    let samples: Vec<u16> = dec
+        .stdout
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let y_len = expect_w * expect_h;
+    let c_len = (expect_w / 2) * expect_h;
+    (
+        samples[..y_len].to_vec(),
+        samples[y_len..y_len + c_len].to_vec(),
+        samples[y_len + c_len..].to_vec(),
+    )
+}
+
+#[test]
+fn ljpeg_tiled_dng_applelog_prores_hq_decodes_cleanly_with_exact_18pct_gray_anchor() {
+    // 18% neutral gray card in 14-bit Bayer with BlackLevel=64, WhiteLevel=16383:
+    // linear 0.18 -> raw = round(64 + 0.18 * (16383 - 64)) = 3001.
+    // Apple Log OETF(0.18) ≈ 0.488269 -> 10-bit limited Y = round(64 + 876 * 0.488269) = 492!
+    let (w, h) = (320, 240);
+    let gray_raw = (64.0f64 + 0.18 * (16383.0 - 64.0)).round() as u16;
+    let bayer = vec![gray_raw; w * h];
+    let dng = make_synthetic_ljpeg_dng(w, h, &bayer);
+
+    let mut sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::Camera,
+        dng_map: DngMap::AppleLog,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 4,
+    })
+    .unwrap();
+
+    let (pkt, meta) = sess.encode_dng(&dng).expect("encode_dng LJpeg Apple Log");
+    assert_eq!(meta.out_w, w as u32);
+    assert_eq!(meta.out_h, h as u32);
+    assert_eq!(&meta.fourcc, b"apch");
+    assert_eq!(meta.color.primaries, 9);
+    assert_eq!(meta.color.transfer, 2);
+    assert_eq!(meta.color.matrix, 9);
+
+    let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+    let (y, u, v) = decode_mov_with_ffmpeg(&mov, w, h);
+
+    // Check every pixel matches expected Apple Log 18% gray Y=492, U=512, V=512 within ±2 LSB!
+    let max_dy = y.iter().map(|&p| (p as i32 - 492).abs()).max().unwrap();
+    let max_du = u.iter().map(|&p| (p as i32 - 512).abs()).max().unwrap();
+    let max_dv = v.iter().map(|&p| (p as i32 - 512).abs()).max().unwrap();
+    assert!(max_dy <= 2, "18% gray Apple Log Y drift: max_dy={max_dy}");
+    assert!(max_du <= 2, "18% gray neutral U drift: max_du={max_du}");
+    assert!(max_dv <= 2, "18% gray neutral V drift: max_dv={max_dv}");
+}
+
+#[test]
+fn all_four_prores_profiles_and_non_mb_aligned_1080p_and_lut_decode_cleanly() {
+    // 300x186 exercises non-multiple-of-16 width & height + partial slice decomposition (19 MBs = 8+8+2+1)!
+    let (w, h) = (300, 186);
+    let mut bayer = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // Smooth RGB gradient synthesized onto RGGB Bayer mosaic
+            let r = (x as f32 / w as f32) * 0.8 + 0.1;
+            let g = (y as f32 / h as f32) * 0.8 + 0.1;
+            let b = (((x + y) as f32) / ((w + h) as f32)) * 0.7 + 0.15;
+            let val = match ((y & 1) << 1) | (x & 1) {
+                0 => r,
+                1 | 2 => g,
+                _ => b,
+            };
+            bayer[y * w + x] = (val * 65535.0) as u16;
+        }
+    }
+    let dng = make_synthetic_uncompressed_dng(w, h, &bayer);
+
+    let lut_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sample-luts/golden_hour_17.cube");
+    let lut = CubeLut3D::from_file(lut_path.to_str().unwrap()).unwrap();
+
+    for profile in [
+        ProresProfile::Proxy,
+        ProresProfile::Lt,
+        ProresProfile::Standard,
+        ProresProfile::Hq,
+    ] {
+        let mut sess = StripFusedSession::new(PipelineConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: profile,
+            dng_quality: DngQuality::Balanced,
+            dng_color: DngColorMode::Camera,
+            dng_map: DngMap::None,
+            lut: Some(lut.clone()),
+            lut_intensity: 0.65,
+            threads: 4,
+        })
+        .unwrap();
+        let (pkt, meta) = sess.encode_dng(&dng).expect("encode profile");
+        let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+        let (y, u, v) = decode_mov_with_ffmpeg(&mov, w, h);
+        assert_eq!(y.len(), w * h);
+        assert_eq!(u.len(), (w / 2) * h);
+        assert_eq!(v.len(), (w / 2) * h);
+    }
+
+    // Also test downscaling + FAST half-size path!
+    let mut sess_scale = StripFusedSession::new(PipelineConfig {
+        out_w: 160,
+        out_h: 98,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Fast,
+        dng_color: DngColorMode::Auto,
+        dng_map: DngMap::AppleLog,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 4,
+    })
+    .unwrap();
+    let (pkt, meta) = sess_scale.encode_dng(&dng).expect("encode scaled");
+    assert_eq!((meta.out_w, meta.out_h), (160, 98));
+    let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+    let _ = decode_mov_with_ffmpeg(&mov, 160, 98);
+}
+
+#[test]
+fn gradient_psnr_against_ideal_prores_hq_exceeds_50db() {
+    let (w, h) = (256, 256);
+    let mut bayer = vec![0u16; w * h];
+    let mut ref_y = vec![0f64; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // Smooth neutral ramp from 0.05 to 0.95 (zero Bayer aliasing!)
+            let v = 0.05 + 0.90 * ((x as f64 / w as f64) * 0.6 + (y as f64 / h as f64) * 0.4);
+            bayer[y * w + x] = (v * 65535.0).round() as u16;
+            ref_y[y * w + x] = (64.0 + 876.0 * v).round();
+        }
+    }
+    let dng = make_synthetic_uncompressed_dng(w, h, &bayer);
+    let mut sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::D65,
+        dng_map: DngMap::None,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 4,
+    })
+    .unwrap();
+    let (pkt, meta) = sess.encode_dng(&dng).unwrap();
+    let mov = wrap_mov(&[pkt], meta.out_w, meta.out_h, &meta.fourcc);
+    let (dec_y, dec_u, dec_v) = decode_mov_with_ffmpeg(&mov, w, h);
+
+    // Exclude 2-pixel border mirror edge when computing PSNR.
+    let mut mse = 0.0f64;
+    let mut n = 0usize;
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let d = dec_y[y * w + x] as f64 - ref_y[y * w + x];
+            mse += d * d;
+            n += 1;
+        }
+    }
+    mse /= n as f64;
+    let psnr = 10.0 * ((1023.0 * 1023.0) / mse.max(1e-9)).log10();
+    eprintln!("[parity] Smooth 256x256 DNG -> ProRes 422 HQ PSNR = {psnr:.2} dB");
+    assert!(psnr >= 50.0, "PSNR too low: {psnr:.2} dB");
+
+    let max_chroma_err = dec_u
+        .iter()
+        .chain(dec_v.iter())
+        .map(|&c| (c as i32 - 512).abs())
+        .max()
+        .unwrap();
+    assert!(max_chroma_err <= 2, "Neutral chroma err = {max_chroma_err}");
+}
+
+#[test]
+fn unsupported_dng_returns_unsupported_for_libraw_fallback() {
+    // LinearRaw (Photometric=34892) -> must return Unsupported so C++ falls back to LibRaw!
+    let (dng, _) = build_dng(
+        vec![
+            tag_u32(256, &[64]),
+            tag_u32(257, &[64]),
+            tag_u16(258, &[16]),
+            tag_u16(259, &[1]),
+            tag_u16(262, &[34892]), // LinearRaw
+        ],
+        &[],
+    );
+    let sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::Camera,
+        dng_map: DngMap::None,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 2,
+    })
+    .unwrap();
+    let err = sess.probe(&dng).unwrap_err();
+    assert!(
+        matches!(err, EngineError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+}
+
+#[test]
+fn ffi_roundtrip_and_4k_benchmark() {
+    use prf_dng_engine::ffi::*;
+    use std::ptr;
+
+    let (w, h) = (4096, 3072);
+    let mut bayer = vec![0u16; w * h];
+    for y in 0..h {
+        let row_base = ((y * 13) & 0x3FFF) as u16;
+        for x in 0..w {
+            bayer[y * w + x] = (row_base.wrapping_add(((x * 7) & 0x3FFF) as u16) % 16000) + 64;
+        }
+    }
+    let dng = make_synthetic_ljpeg_dng(w, h, &bayer);
+    eprintln!(
+        "[bench] 4K (4096x3072) tiled LJpeg DNG size = {:.2} MiB",
+        dng.len() as f64 / (1024.0 * 1024.0)
+    );
+
+    let cfg = PrfRsConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: 3, // HQ
+        dng_quality: 1,    // BALANCED
+        dng_color: 0,      // CAMERA
+        dng_map: 1,        // APPLE_LOG
+        lut_path: ptr::null(),
+        lut_intensity: 0.0,
+        threads: 0, // auto all cores
+    };
+
+    let mut err_buf = [0 as std::os::raw::c_char; 256];
+    let sess = unsafe { prf_rs_session_create(&cfg, err_buf.as_mut_ptr(), err_buf.len()) };
+    assert!(!sess.is_null());
+
+    let mut meta = PrfRsFrameMeta {
+        raw_w: 0,
+        raw_h: 0,
+        out_w: 0,
+        out_h: 0,
+        fourcc: [0; 4],
+        color_primaries: 0,
+        color_trc: 0,
+        color_space: 0,
+    };
+    let rc_probe = unsafe {
+        prf_rs_probe_dng(
+            sess,
+            dng.as_ptr(),
+            dng.len(),
+            &mut meta,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    assert_eq!(rc_probe, 0);
+    assert_eq!((meta.out_w, meta.out_h), (4096, 3072));
+
+    // Warmup 1 frame (allocates reusable 24 MiB Bayer buffer + output buffer)
+    let mut out_ptr: *const u8 = ptr::null();
+    let mut out_len: usize = 0;
+    let rc0 = unsafe {
+        prf_rs_encode_dng(
+            sess,
+            dng.as_ptr(),
+            dng.len(),
+            &mut out_ptr,
+            &mut out_len,
+            &mut meta,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    assert_eq!(rc0, 0);
+    assert!(out_len > 100_000);
+
+    // Verify 4K encoded frame decodes cleanly in real ffmpeg!
+    let pkt_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    let mov = wrap_mov(&[pkt_slice], meta.out_w, meta.out_h, &meta.fourcc);
+    let _ = decode_mov_with_ffmpeg(&mov, w, h);
+
+    // Time 4 steady-state 4K frames!
+    let frames = 4;
+    let t0 = std::time::Instant::now();
+    for _ in 0..frames {
+        let rc = unsafe {
+            prf_rs_encode_dng(
+                sess,
+                dng.as_ptr(),
+                dng.len(),
+                &mut out_ptr,
+                &mut out_len,
+                &mut meta,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+    let dt = t0.elapsed();
+    let ms_per_frame = dt.as_secs_f64() * 1000.0 / frames as f64;
+    eprintln!(
+        "[bench] Rust Strip-Fused 4K (4096x3072) LJpeg DNG -> Apple Log ProRes 422 HQ: \
+         {ms_per_frame:.1} ms/frame ({:.2} fps), pkt={:.2} MiB",
+        1000.0 / ms_per_frame,
+        out_len as f64 / (1024.0 * 1024.0)
+    );
+
+    unsafe { prf_rs_session_destroy(sess) };
+}
+
+#[test]
+fn high_entropy_4k_textured_dng_decodes_cleanly_and_handles_slice_budget() {
+    // High-contrast, fine-detail textured 4K frame (edges + pseudo-random sensor grain)
+    // exercises realistic ProRes HQ bitrates (~3-5 MiB/frame) and the >65535B slice guard.
+    let (w, h) = (4096, 3072);
+    let mut bayer = vec![0u16; w * h];
+    for y in 0..h {
+        let mut s = (y as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234;
+        for x in 0..w {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let checker = if ((x >> 2) ^ (y >> 2)) & 1 == 0 {
+                11000u32
+            } else {
+                2200u32
+            };
+            let grain = s & 0x0FFF;
+            bayer[y * w + x] = (64 + checker + grain).min(16383) as u16;
+        }
+    }
+    let dng = make_synthetic_ljpeg_dng(w, h, &bayer);
+
+    let mut sess = StripFusedSession::new(PipelineConfig {
+        out_w: 0,
+        out_h: 0,
+        prores_profile: ProresProfile::Hq,
+        dng_quality: DngQuality::Balanced,
+        dng_color: DngColorMode::Camera,
+        dng_map: DngMap::AppleLog,
+        lut: None,
+        lut_intensity: 0.0,
+        threads: 0,
+    })
+    .unwrap();
+
+    // Warmup
+    let (pkt0, meta) = sess.encode_dng(&dng).expect("encode textured 4K");
+    assert_eq!((meta.out_w, meta.out_h), (4096, 3072));
+    assert!(
+        pkt0.len() > 1_000_000 && pkt0.len() < 9_000_000,
+        "expected 1..9 MiB textured ProRes HQ frame within SMPTE envelope, got {}",
+        pkt0.len()
+    );
+    let mov = wrap_mov(&[pkt0], meta.out_w, meta.out_h, &meta.fourcc);
+    let _ = decode_mov_with_ffmpeg(&mov, w, h);
+
+    let frames = 3;
+    let t0 = std::time::Instant::now();
+    let mut last_len = 0usize;
+    for _ in 0..frames {
+        let (pkt, _) = sess.encode_dng(&dng).unwrap();
+        last_len = pkt.len();
+    }
+    let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+    eprintln!(
+        "[bench] Rust Strip-Fused 4K high-entropy textured LJpeg DNG -> Apple Log ProRes 422 HQ: \
+         {ms_per_frame:.1} ms/frame ({:.2} fps), dng={:.2} MiB, pkt={:.2} MiB",
+        1000.0 / ms_per_frame,
+        dng.len() as f64 / (1024.0 * 1024.0),
+        last_len as f64 / (1024.0 * 1024.0),
+    );
+}
