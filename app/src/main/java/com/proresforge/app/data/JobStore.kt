@@ -88,7 +88,8 @@ class JobStore internal constructor(private val file: File) {
             audio = record.spec.audio,
             dngQuality = record.spec.dngQuality,
             dngColor = record.spec.dngColor,
-            dngMap = record.spec.dngMap
+            dngMap = record.spec.dngMap,
+            editRecipe = record.spec.editRecipe
         )
         mutex.withLock {
             if (!loaded) loadLocked()

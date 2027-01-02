@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.proresforge.app.data.JobSpec
 import com.proresforge.app.data.MediaFacts
+import java.nio.ByteBuffer
 
 /**
  * FFmpeg JNI 门面(契约 §2 逐字一致)+ spec 串序列化(契约 §3)。
@@ -116,6 +117,50 @@ object FFmpeg {
      * 失败静默 —— 只影响 native 行落盘,logcat 照常。
      */
     external fun initNativeLogging(logFilePath: String)
+
+    /**
+     * 打开常驻 Studio 原生解码会话(.mcraw / DNG ZIP / ProRes 等),接管 [fd]。
+     * 返回非 0 会话句柄；失败返回 0(native 已关闭 fd)。
+     */
+    external fun nativeOpenStudioSession(
+        fd: Int,
+        length: Long,
+        dngQ: Int,
+        dngColor: Int,
+        dngMap: Int,
+        lensShading: Boolean
+    ): Long
+
+    /**
+     * 从常驻 Studio 会话读取一帧至调用方 direct ByteBuffer(RGBA16F, 8B/px)。
+     * [outMeta] 长度至少 4: [0]=outW, [1]=outH, [2]=isRawLinear(1/0), [3]=rotationDeg。
+     * 返回 0 成功，<0 为负 errno。
+     */
+    external fun nativeReadStudioFrame(
+        session: Long,
+        atUs: Long,
+        maxW: Int,
+        fastPreview: Boolean,
+        outRgba16f: ByteBuffer,
+        outMeta: IntArray
+    ): Int
+
+    /** 关闭 Studio 会话并释放底层句柄与 fd。 */
+    external fun nativeCloseStudioSession(session: Long)
+
+    /**
+     * 将一级调色 + 可选基础 .cube LUT 烘焙为标准 Adobe/DaVinci .cube 文件直写 [outFd](接管 fd)。
+     * 返回 0 成功，非 0 失败。
+     */
+    external fun nativeBakeCubeLut(
+        grade: String,
+        baseLutPath: String?,
+        lutInt: Double,
+        inputSpace: Int,
+        gridSize: Int,
+        title: String,
+        outFd: Int
+    ): Int
 
     /**
      * 把 [JobSpec] + 探测出的 [MediaFacts] 序列化成 §3 的 k=v\n spec 串。

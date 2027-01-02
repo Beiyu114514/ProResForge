@@ -42,10 +42,17 @@ object SpecBuilder {
         val isVp9 = spec.format == OutFormat.VP9
         val isProres = spec.format == OutFormat.PRORES
 
-        // ---- 输出尺寸(偶数;0 = 源尺寸)---- 旋转 90/270 时按交换后的源宽高计算
-        val rotated = facts.rotation == 90 || facts.rotation == 270
-        val srcW = if (rotated) facts.height else facts.width
-        val srcH = if (rotated) facts.width else facts.height
+        val edit = spec.editRecipe.clip
+        val grade = spec.editRecipe.grade
+
+        // ---- 输出尺寸(偶数;0 = 源尺寸)---- 按容器旋转 + 手动旋转 + 裁切后的显示宽高计算
+        val totalRot = (((facts.rotation + edit.normalizedRotateDeg) % 360) + 360) % 360
+        val rotated = totalRot == 90 || totalRot == 270
+        val dispW = if (rotated) facts.height else facts.width
+        val dispH = if (rotated) facts.width else facts.height
+        val normCrop = edit.crop.normalized()
+        val srcW = if (normCrop.isIdentity) dispW else even((dispW * normCrop.w).toInt()).coerceAtLeast(2)
+        val srcH = if (normCrop.isIdentity) dispH else even((dispH * normCrop.h).toInt()).coerceAtLeast(2)
         val outWH: Pair<Int, Int> = when (spec.scale) {
             ScaleMode.ORIG -> 0 to 0
             ScaleMode.P1080 -> fitLongEdge(srcW, srcH, 1920)
@@ -114,12 +121,12 @@ object SpecBuilder {
             sb.append("cprim=bt709\n")
             sb.append("ctrc=bt709\n")
         }
-        // audio=copy/aac/drop. ZIP 内存在 audio.wav 时沿用用户选择;没有音频时
-        // native 会自然跳过音频流,不需要 Kotlin 侧提前改写成 drop。
-        val audioMode = when (spec.audio) {
-            AudioMode.COPY -> "copy"
-            AudioMode.AAC -> "aac"
-            AudioMode.DROP -> "drop"
+        // audio=copy/aac/drop. Studio 静音覆盖为 drop；ZIP/mcraw 内存在音频时沿用用户选择。
+        val audioMode = when {
+            edit.audioMute -> "drop"
+            spec.audio == AudioMode.COPY -> "copy"
+            spec.audio == AudioMode.AAC -> "aac"
+            else -> "drop"
         }
         sb.append("audio=").append(audioMode).append('\n')
         sb.append("faststart=").append(if (isVp9) 0 else if (spec.faststart) 1 else 0).append('\n')
@@ -145,6 +152,13 @@ object SpecBuilder {
                 sb.append("dngthreads=").append(dngThreadsOverride).append('\n')
             }
         }
+        // Studio 剪辑与调色扩展键（仅非默认时输出，与既有测试与契约 100% 兼容）
+        edit.trimSpecValue()?.let { sb.append("trim=").append(it).append('\n') }
+        edit.cropSpecValue()?.let { sb.append("crop=").append(it).append('\n') }
+        edit.xformSpecValue()?.let { sb.append("xform=").append(it).append('\n') }
+        edit.speedSpecValue()?.let { sb.append("speed=").append(it).append('\n') }
+        grade.toSpecValue()?.let { sb.append("grade=").append(it).append('\n') }
+        edit.audioGainSpecValue()?.let { sb.append("again=").append(it).append('\n') }
         // title 行省略(§3 未要求写入容器标题)
         return sb.toString()
     }

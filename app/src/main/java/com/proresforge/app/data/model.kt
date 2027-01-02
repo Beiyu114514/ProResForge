@@ -150,7 +150,9 @@ data class JobSpec(
     /** DNG 序列 zip 专用:色彩映射(普通容器忽略)。 */
     val dngMap: DngMap = DngMap.NONE,
     /** MotionCam `.mcraw` 专用:是否启用内嵌 lensShadingMap 暗角/偏色校正(默认开启)。 */
-    val mcrawLensShading: Boolean = true
+    val mcrawLensShading: Boolean = true,
+    /** Studio 单片段剪辑与一级调色配方(默认恒等,与既有转码路径 100% 兼容)。 */
+    val editRecipe: EditRecipe = EditRecipe()
 )
 
 /** 任务状态。 */
@@ -249,5 +251,7 @@ data class HistoryItem(
     val audio: AudioMode = AudioMode.COPY,
     val dngQuality: DngQuality = DngQuality.BALANCED,
     val dngColor: DngColorMode = DngColorMode.CAMERA,
-    val dngMap: DngMap = DngMap.NONE
+    val dngMap: DngMap = DngMap.NONE,
+    /** Studio 编辑与调色配方(带默认值,100% 向后兼容旧版 jobs.json)。 */
+    val editRecipe: EditRecipe = EditRecipe()
 )
