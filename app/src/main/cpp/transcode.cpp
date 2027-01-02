@@ -1409,6 +1409,30 @@ static void pf_apply_fx_frame(AVFrame *f, const PfFx &fx, uint32_t frame_idx)
     }
 }
 
+struct ExtraAudioTrack {
+    int ist_idx = -1;
+    AVStream *ist = nullptr;
+    AVStream *ost = nullptr;
+    AVBSFContext *bsf = nullptr;
+    bool copy = false;
+    bool aac = false;
+    APipe ap;
+};
+
+static void extra_audio_track_free(ExtraAudioTrack &t)
+{
+    if (t.bsf) { av_bsf_free(&t.bsf); t.bsf = nullptr; }
+    if (t.ap.dec) { avcodec_free_context(&t.ap.dec); t.ap.dec = nullptr; }
+    if (t.ap.enc) { avcodec_free_context(&t.ap.enc); t.ap.enc = nullptr; }
+    if (t.ap.swr) { swr_free(&t.ap.swr); t.ap.swr = nullptr; }
+    if (t.ap.fin) { av_frame_free(&t.ap.fin); t.ap.fin = nullptr; }
+    if (t.ap.fout) { av_frame_free(&t.ap.fout); t.ap.fout = nullptr; }
+    if (t.ap.ffilt) { av_frame_free(&t.ap.ffilt); t.ap.ffilt = nullptr; }
+    if (t.ap.afg) { avfilter_graph_free(&t.ap.afg); t.ap.afg = nullptr; }
+    if (t.ap.afifo) { av_audio_fifo_free(t.ap.afifo); t.ap.afifo = nullptr; }
+    if (t.ap.pkt) { av_packet_free(&t.ap.pkt); t.ap.pkt = nullptr; }
+}
+
 // sframe 里的帧 → 编码 → 写盘(内含 pts 单调化;泵控核心见 pf_encpump.h)
 int encode_out(Pipe *p)
 {
@@ -2218,6 +2242,7 @@ int run_transcode(const TranscodeParams &params)
     AVDictionary *mux_opts = nullptr;
     bool mov_muxer = false;
     bool audio_copy = false; // true = 直通;false = 不处理或 aac
+    std::vector<ExtraAudioTrack> extra_tracks;
     bool audio_aac = false;
     std::string audio_mode;
 
@@ -2291,6 +2316,7 @@ int run_transcode(const TranscodeParams &params)
     edit.audio_gain = pf_parse_audio_gain(spec.get(SpecKeys::kAudioGain));
     edit.tonemap_hable = pf_parse_tonemap_hable(spec.get(SpecKeys::kTonemap));
     edit.fx = pf_parse_fx(spec.get(SpecKeys::kFx));
+    const std::vector<int> req_audio_map = pf_parse_audio_map(spec.get(SpecKeys::kAudioMap));
     const std::string grade_spec = spec.get(SpecKeys::kGrade);
     const bool has_grade = !grade_spec.empty();
     const bool raw_has_geom =
@@ -3343,6 +3369,26 @@ int run_transcode(const TranscodeParams &params)
         if (zip_src) {
             // astream 已在 zip 初始化阶段设置;audio_ic 可能因没有可用流被释放。
             if (audio_ic && astream >= 0) a_ist = audio_ic->streams[astream];
+        } else if (!req_audio_map.empty()) {
+            for (int idx : req_audio_map) {
+                if (idx >= 0 && (unsigned int)idx < ic->nb_streams &&
+                    ic->streams[idx] && ic->streams[idx]->codecpar &&
+                    ic->streams[idx]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                    if (astream < 0) {
+                        astream = idx;
+                        a_ist = ic->streams[idx];
+                    } else {
+                        ExtraAudioTrack et;
+                        et.ist_idx = idx;
+                        et.ist = ic->streams[idx];
+                        extra_tracks.push_back(et);
+                    }
+                }
+            }
+            if (astream < 0) {
+                av_log(nullptr, AV_LOG_WARNING,
+                       "transcode: amap 无有效音轨索引，回退为静音/忽略\n");
+            }
         } else {
             astream = av_find_best_stream(ic, AVMEDIA_TYPE_AUDIO, -1, vstream, nullptr, 0);
             if (astream >= 0) a_ist = ic->streams[astream];
@@ -3962,6 +4008,126 @@ int run_transcode(const TranscodeParams &params)
         }
     }
 
+    // 额外映射音轨(amap[1..]): 按主音轨策略独立建立 copy(bsf) 或 swr->AAC 编码上下文
+    if (!zip_src && !extra_tracks.empty() && audio_mode != "drop") {
+        const std::string extra_af_descr =
+            pf_build_audio_filter_descr(edit.audio_gain, edit.speed, vp.duration_us);
+        for (size_t ti = 0; ti < extra_tracks.size(); ++ti) {
+            ExtraAudioTrack &et = extra_tracks[ti];
+            if (!et.ist || !et.ist->codecpar) continue;
+            const enum AVCodecID eid = et.ist->codecpar->codec_id;
+            std::string emode = spec.get(SpecKeys::kAudio);
+            if (emode.empty()) emode = "copy";
+            const bool need_dsp =
+                edit.trim.active || edit.audio_gain.active ||
+                (edit.speed.active && std::fabs(edit.speed.factor - 1.0) > 1e-4);
+            if (need_dsp && emode == "copy") {
+                if (container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) emode = "aac";
+                else { result = 2; goto done; }
+            }
+            if (emode == "copy" && !container_takes_audio(oc->oformat, eid)) {
+                if (container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) emode = "aac";
+                else { result = 2; goto done; }
+            }
+            if (emode == "copy") {
+                const bool is_pcm = (eid >= AV_CODEC_ID_FIRST_AUDIO && eid < AV_CODEC_ID_ADPCM_IMA_QT);
+                const bool is_mp4 = (std::strcmp(oc->oformat->name, "mp4") == 0 ||
+                                     std::strcmp(oc->oformat->name, "ipod") == 0 ||
+                                     std::strcmp(oc->oformat->name, "m4v") == 0);
+                if (is_pcm && is_mp4) emode = "aac";
+            }
+            if (emode == "copy") {
+                et.ost = avformat_new_stream(oc, nullptr);
+                if (!et.ost) { result = AVERROR(ENOMEM); goto done; }
+                ret = avcodec_parameters_copy(et.ost->codecpar, et.ist->codecpar);
+                if (ret < 0) { result = ret; goto done; }
+                et.ost->time_base = et.ist->time_base;
+                av_dict_copy(&et.ost->metadata, et.ist->metadata, 0);
+                if (eid == AV_CODEC_ID_AAC) {
+                    const char *cn = fam->container;
+                    if (std::strcmp(cn, "mp4") == 0 || std::strcmp(cn, "mov") == 0 ||
+                        std::strcmp(cn, "ipod") == 0 || std::strcmp(cn, "m4v") == 0) {
+                        const AVBitStreamFilter *f = av_bsf_get_by_name("aac_adtstoasc");
+                        if (!f) { result = AVERROR_BSF_NOT_FOUND; goto done; }
+                        ret = av_bsf_alloc(f, &et.bsf);
+                        if (ret < 0) { result = ret; goto done; }
+                        ret = avcodec_parameters_copy(et.bsf->par_in, et.ist->codecpar);
+                        if (ret < 0) { result = ret; goto done; }
+                        et.bsf->time_base_in = et.ist->time_base;
+                        ret = av_bsf_init(et.bsf);
+                        if (ret < 0) { result = ret; goto done; }
+                    }
+                }
+                et.ap.pkt = av_packet_alloc();
+                if (!et.ap.pkt) { result = AVERROR(ENOMEM); goto done; }
+                et.copy = true;
+            } else if (emode == "aac" && container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) {
+                const AVCodec *ad = avcodec_find_decoder(eid);
+                const AVCodec *ac = avcodec_find_encoder(AV_CODEC_ID_AAC);
+                if (!ad || !ac) continue;
+                et.ap.dec = avcodec_alloc_context3(ad);
+                et.ap.enc = avcodec_alloc_context3(ac);
+                if (!et.ap.dec || !et.ap.enc) { result = AVERROR(ENOMEM); goto done; }
+                if (avcodec_parameters_to_context(et.ap.dec, et.ist->codecpar) < 0 ||
+                    avcodec_open2(et.ap.dec, ad, nullptr) < 0) {
+                    extra_audio_track_free(et);
+                    continue;
+                }
+                et.ap.enc->sample_fmt = AV_SAMPLE_FMT_FLTP;
+                et.ap.enc->sample_rate = 48000;
+                av_channel_layout_default(&et.ap.enc->ch_layout, 2);
+                et.ap.enc->time_base = (AVRational){1, 48000};
+                et.ap.enc->bit_rate = 160000;
+                if (avcodec_open2(et.ap.enc, ac, nullptr) < 0) {
+                    extra_audio_track_free(et);
+                    continue;
+                }
+                SwrContext *eswr = nullptr;
+                swr_alloc_set_opts2(&eswr,
+                    &et.ap.enc->ch_layout, et.ap.enc->sample_fmt, et.ap.enc->sample_rate,
+                    &et.ap.dec->ch_layout, et.ap.dec->sample_fmt, et.ap.dec->sample_rate,
+                    0, nullptr);
+                if (!eswr || swr_init(eswr) < 0) {
+                    if (eswr) swr_free(&eswr);
+                    extra_audio_track_free(et);
+                    continue;
+                }
+                et.ap.swr = eswr;
+                et.ost = avformat_new_stream(oc, nullptr);
+                if (!et.ost || avcodec_parameters_from_context(et.ost->codecpar, et.ap.enc) < 0) {
+                    extra_audio_track_free(et);
+                    result = AVERROR(ENOMEM);
+                    goto done;
+                }
+                et.ost->time_base = et.ap.enc->time_base;
+                av_dict_copy(&et.ost->metadata, et.ist->metadata, 0);
+                et.ap.oc = oc;
+                et.ap.ost = et.ost;
+                et.ap.ist = et.ist;
+                et.ap.fin = av_frame_alloc();
+                et.ap.fout = av_frame_alloc();
+                et.ap.pkt = av_packet_alloc();
+                et.ap.afifo = av_audio_fifo_alloc(et.ap.enc->sample_fmt, et.ap.enc->ch_layout.nb_channels, 4096);
+                if (!et.ap.fin || !et.ap.fout || !et.ap.pkt || !et.ap.afifo) {
+                    extra_audio_track_free(et);
+                    result = AVERROR(ENOMEM);
+                    goto done;
+                }
+                et.ap.trim_active = edit.trim.active;
+                et.ap.trim_start_us = edit.trim.start_us;
+                et.ap.trim_end_us = edit.trim.end_us;
+                if (!extra_af_descr.empty()) {
+                    if (aac_init_audio_filter(&et.ap, extra_af_descr) < 0) {
+                        extra_audio_track_free(et);
+                        result = AVERROR(EINVAL);
+                        goto done;
+                    }
+                }
+                et.aac = true;
+            }
+        }
+    }
+
     // ---------------- 写文件头 ----------------
     mov_muxer = oc->oformat && oc->oformat->name &&
                 (std::strstr(oc->oformat->name, "mov") != nullptr ||
@@ -3975,7 +4141,7 @@ int run_transcode(const TranscodeParams &params)
     // estimate_reserved_moov_size 返回 0,安全回退到 faststart_move_moov,避免 av_write_trailer 报
     // reserved_moov_size is too small 导致已完成编码的任务在收尾失败。
     reserved_moov = 0;
-    if (faststart > 0 &&
+    if (faststart > 0 && extra_tracks.empty() &&
         (zip_src || (v_ist && v_ist->nb_frames > 0 && vp.duration_us > 0 && !audio_copy)) &&
         fam && is_faststart_container(fam->container)) {
         reserved_moov = estimate_reserved_moov_size(
@@ -4568,6 +4734,9 @@ int run_transcode(const TranscodeParams &params)
             if (av_seek_frame(ic, vstream, seek_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
                 if (dec) avcodec_flush_buffers(dec);
                 if (adec) avcodec_flush_buffers(adec);
+                for (auto &et : extra_tracks) {
+                    if (et.ap.dec) avcodec_flush_buffers(et.ap.dec);
+                }
             }
         }
 
@@ -4683,7 +4852,46 @@ int run_transcode(const TranscodeParams &params)
                     vp.rep(-1, "audio", vp.frames);
                 }
             } else {
-                av_packet_unref(pkt);
+                bool handled_extra = false;
+                for (auto &et : extra_tracks) {
+                    if (si != et.ist_idx) continue;
+                    handled_extra = true;
+                    if (et.copy && et.ost) {
+                        av_packet_rescale_ts(pkt, et.ist->time_base, et.ost->time_base);
+                        pkt->stream_index = et.ost->index;
+                        if (et.bsf) {
+                            ret = pf_bsf_send_drain(et.bsf, oc, et.ost, pkt, et.ap.pkt, &g_cancel);
+                            av_packet_unref(pkt);
+                            if (ret == 1) { result = 1; goto done; }
+                            if (ret == AVERROR_EOF) break;
+                            if (ret < 0) goto loop_error;
+                        } else {
+                            ret = av_interleaved_write_frame(oc, pkt);
+                            av_packet_unref(pkt);
+                            if (ret < 0) goto loop_error;
+                        }
+                    } else if (et.aac && et.ap.dec) {
+                        while (true) {
+                            ret = avcodec_send_packet(et.ap.dec, pkt);
+                            if (ret != AVERROR(EAGAIN)) break;
+                            const int pump_ret = pump_audio_dec(&et.ap);
+                            if (pump_ret < 0) {
+                                ret = pump_ret;
+                                av_packet_unref(pkt);
+                                goto loop_error;
+                            }
+                        }
+                        av_packet_unref(pkt);
+                        if (ret == AVERROR_EOF) break;
+                        if (ret < 0) goto loop_error;
+                        ret = pump_audio_dec(&et.ap);
+                        if (ret < 0) goto loop_error;
+                    } else {
+                        av_packet_unref(pkt);
+                    }
+                    break;
+                }
+                if (!handled_extra) av_packet_unref(pkt);
             }
         }
 
@@ -4731,6 +4939,32 @@ int run_transcode(const TranscodeParams &params)
             case kFlushStall:
             case kFlushDrainErr: result = ferr; goto done;
             case kFlushSendErr: result = ferr; goto loop_error;
+            }
+        }
+        for (auto &et : extra_tracks) {
+            if (et.copy && et.bsf && et.ost) {
+                ret = pf_bsf_send_drain(et.bsf, oc, et.ost, nullptr, et.ap.pkt, &g_cancel);
+                if (ret == 1) { result = 1; goto done; }
+                if (ret < 0 && ret != AVERROR_EOF) goto loop_error;
+            }
+            if (et.aac && et.ap.dec && et.ap.enc) {
+                while (true) {
+                    ret = avcodec_send_packet(et.ap.dec, nullptr);
+                    if (ret != AVERROR(EAGAIN)) break;
+                    ret = pump_audio_dec(&et.ap);
+                    if (ret < 0) goto loop_error;
+                }
+                if (ret < 0 && ret != AVERROR_EOF) goto loop_error;
+                ret = pump_audio_dec(&et.ap);
+                if (ret < 0) goto loop_error;
+                int ferr = 0;
+                switch (flush_encoder(et.ap.enc, oc, et.ost, et.ap.pkt, &g_cancel, &ferr)) {
+                case kFlushOk: break;
+                case kFlushCancel: result = 1; goto done;
+                case kFlushStall:
+                case kFlushDrainErr: result = ferr; goto done;
+                case kFlushSendErr: result = ferr; goto loop_error;
+                }
             }
         }
         if (result == 0) vp.rep(100, "audio", vp.frames);
@@ -4890,6 +5124,8 @@ done:
     if (ap.ffilt) av_frame_free(&ap.ffilt);
     if (ap.afg) avfilter_graph_free(&ap.afg);
     if (ap.afifo) av_audio_fifo_free(ap.afifo);
+    for (auto &et : extra_tracks) extra_audio_track_free(et);
+    extra_tracks.clear();
 
     if (result != 0 && result != 1) {
         vp.rep(-1, "error", vp.frames);

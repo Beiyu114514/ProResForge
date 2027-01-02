@@ -435,5 +435,6 @@
     <string name="studio_fx_vignette">暗角 Vignette</string>
     <string name="studio_fx_grain">胶片颗粒 Grain</string>
     <string name="studio_fx_sharpen">轻度锐化 Sharpen</string>
+    <string name="studio_audio_tracks_title">音轨映射（共 %1$d 轨，可多选）</string>
 
 </resources>

@@ -183,6 +183,15 @@ data class JobRecord(
  * - durationUs/nbFrames 为 -1 表示未知。
  * - isHdr 由色彩标签推导(smpte2084 / arib-std-b67),供 UI 弹 HDR 提示。
  */
+/** 单条输入音轨元数据（由 nativeInfo `audio_tracks` 键解析）。 */
+data class AudioTrackInfo(
+    val streamIndex: Int,
+    val codec: String,
+    val channels: Int,
+    val sampleRate: Int,
+    val language: String = "",
+)
+
 data class MediaFacts(
     val codec: String,
     val width: Int,
@@ -206,7 +215,9 @@ data class MediaFacts(
      * DNG 序列 zip 的帧数(nativeInfo 的 frames 键,契约 §4);非 zip 一律 -1。
      * zip 探测时 nbFrames 也同步成同一个值。
      */
-    val frames: Long = -1L
+    val frames: Long = -1L,
+    /** 容器内全部音轨列表（单轨/RAW 默认为空或 1 条；多轨时供 Studio/转码选择器展示）。 */
+    val audioTracks: List<AudioTrackInfo> = emptyList(),
 ) {
     /** 是否 MotionCam `.mcraw` 原生容器。 */
     val isMcraw: Boolean

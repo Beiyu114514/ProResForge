@@ -3060,18 +3060,78 @@ private fun FramingPanel(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioPanel(
     state: StudioUiState,
     studioVm: StudioViewModel,
 ) {
     val clip = state.recipe.clip
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
     if (!state.hasAudio) {
         InlineAlertBanner(
             message = stringResource(R.string.studio_audio_none_hint),
             tone = BadgeTone.INFO,
             iconRes = R.drawable.ic_audio_wave,
         )
+    }
+    val tracks = state.facts?.audioTracks.orEmpty()
+    if (tracks.size > 1 && !state.isRawSource) {
+        StudioSectionLabel(stringResource(R.string.studio_audio_tracks_title, tracks.size))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val activeSelection = clip.selectedAudioTracks
+            tracks.forEachIndexed { pos, track ->
+                val selected = when {
+                    clip.audioMute -> false
+                    activeSelection == null -> pos == 0
+                    else -> track.streamIndex in activeSelection
+                }
+                val chLabel = when (track.channels) {
+                    1 -> "1.0"
+                    2 -> "2.0"
+                    6 -> "5.1"
+                    8 -> "7.1"
+                    else -> "${track.channels}ch"
+                }
+                val label = buildString {
+                    append("#").append(pos + 1)
+                    if (track.language.isNotBlank()) append(" ").append(track.language.uppercase(Locale.US))
+                    append(" · ").append(track.codec.uppercase(Locale.US)).append(" ").append(chLabel)
+                }
+                Surface(
+                    onClick = {
+                        studioVm.commitClip { cur ->
+                            val base = cur.selectedAudioTracks ?: listOf(tracks.first().streamIndex)
+                            val next = if (track.streamIndex in base) {
+                                base - track.streamIndex
+                            } else {
+                                (base + track.streamIndex).sorted()
+                            }
+                            cur.copy(
+                                selectedAudioTracks = next,
+                                audioMute = next.isEmpty(),
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (selected) ext.primarySoft else cs.surfaceVariant,
+                    border = BorderStroke(1.dp, if (selected) ext.primaryBorder else ext.hairline),
+                ) {
+                    Text(
+                        text = label,
+                        style = MonoSpecStyle,
+                        color = if (selected) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+        HorizontalDivider(thickness = 1.dp, color = ext.hairline)
     }
     StudioSwitchRow(
         title = stringResource(R.string.studio_audio_mute),

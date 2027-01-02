@@ -572,6 +572,29 @@ std::string collect_media_info(int fd, int64_t length)
             kv.set_i("audio_ch", cp->ch_layout.nb_channels);
             kv.set_i("audio_rate", cp->sample_rate);
         }
+        // 枚举全部音轨: audio_tracks=idx:codec:ch:rate:lang|...
+        std::string tracks;
+        for (unsigned int i = 0; i < ic->nb_streams; ++i) {
+            const AVStream *ast = ic->streams[i];
+            if (!ast || !ast->codecpar || ast->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+            const char *an = avcodec_get_name(ast->codecpar->codec_id);
+            std::string lang;
+            const AVDictionaryEntry *le = av_dict_get(ast->metadata, "language", nullptr, 0);
+            if (le && le->value) {
+                for (const char *c = le->value; *c; ++c) {
+                    if (*c != ':' && *c != '|' && *c != ';' && *c != '=') lang.push_back(*c);
+                }
+            }
+            if (!tracks.empty()) tracks.push_back('|');
+            char head[96];
+            std::snprintf(head, sizeof(head), "%u:%s:%d:%d:",
+                          i, an ? an : "unknown",
+                          ast->codecpar->ch_layout.nb_channels,
+                          ast->codecpar->sample_rate);
+            tracks += head;
+            tracks += lang;
+        }
+        if (!tracks.empty()) kv.set("audio_tracks", tracks);
     }
 
     // ---------- 色彩标签(与 spec 的 cspace/cprim/ctrc 同款小写标签) ----------

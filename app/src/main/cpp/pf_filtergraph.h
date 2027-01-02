@@ -238,6 +238,25 @@ inline PfFx pf_parse_fx(const std::string &val) {
     return fx;
 }
 
+/** 解析 amap=idx0,idx1,...（返回去重保序的非负流索引，最多 16 轨）。 */
+inline std::vector<int> pf_parse_audio_map(const std::string &val) {
+    std::vector<int> out;
+    if (val.empty()) return out;
+    for (const auto &tok : pf_split_csv(val)) {
+        int64_t idx = -1;
+        if (!pf_parse_i64_strict(tok, idx) || idx < 0 || idx > 1024) continue;
+        bool dup = false;
+        for (int existing : out) {
+            if (existing == static_cast<int>(idx)) { dup = true; break; }
+        }
+        if (!dup) {
+            out.push_back(static_cast<int>(idx));
+            if (out.size() >= 16) break;
+        }
+    }
+    return out;
+}
+
 /** 将归一化裁切框换算为偶数对齐的像素裁切框，安全钳制在 [0, disp_w] x [0, disp_h]。 */
 inline bool pf_compute_crop_rect(int disp_w, int disp_h, const PfCrop &crop,
                                  int &out_x, int &out_y, int &out_w, int &out_h) {

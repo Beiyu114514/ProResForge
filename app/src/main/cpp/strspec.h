@@ -35,7 +35,7 @@
 //   * 键名区分大小写;value 可以含 '='(只按第一个 '=' 切分)。
 //   * value 不含换行;text 里的行可以带 '\r'(回车),由 trim 去掉。
 //   * 缺失的键通过 get 返回空串 / get_i、get_d 返回 fallback(不抛异常、不崩溃)。
-//   * 查找是线性扫描(O(n),n<=35,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
+//   * 查找是线性扫描(O(n),n<=36,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
 //
 // 注意:Kotlin 侧的 Spec → 文本序列化必须使用同一份键名(见 SpecKeys),
 // 这里任何改动都会破坏 Kotlin/C++ 的契约,不要单独增删键。
@@ -88,9 +88,10 @@ struct SpecKeys {
     static const char *kAudioGain;    // again     gainDb,fadeInMs,fadeOutMs
     static const char *kTonemap;      // tonemap   hable (仅对 HDR PQ/HLG 源生效,转 BT.709 SDR)
     static const char *kFx;           // fx        vignette,grain,sharpen
+    static const char *kAudioMap;     // amap      逗号分隔的输入音轨流索引(如 1,2),缺省保留最佳单轨
 
-    // 全部键名(共 35 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
-    static const char *const kAll[35];
+    // 全部键名(共 36 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
+    static const char *const kAll[36];
 };
 
 // 一份解析后的 spec。构造后调用 parse(spec_text, out)。
@@ -311,15 +312,16 @@ inline const char *SpecKeys::kGrade = "grade";
 inline const char *SpecKeys::kAudioGain = "again";
 inline const char *SpecKeys::kTonemap = "tonemap";
 inline const char *SpecKeys::kFx = "fx";
+inline const char *SpecKeys::kAudioMap = "amap";
 
-// 键名清单(契约 §3 表顺序,共 35 个);inline 变量,不需要额外的 .cpp 定义。
+// 键名清单(契约 §3 表顺序,共 36 个);inline 变量,不需要额外的 .cpp 定义。
 //   kSource/kDngQuality/kDngColor/kDngMap 是 RAW 序列源(dngzip / mcraw / mcraw_noshade,
 //   契约 §10/§12)使用的四个键:由 Rust 条带融合引擎(libprf_dng_engine.a)解码;
 //   dngq=0|1|2 是解马赛克画质档(快速半尺寸 / 均衡 Malvar / 精细方向自适应),
 //   dngcolor=camera|auto|d65 是白平衡档。
 //   kDngThreads/kDngDepth 控制并行解码线程与队列预取深度;0 表示自动推导。
-//   kTrim/kCrop/kTransform/kSpeed/kGrade/kAudioGain/kTonemap/kFx 为 Studio 剪辑、调色与质感扩展键。
-inline const char *const SpecKeys::kAll[35] = {
+//   kTrim/kCrop/kTransform/kSpeed/kGrade/kAudioGain/kTonemap/kFx/kAudioMap 为 Studio 扩展键。
+inline const char *const SpecKeys::kAll[36] = {
     SpecKeys::kVideoCodec, SpecKeys::kPixFmt, SpecKeys::kWidth, SpecKeys::kHeight,
     SpecKeys::kFpsNum, SpecKeys::kFpsDen, SpecKeys::kRateControl, SpecKeys::kCrf,
     SpecKeys::kBitrate, SpecKeys::kGopSeconds, SpecKeys::kProfile, SpecKeys::kLut,
@@ -330,7 +332,7 @@ inline const char *const SpecKeys::kAll[35] = {
     SpecKeys::kDngThreads, SpecKeys::kDngDepth,
     SpecKeys::kTrim, SpecKeys::kCrop, SpecKeys::kTransform,
     SpecKeys::kSpeed, SpecKeys::kGrade, SpecKeys::kAudioGain,
-    SpecKeys::kTonemap, SpecKeys::kFx
+    SpecKeys::kTonemap, SpecKeys::kFx, SpecKeys::kAudioMap
 };
 
 } // namespace proresforge

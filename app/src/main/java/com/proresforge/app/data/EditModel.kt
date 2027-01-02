@@ -462,6 +462,8 @@ data class ClipEdit(
     val fxVignette: Float = 0f, // -1 .. +1 (negative darkens corners)
     val fxGrain: Float = 0f,    //  0 ..  1
     val fxSharpen: Float = 0f,  //  0 ..  1
+    /** 多音轨映射：null = 默认最佳单轨；空表 = 静音；非空 = 按顺序保留对应输入流索引。 */
+    val selectedAudioTracks: List<Int>? = null,
 ) {
     val normalizedRotateDeg: Int
         get() = (((extraRotateDeg % 360) + 360) % 360).let {
@@ -481,7 +483,7 @@ data class ClipEdit(
         get() = abs(speed.coerceIn(0.25f, 4f) - 1f) > 1e-3f
 
     val hasAudioAdjust: Boolean
-        get() = audioMute || abs(audioGainDb) >= 0.05f || fadeInMs > 0 || fadeOutMs > 0
+        get() = audioMute || abs(audioGainDb) >= 0.05f || fadeInMs > 0 || fadeOutMs > 0 || selectedAudioTracks != null
 
     val hasFx: Boolean
         get() = abs(fxVignette) > 1e-4f || fxGrain > 1e-4f || fxSharpen > 1e-4f
@@ -534,6 +536,13 @@ data class ClipEdit(
         return String.format(Locale.US, "%.3f,%.3f,%.3f", vig, gr, sh)
     }
 
+    fun audioMapSpecValue(): String? {
+        if (audioMute) return null
+        val tracks = selectedAudioTracks?.filter { it >= 0 }?.distinct()?.take(16) ?: return null
+        if (tracks.isEmpty()) return null
+        return tracks.joinToString(",")
+    }
+
     /** 边界清洗（用于外部 JSON 配方导入与跨片段合并，防止 NaN / 越界值进入渲染或转码管线）。 */
     fun sanitized(): ClipEdit {
         val safeStart = trimStartUs.coerceAtLeast(0L)
@@ -557,6 +566,7 @@ data class ClipEdit(
             fxVignette = if (fxVignette.isFinite()) fxVignette.coerceIn(-1f, 1f) else 0f,
             fxGrain = if (fxGrain.isFinite()) fxGrain.coerceIn(0f, 1f) else 0f,
             fxSharpen = if (fxSharpen.isFinite()) fxSharpen.coerceIn(0f, 1f) else 0f,
+            selectedAudioTracks = selectedAudioTracks?.filter { it in 0..1024 }?.distinct()?.take(16),
         )
     }
 }

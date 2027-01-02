@@ -298,4 +298,29 @@ class EditModelSpecTest {
         assertEquals(1f, dirty.fxGrain, 1e-4f)
         assertEquals(0f, dirty.fxSharpen, 1e-4f)
     }
+
+    @Test
+    fun multiTrackAudioMapParsingAndSpecEmission() {
+        val parsed = MediaProbe.parseAudioTracks("1:aac:2:48000:eng|2:pcm_s24le:2:48000:jpn|bad|3:opus:1:48000:")
+        assertEquals(3, parsed.size)
+        assertEquals(1, parsed[0].streamIndex)
+        assertEquals("eng", parsed[0].language)
+        assertEquals("pcm_s24le", parsed[1].codec)
+        assertEquals("", parsed[2].language)
+
+        val multiSpec = SpecBuilder.build(
+            baseSpec(EditRecipe(clip = ClipEdit(selectedAudioTracks = listOf(1, 3, 1)))),
+            baseFacts(isMcraw = false),
+            dngThreadsOverride = 0,
+        )
+        assertTrue(multiSpec.contains("amap=1,3\n"))
+
+        val dropEmpty = SpecBuilder.build(
+            baseSpec(EditRecipe(clip = ClipEdit(selectedAudioTracks = emptyList()))),
+            baseFacts(isMcraw = false),
+            dngThreadsOverride = 0,
+        )
+        assertTrue(dropEmpty.contains("audio=drop\n"))
+        assertFalse(dropEmpty.contains("amap="))
+    }
 }

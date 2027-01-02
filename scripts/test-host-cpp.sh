@@ -248,6 +248,16 @@ static void test_filtergraph() {
             24, 1, "yuv422p10le", 10, 0, false, 1920, 1080, true, false, &ed_conf);
         assert(g_conf.find("setpts=") == std::string::npos);
         assert(g_conf.find("fps=") == std::string::npos);
+
+        // tonemap / fx / amap 解析测试
+        assert(pf_parse_tonemap_hable("hable"));
+        assert(!pf_parse_tonemap_hable(""));
+        assert(!pf_parse_tonemap_hable("off"));
+        const PfFx fx = pf_parse_fx("-0.4,0.2,0.5");
+        assert(fx.active && std::fabs(fx.vignette + 0.4f) < 1e-4f && std::fabs(fx.grain - 0.2f) < 1e-4f);
+        assert(!pf_parse_fx("0,0,0").active);
+        const auto am = pf_parse_audio_map("1,3,1,-2,bad,2");
+        assert(am.size() == 3 && am[0] == 1 && am[1] == 3 && am[2] == 2);
     }
     std::printf("[ok] pf_filtergraph (+ studio edit parsers & audio/video graphs)\n");
 }

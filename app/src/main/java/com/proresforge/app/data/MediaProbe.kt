@@ -130,11 +130,30 @@ class MediaProbe(private val context: Context) {
             cspace = cspace,
             cprim = cprim,
             ctrc = ctrc,
-            isHdr = isHdr
+            isHdr = isHdr,
+            audioTracks = parseAudioTracks(map["audio_tracks"]),
         )
     }
 
-    private companion object {
-        const val TAG = "MediaProbe"
+    companion object {
+        private const val TAG = "MediaProbe"
+
+        /** 解析 nativeInfo 的 `audio_tracks=idx:codec:ch:rate:lang|...`（纯解析，供单测直接验证）。 */
+        internal fun parseAudioTracks(raw: String?): List<AudioTrackInfo> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val out = ArrayList<AudioTrackInfo>()
+            for (entry in raw.split('|')) {
+                val p = entry.split(':')
+                if (p.size < 4) continue
+                val idx = p[0].trim().toIntOrNull() ?: continue
+                if (idx < 0) continue
+                val codec = p[1].trim().ifEmpty { "unknown" }
+                val ch = p[2].trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val rate = p[3].trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val lang = p.getOrNull(4)?.trim().orEmpty()
+                out.add(AudioTrackInfo(idx, codec, ch, rate, lang))
+            }
+            return out
+        }
     }
 }

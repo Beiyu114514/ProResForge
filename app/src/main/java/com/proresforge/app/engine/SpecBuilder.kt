@@ -123,7 +123,7 @@ object SpecBuilder {
         }
         // audio=copy/aac/drop. Studio 静音覆盖为 drop；ZIP/mcraw 内存在音频时沿用用户选择。
         val audioMode = when {
-            edit.audioMute -> "drop"
+            edit.audioMute || (edit.selectedAudioTracks != null && edit.selectedAudioTracks.isEmpty()) -> "drop"
             spec.audio == AudioMode.COPY -> "copy"
             spec.audio == AudioMode.AAC -> "aac"
             else -> "drop"
@@ -161,6 +161,9 @@ object SpecBuilder {
         edit.audioGainSpecValue()?.let { sb.append("again=").append(it).append('\n') }
         edit.tonemapSpecValue()?.let { sb.append("tonemap=").append(it).append('\n') }
         edit.fxSpecValue()?.let { sb.append("fx=").append(it).append('\n') }
+        if (audioMode != "drop") {
+            edit.audioMapSpecValue()?.let { sb.append("amap=").append(it).append('\n') }
+        }
         // title 行省略(§3 未要求写入容器标题)
         return sb.toString()
     }

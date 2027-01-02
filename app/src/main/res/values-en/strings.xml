@@ -424,5 +424,6 @@
     <string name="studio_fx_vignette">Vignette</string>
     <string name="studio_fx_grain">Film Grain</string>
     <string name="studio_fx_sharpen">Sharpen</string>
+    <string name="studio_audio_tracks_title">Audio Tracks (%1$d available, multi-select)</string>
 
 </resources>
