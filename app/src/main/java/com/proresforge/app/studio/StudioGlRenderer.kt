@@ -106,6 +106,11 @@ class StudioGlRenderer(
     private var lutDomainMin = floatArrayOf(0f, 0f, 0f)
     private var lutDomainMax = floatArrayOf(1f, 1f, 1f)
 
+    // ColorGrade v2: 256x1 RGBA16F Tone Curves LUT (R, G, B, Master)
+    private var texCurves = 0
+    private var lastCurvesRef: com.proresforge.app.data.ToneCurves? = null
+    private val curvesBuf: ByteBuffer = ByteBuffer.allocateDirect(256 * 8).order(ByteOrder.LITTLE_ENDIAN)
+
     // 256x144 FBO + double-buffered PBO for async scope readback
     private var scopeFbo = 0
     private var scopeTex = 0
@@ -348,11 +353,12 @@ class StudioGlRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, quad.size * 4, fb, GLES30.GL_STATIC_DRAW)
 
-        val texs = IntArray(3)
-        GLES30.glGenTextures(3, texs, 0)
+        val texs = IntArray(4)
+        GLES30.glGenTextures(4, texs, 0)
         texRgba16f = texs[0]
         texOes = texs[1]
         texLut3d = texs[2]
+        texCurves = texs[3]
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texRgba16f)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -372,6 +378,14 @@ class StudioGlRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        // 256x1 RGBA16F identity curve texture
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texCurves)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        uploadCurvesIfNeeded(com.proresforge.app.data.ToneCurves(), force = true)
 
         // OES SurfaceTexture for MediaCodec
         oesSurfaceTexture = SurfaceTexture(texOes).apply {
@@ -538,6 +552,35 @@ class StudioGlRenderer(
             g.whites * 0.01f, g.blacks * 0.01f, g.saturation * 0.01f, g.vibrance * 0.01f,
         )
 
+        // ColorGrade v2: Lift/Gamma/Gain color wheels
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uHasWheels"), if (g.hasWheels) 1 else 0)
+        GLES30.glUniform3f(
+            GLES30.glGetUniformLocation(prog, "uLift"),
+            (g.lift.r + g.lift.y) * 0.25f,
+            (g.lift.g + g.lift.y) * 0.25f,
+            (g.lift.b + g.lift.y) * 0.25f,
+        )
+        GLES30.glUniform3f(
+            GLES30.glGetUniformLocation(prog, "uGamma"),
+            2.0.pow((-(g.gamma.r + g.gamma.y) * 0.9).toDouble()).toFloat(),
+            2.0.pow((-(g.gamma.g + g.gamma.y) * 0.9).toDouble()).toFloat(),
+            2.0.pow((-(g.gamma.b + g.gamma.y) * 0.9).toDouble()).toFloat(),
+        )
+        GLES30.glUniform3f(
+            GLES30.glGetUniformLocation(prog, "uGain"),
+            max(0f, 1f + (g.gain.r + g.gain.y) * 0.65f),
+            max(0f, 1f + (g.gain.g + g.gain.y) * 0.65f),
+            max(0f, 1f + (g.gain.b + g.gain.y) * 0.65f),
+        )
+
+        // ColorGrade v2: 256x1 RGBA16F Tone Curves LUT texture
+        val hasCurves = g.hasCurves
+        if (hasCurves) uploadCurvesIfNeeded(g.curves, force = false)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texCurves)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uCurvesTex"), 2)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uHasCurves"), if (hasCurves) 1 else 0)
+
         GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uLutSize"), lutSize)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(prog, "uLutInt"), p.lutIntensity.coerceIn(0f, 1f))
         GLES30.glUniform3fv(GLES30.glGetUniformLocation(prog, "uLutMin"), 1, lutDomainMin, 0)
@@ -606,6 +649,30 @@ class StudioGlRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
+    private fun uploadCurvesIfNeeded(curves: com.proresforge.app.data.ToneCurves, force: Boolean) {
+        if (!force && curves == lastCurvesRef) return
+        lastCurvesRef = curves
+        val mLut = curves.master.sampleTable256()
+        val rLut = curves.red.sampleTable256()
+        val gLut = curves.green.sampleTable256()
+        val bLut = curves.blue.sampleTable256()
+        curvesBuf.clear()
+        for (i in 0..255) {
+            curvesBuf.putShort(ScopeCalculator.f32ToF16(rLut[i]))
+            curvesBuf.putShort(ScopeCalculator.f32ToF16(gLut[i]))
+            curvesBuf.putShort(ScopeCalculator.f32ToF16(bLut[i]))
+            curvesBuf.putShort(ScopeCalculator.f32ToF16(mLut[i]))
+        }
+        curvesBuf.flip()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texCurves)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 2)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, 256, 1, 0,
+            GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, curvesBuf,
+        )
+    }
+
     private fun releaseGlSurfaceOnly() {
         if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -626,9 +693,9 @@ class StudioGlRenderer(
             if (quadVbo != 0) { GLES30.glDeleteBuffers(1, intArrayOf(quadVbo), 0); quadVbo = 0 }
             if (scopePbos[0] != 0) { GLES30.glDeleteBuffers(2, scopePbos, 0); scopePbos.fill(0) }
             if (scopeFbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(scopeFbo), 0); scopeFbo = 0 }
-            val ts = intArrayOf(texRgba16f, texOes, texLut3d, scopeTex).filter { it != 0 }.toIntArray()
+            val ts = intArrayOf(texRgba16f, texOes, texLut3d, texCurves, scopeTex).filter { it != 0 }.toIntArray()
             if (ts.isNotEmpty()) GLES30.glDeleteTextures(ts.size, ts, 0)
-            texRgba16f = 0; texOes = 0; texLut3d = 0; scopeTex = 0
+            texRgba16f = 0; texOes = 0; texLut3d = 0; texCurves = 0; scopeTex = 0
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (eglSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, eglSurface)
@@ -716,6 +783,12 @@ in vec2 vUv;
 out vec4 fragColor;
 
 uniform highp sampler3D uLutTex;
+uniform highp sampler2D uCurvesTex;
+uniform int uHasWheels;
+uniform vec3 uLift;
+uniform vec3 uGamma;
+uniform vec3 uGain;
+uniform int uHasCurves;
 uniform int uRotDeg;
 uniform int uFlipH;
 uniform int uFlipV;
@@ -818,6 +891,21 @@ vec3 applyPrimary(vec3 rgb) {
         if (y > 1e-5) {
             c = clamp(c * (yTarget / y), 0.0, 1.0);
         }
+    }
+
+    // 3b. ColorGrade v2: Lift / Gamma / Gain color wheels (white-point anchored lift)
+    if (uHasWheels != 0) {
+        c = clamp(pow(max(c * uGain + uLift * (1.0 - c), vec3(0.0)), uGamma), 0.0, 1.0);
+    }
+
+    // 3c. ColorGrade v2: Monotone Cubic Hermite Curves (Master -> R/G/B via 256x1 RGBA16F LUT)
+    if (uHasCurves != 0) {
+        float mr = texture(uCurvesTex, vec2((c.r * 255.0 + 0.5) / 256.0, 0.5)).a;
+        float mg = texture(uCurvesTex, vec2((c.g * 255.0 + 0.5) / 256.0, 0.5)).a;
+        float mb = texture(uCurvesTex, vec2((c.b * 255.0 + 0.5) / 256.0, 0.5)).a;
+        c.r = texture(uCurvesTex, vec2((mr * 255.0 + 0.5) / 256.0, 0.5)).r;
+        c.g = texture(uCurvesTex, vec2((mg * 255.0 + 0.5) / 256.0, 0.5)).g;
+        c.b = texture(uCurvesTex, vec2((mb * 255.0 + 0.5) / 256.0, 0.5)).b;
     }
 
     // 4. Saturation & Skin-tone-protecting Vibrance

@@ -19,6 +19,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 /** 画幅裁切比例预设（用于 Studio 构图面板与交互裁切框）。 */
 @Serializable
@@ -79,12 +80,200 @@ enum class SpeedMode {
     CONFORM_FPS,
 }
 
+/** 三向色轮（Lift / Gamma / Gain）RGB + 主亮度偏移，各分量归一化至 [-1, +1]。 */
+@Serializable
+data class WheelValue(
+    val r: Float = 0f,
+    val g: Float = 0f,
+    val b: Float = 0f,
+    val y: Float = 0f,
+) {
+    val isIdentity: Boolean
+        get() = abs(r) <= 1e-4f && abs(g) <= 1e-4f && abs(b) <= 1e-4f && abs(y) <= 1e-4f
+
+    fun sanitized(): WheelValue = WheelValue(
+        r = if (r.isFinite()) r.coerceIn(-1f, 1f) else 0f,
+        g = if (g.isFinite()) g.coerceIn(-1f, 1f) else 0f,
+        b = if (b.isFinite()) b.coerceIn(-1f, 1f) else 0f,
+        y = if (y.isFinite()) y.coerceIn(-1f, 1f) else 0f,
+    )
+
+    companion object {
+        /**
+         * 将色轮极坐标 (dx, dy) ∈ 单位圆转换为 Rec.709 亮度中性的 RGB 偏移。
+         * - 方向：+x = 青/蓝(-R)，-y = 暖黄/红(+R) 等标准矢量色相布局（与 Rec.709 矢量示波器一致）
+         * - 自动减去加权亮度分摊，确保拖动色轮只改色调不漂移曝光。
+         */
+        fun fromWheelOffset(dx: Float, dy: Float, masterY: Float = 0f): WheelValue {
+            val mag = sqrt(dx * dx + dy * dy).coerceAtMost(1f)
+            val nx = if (mag > 1e-5f) dx * (mag / sqrt(dx * dx + dy * dy)) else 0f
+            val ny = if (mag > 1e-5f) dy * (mag / sqrt(dx * dx + dy * dy)) else 0f
+            // Mapping in (Cb, Cr) plane aligned to vectorscope: Cb = nx, Cr = -ny
+            val cb = nx
+            val cr = -ny
+            val rawR = 1.15f * cr
+            val rawG = -0.25f * cb - 0.52f * cr
+            val rawB = 1.15f * cb
+            val luma = 0.2126f * rawR + 0.7152f * rawG + 0.0722f * rawB
+            return WheelValue(
+                r = (rawR - luma).coerceIn(-1f, 1f),
+                g = (rawG - luma).coerceIn(-1f, 1f),
+                b = (rawB - luma).coerceIn(-1f, 1f),
+                y = masterY.coerceIn(-1f, 1f),
+            )
+        }
+
+        /** 反解回色轮归一化坐标 (dx, dy) 用于绘制控制圆点。 */
+        fun toWheelOffset(w: WheelValue): Pair<Float, Float> {
+            val cb = (w.b - (0.2126f * w.r + 0.7152f * w.g + 0.0722f * w.b)) / 1.15f
+            val cr = (w.r - (0.2126f * w.r + 0.7152f * w.g + 0.0722f * w.b)) / 1.15f
+            val dx = cb
+            val dy = -cr
+            val len = sqrt(dx * dx + dy * dy)
+            return if (len > 1f) (dx / len) to (dy / len) else dx to dy
+        }
+    }
+}
+
+/** 曲线控制点（归一化 [0, 1]）。 */
+@Serializable
+data class CurvePoint(
+    val x: Float,
+    val y: Float,
+)
+
+/** Fritsch-Carlson 单调三次 Hermite 曲线（2..8 个控制点，防振铃/过冲）。 */
+@Serializable
+data class ToneCurve(
+    val points: List<CurvePoint> = listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f)),
+) {
+    val isIdentity: Boolean
+        get() = points.size == 2 &&
+            abs(points[0].x) <= 1e-4f && abs(points[0].y) <= 1e-4f &&
+            abs(points[1].x - 1f) <= 1e-4f && abs(points[1].y - 1f) <= 1e-4f
+
+    fun normalized(): ToneCurve {
+        val sorted = points
+            .filter { it.x.isFinite() && it.y.isFinite() }
+            .map { CurvePoint(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f)) }
+            .sortedBy { it.x }
+        val dedup = ArrayList<CurvePoint>(sorted.size.coerceAtLeast(2))
+        for (p in sorted) {
+            if (dedup.isEmpty() || p.x > dedup.last().x + 1e-4f) {
+                dedup.add(p)
+            }
+        }
+        if (dedup.size < 2) return ToneCurve()
+        return ToneCurve(dedup.take(8))
+    }
+
+    fun formatPoints(): String =
+        normalized().points.joinToString(",") {
+            String.format(Locale.US, "%.4f:%.4f", it.x, it.y)
+        }
+
+    /** 采样为 256 项 [0..1] 浮点表（与 Rust `grade.rs` / C++ `pf_color_ref.h` 完全一致）。 */
+    fun sampleTable256(): FloatArray {
+        val lut = FloatArray(256)
+        val norm = normalized()
+        val pts = norm.points
+        if (norm.isIdentity || pts.size < 2) {
+            for (i in 0..255) lut[i] = i / 255f
+            return lut
+        }
+        val n = pts.size
+        val deltas = FloatArray(n - 1)
+        for (i in 0 until n - 1) {
+            val dx = (pts[i + 1].x - pts[i].x).coerceAtLeast(1e-6f)
+            deltas[i] = (pts[i + 1].y - pts[i].y) / dx
+        }
+        val m = FloatArray(n)
+        m[0] = deltas[0]
+        m[n - 1] = deltas[n - 2]
+        for (i in 1 until n - 1) {
+            m[i] = if (deltas[i - 1] * deltas[i] <= 0f) 0f else 0.5f * (deltas[i - 1] + deltas[i])
+        }
+        for (i in 0 until n - 1) {
+            if (abs(deltas[i]) < 1e-6f) {
+                m[i] = 0f
+                m[i + 1] = 0f
+            } else {
+                val a = m[i] / deltas[i]
+                val b = m[i + 1] / deltas[i]
+                val s2 = a * a + b * b
+                if (s2 > 9f) {
+                    val tau = 3f / sqrt(s2)
+                    m[i] = tau * a * deltas[i]
+                    m[i + 1] = tau * b * deltas[i]
+                }
+            }
+        }
+        var seg = 0
+        for (i in 0..255) {
+            val x = i / 255f
+            if (x <= pts[0].x) { lut[i] = pts[0].y; continue }
+            if (x >= pts[n - 1].x) { lut[i] = pts[n - 1].y; continue }
+            while (seg + 1 < n - 1 && x > pts[seg + 1].x) seg++
+            val h = (pts[seg + 1].x - pts[seg].x).coerceAtLeast(1e-6f)
+            val t = ((x - pts[seg].x) / h).coerceIn(0f, 1f)
+            val t2 = t * t
+            val t3 = t2 * t
+            val y = (2f * t3 - 3f * t2 + 1f) * pts[seg].y +
+                (t3 - 2f * t2 + t) * h * m[seg] +
+                (-2f * t3 + 3f * t2) * pts[seg + 1].y +
+                (t3 - t2) * h * m[seg + 1]
+            lut[i] = y.coerceIn(0f, 1f)
+        }
+        return lut
+    }
+
+    companion object {
+        fun parsePoints(raw: String): ToneCurve? {
+            val s = raw.trim()
+            if (s.isEmpty()) return ToneCurve()
+            val pts = ArrayList<CurvePoint>()
+            for (tok in s.split(',')) {
+                val pair = tok.trim().split(':')
+                if (pair.size != 2) return null
+                val x = pair[0].trim().toFloatOrNull() ?: return null
+                val y = pair[1].trim().toFloatOrNull() ?: return null
+                if (!x.isFinite() || !y.isFinite()) return null
+                val xc = x.coerceIn(0f, 1f)
+                val yc = y.coerceIn(0f, 1f)
+                if (pts.isNotEmpty() && xc <= pts.last().x + 1e-4f) return null
+                pts.add(CurvePoint(xc, yc))
+            }
+            if (pts.size !in 2..8) return null
+            return ToneCurve(pts)
+        }
+
+        val FILM_S = ToneCurve(
+            listOf(CurvePoint(0f, 0f), CurvePoint(0.25f, 0.21f), CurvePoint(0.75f, 0.79f), CurvePoint(1f, 1f)),
+        )
+        val FADED_LIFT = ToneCurve(
+            listOf(CurvePoint(0f, 0.06f), CurvePoint(0.25f, 0.26f), CurvePoint(0.75f, 0.78f), CurvePoint(1f, 0.96f)),
+        )
+        val SOFT_HIGH = ToneCurve(
+            listOf(CurvePoint(0f, 0f), CurvePoint(0.50f, 0.50f), CurvePoint(0.80f, 0.77f), CurvePoint(1f, 0.92f)),
+        )
+    }
+}
+
+/** 4 通道色调曲线（Master / R / G / B）。 */
+@Serializable
+data class ToneCurves(
+    val master: ToneCurve = ToneCurve(),
+    val red: ToneCurve = ToneCurve(),
+    val green: ToneCurve = ToneCurve(),
+    val blue: ToneCurve = ToneCurve(),
+) {
+    val isIdentity: Boolean
+        get() = master.isIdentity && red.isIdentity && green.isIdentity && blue.isIdentity
+}
+
 /**
- * 一级调色配方（唯一不可变数据载体；字段顺序与 Rust grade.rs / C++ pf_color_ref.h / GL Shader 一致）。
- *
- * - RAW 源（.mcraw / DNG ZIP）：[exposureEv]/[temperature]/[tint] 在去马赛克后的线性传感器空间
- *   （Apple Log / sRGB OETF 之前）执行，高光拉回还原真实动态范围；
- * - 普通视频（MP4/MOV/ProRes）：经线性化空间 + 工作空间一级调色烘焙为 65^3 复合 LUT。
+ * 调色配方（支持 `v1` 11 项基础调色与 `v2` 三向色轮 + RGB/Luma 曲线；
+ * 字段顺序与 Rust grade.rs / C++ pf_color_ref.h / GL Shader 一致）。
  */
 @Serializable
 data class ColorGrade(
@@ -99,9 +288,22 @@ data class ColorGrade(
     val blacks: Float = 0f,       // -100 .. +100
     val saturation: Float = 0f,   // -100 .. +100
     val vibrance: Float = 0f,     // -100 .. +100
+    val lift: WheelValue = WheelValue(),
+    val gamma: WheelValue = WheelValue(),
+    val gain: WheelValue = WheelValue(),
+    val curves: ToneCurves = ToneCurves(),
 ) {
     val hasLinearPre: Boolean
         get() = abs(exposureEv) > 1e-4f || abs(temperature) > 1e-3f || abs(tint) > 1e-3f
+
+    val hasWheels: Boolean
+        get() = !lift.isIdentity || !gamma.isIdentity || !gain.isIdentity
+
+    val hasCurves: Boolean
+        get() = !curves.isIdentity
+
+    val hasV2: Boolean
+        get() = hasWheels || hasCurves
 
     val hasPrimary: Boolean
         get() = abs(contrast) > 1e-3f ||
@@ -110,7 +312,8 @@ data class ColorGrade(
             abs(whites) > 1e-3f ||
             abs(blacks) > 1e-3f ||
             abs(saturation) > 1e-3f ||
-            abs(vibrance) > 1e-3f
+            abs(vibrance) > 1e-3f ||
+            hasV2
 
     val isIdentity: Boolean
         get() = !hasLinearPre && !hasPrimary
@@ -127,20 +330,50 @@ data class ColorGrade(
         blacks = clean(blacks, -100f, 100f, 0f),
         saturation = clean(saturation, -100f, 100f, 0f),
         vibrance = clean(vibrance, -100f, 100f, 0f),
+        lift = lift.sanitized(),
+        gamma = gamma.sanitized(),
+        gain = gain.sanitized(),
+        curves = ToneCurves(
+            master = curves.master.normalized(),
+            red = curves.red.normalized(),
+            green = curves.green.normalized(),
+            blue = curves.blue.normalized(),
+        ),
     )
 
-    /** 序列化为版本化 `v1,...` spec 串；[includeWhenIdentity]=false 时恒等返回 null。 */
+    /** 序列化为版本化 `v1,...` 或 `v2,...` spec 串；[includeWhenIdentity]=false 时恒等返回 null。 */
     fun toSpecValue(includeWhenIdentity: Boolean = false): String? {
         val g = sanitized()
         if (!includeWhenIdentity && g.isIdentity) return null
-        return String.format(
-            Locale.US,
-            "v1,%.4f,%.2f,%.2f,%.2f,%.4f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f",
-            g.exposureEv, g.temperature, g.tint,
-            g.contrast, g.pivot,
-            g.highlights, g.shadows, g.whites, g.blacks,
-            g.saturation, g.vibrance
+        if (!g.hasV2) {
+            return String.format(
+                Locale.US,
+                "v1,%.4f,%.2f,%.2f,%.2f,%.4f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f",
+                g.exposureEv, g.temperature, g.tint,
+                g.contrast, g.pivot,
+                g.highlights, g.shadows, g.whites, g.blacks,
+                g.saturation, g.vibrance
+            )
+        }
+        val sb = StringBuilder(224)
+        sb.append(
+            String.format(
+                Locale.US,
+                "v2,%.4f,%.2f,%.2f,%.2f,%.4f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+                g.exposureEv, g.temperature, g.tint,
+                g.contrast, g.pivot,
+                g.highlights, g.shadows, g.whites, g.blacks,
+                g.saturation, g.vibrance,
+                g.lift.r, g.lift.g, g.lift.b, g.lift.y,
+                g.gamma.r, g.gamma.g, g.gamma.b, g.gamma.y,
+                g.gain.r, g.gain.g, g.gain.b, g.gain.y,
+            ),
         )
+        if (!g.curves.master.isIdentity) sb.append(";L=").append(g.curves.master.formatPoints())
+        if (!g.curves.red.isIdentity) sb.append(";R=").append(g.curves.red.formatPoints())
+        if (!g.curves.green.isIdentity) sb.append(";G=").append(g.curves.green.formatPoints())
+        if (!g.curves.blue.isIdentity) sb.append(";B=").append(g.curves.blue.formatPoints())
+        return sb.toString()
     }
 
     companion object {
@@ -149,13 +382,40 @@ data class ColorGrade(
 
         fun parseSpec(raw: String?): ColorGrade? {
             if (raw.isNullOrBlank()) return ColorGrade()
-            val parts = raw.trim().split(',').map { it.trim() }
-            if (parts.size != 12 || parts[0] != "v1") return null
-            val vals = FloatArray(11)
-            for (i in 0 until 11) {
+            val sections = raw.trim().split(';')
+            val parts = sections[0].trim().split(',').map { it.trim() }
+            val isV1 = parts.firstOrNull() == "v1"
+            val isV2 = parts.firstOrNull() == "v2"
+            if ((!isV1 && !isV2) || (isV1 && parts.size != 12) || (isV2 && parts.size != 24)) return null
+            if (isV1 && sections.size > 1) return null
+            val nvals = if (isV2) 23 else 11
+            val vals = FloatArray(23)
+            for (i in 0 until nvals) {
                 val f = parts[i + 1].toFloatOrNull() ?: return null
                 if (!f.isFinite()) return null
                 vals[i] = f
+            }
+            var master = ToneCurve()
+            var red = ToneCurve()
+            var green = ToneCurve()
+            var blue = ToneCurve()
+            if (isV2) {
+                for (si in 1 until sections.size) {
+                    val sec = sections[si].trim()
+                    if (sec.isEmpty()) continue
+                    val eq = sec.indexOf('=')
+                    if (eq <= 0) return null
+                    val k = sec.substring(0, eq).trim()
+                    val v = sec.substring(eq + 1)
+                    val curve = ToneCurve.parsePoints(v) ?: return null
+                    when (k) {
+                        "L" -> master = curve
+                        "R" -> red = curve
+                        "G" -> green = curve
+                        "B" -> blue = curve
+                        else -> return null
+                    }
+                }
             }
             return ColorGrade(
                 exposureEv = vals[0],
@@ -169,6 +429,10 @@ data class ColorGrade(
                 blacks = vals[8],
                 saturation = vals[9],
                 vibrance = vals[10],
+                lift = if (isV2) WheelValue(vals[11], vals[12], vals[13], vals[14]) else WheelValue(),
+                gamma = if (isV2) WheelValue(vals[15], vals[16], vals[17], vals[18]) else WheelValue(),
+                gain = if (isV2) WheelValue(vals[19], vals[20], vals[21], vals[22]) else WheelValue(),
+                curves = ToneCurves(master = master, red = red, green = green, blue = blue),
             ).sanitized()
         }
     }

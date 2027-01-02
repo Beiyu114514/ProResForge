@@ -117,6 +117,67 @@ class EditModelSpecTest {
     }
 
     @Test
+    fun colorGradeV2WheelsAndCurvesRoundtripAndBackwardsCompat() {
+        // v1 grade stays v1
+        val v1 = ColorGrade(exposureEv = 0.5f, contrast = 15f)
+        val v1Spec = v1.toSpecValue()
+        assertNotNull(v1Spec)
+        assertTrue(v1Spec!!.startsWith("v1,"))
+        assertNotNull(ColorGrade.parseSpec(v1Spec))
+
+        // v2 grade emits v2 and omits identity G curve
+        val v2 = ColorGrade(
+            exposureEv = 0.25f,
+            contrast = 12f,
+            lift = WheelValue(-0.15f, 0.02f, 0.18f, 0.05f),
+            gamma = WheelValue(0.06f, 0f, -0.04f, 0.10f),
+            gain = WheelValue(0.20f, 0.05f, -0.12f, 0.08f),
+            curves = ToneCurves(
+                master = ToneCurve.FILM_S,
+                red = ToneCurve(listOf(CurvePoint(0f, 0f), CurvePoint(0.5f, 0.56f), CurvePoint(1f, 1f))),
+                green = ToneCurve(),
+                blue = ToneCurve(listOf(CurvePoint(0f, 0.03f), CurvePoint(0.5f, 0.46f), CurvePoint(1f, 0.98f))),
+            ),
+        )
+        val v2Spec = v2.toSpecValue()
+        assertNotNull(v2Spec)
+        assertTrue(v2Spec!!.startsWith("v2,"))
+        assertTrue(";L=" in v2Spec)
+        assertTrue(";R=" in v2Spec)
+        assertFalse(";G=" in v2Spec)
+        assertTrue(";B=" in v2Spec)
+
+        val parsed = ColorGrade.parseSpec(v2Spec)
+        assertNotNull(parsed)
+        assertEquals(0.18f, parsed!!.lift.b, 1e-3f)
+        assertEquals(0.10f, parsed.gamma.y, 1e-3f)
+        assertEquals(0.20f, parsed.gain.r, 1e-3f)
+        assertEquals(4, parsed.curves.master.points.size)
+        assertTrue(parsed.curves.green.isIdentity)
+
+        // Strict validation
+        assertNull(ColorGrade.parseSpec("v2,0,0,0,0,0.435,0,0,0,0,0,0"))
+        assertNull(ColorGrade.parseSpec("$v2Spec;X=0:0,1:1"))
+        assertNull(ColorGrade.parseSpec("$v2Spec;G=0.5:0.5,0.2:0.2"))
+
+        // Monotonicity check on FILM_S curve
+        val tbl = ToneCurve.FILM_S.sampleTable256()
+        for (i in 1..255) {
+            assertTrue("Non-monotonic FILM_S at $i", tbl[i] >= tbl[i - 1] - 1e-5f)
+        }
+    }
+
+    @Test
+    fun wheelOffsetRoundtripPreservesLumaNeutrality() {
+        val w = WheelValue.fromWheelOffset(0.35f, -0.45f, masterY = 0f)
+        val luma = 0.2126f * w.r + 0.7152f * w.g + 0.0722f * w.b
+        assertEquals(0f, luma, 1e-4f)
+        val (dx, dy) = WheelValue.toWheelOffset(w)
+        assertEquals(0.35f, dx, 1e-3f)
+        assertEquals(-0.45f, dy, 1e-3f)
+    }
+
+    @Test
     fun audioMuteOverridesAudioModeToDropAndOmitsAgain() {
         val recipe = EditRecipe(
             clip = ClipEdit(audioMute = true, audioGainDb = 6f, fadeInMs = 200)
