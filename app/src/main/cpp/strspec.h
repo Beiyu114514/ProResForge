@@ -5,6 +5,7 @@
 // spec 是一份以 '\n' 分隔的 key=value 文本,由 Kotlin 侧 FFmpeg.Spec 序列化得到,
 // 形如(键名集合见 SpecKeys,与契约 INTERFACES.md §3 逐字一致):
 //
+//   specver=1                  # 协议版本(首行;缺省视为 1,未知版本整份拒绝)
 //   vcodec=libx264
 //   pixfmt=yuv420p
 //   w=1920
@@ -35,7 +36,7 @@
 //   * 键名区分大小写;value 可以含 '='(只按第一个 '=' 切分)。
 //   * value 不含换行;text 里的行可以带 '\r'(回车),由 trim 去掉。
 //   * 缺失的键通过 get 返回空串 / get_i、get_d 返回 fallback(不抛异常、不崩溃)。
-//   * 查找是线性扫描(O(n),n<=36,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
+//   * 查找是线性扫描(O(n),n<=37,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
 //
 // 注意:Kotlin 侧的 Spec → 文本序列化必须使用同一份键名(见 SpecKeys),
 // 这里任何改动都会破坏 Kotlin/C++ 的契约,不要单独增删键。
@@ -50,49 +51,52 @@
 
 namespace proresforge {
 
-// 与契约 INTERFACES.md §3 表完全一致的键名清单(不得增删)。
-// Kotlin 侧 FFmpeg.Spec.toSpecText() 逐字使用这些名字。
+// >>> BEGIN GENERATED: SpecKeys struct (spec/spec_keys.json via scripts/gen-spec-keys.py) -->
+// 与契约 INTERFACES.md §3 表完全一致的键名清单(不得增删;由 spec/spec_keys.json 生成)。
+// Kotlin 侧 SpecBuilder 逐字使用这些名字(投影见 engine/SpecKeys.kt)。
 struct SpecKeys {
-    static const char *kVideoCodec;   // vcodec   h264_mediacodec/libx264/hevc_mediacodec/libx265/libvpx-vp9/prores_ks
-    static const char *kPixFmt;       // pixfmt   yuv420p/yuv420p10le/yuv422p10le
-    static const char *kWidth;        // w
-    static const char *kHeight;       // h
-    static const char *kFpsNum;       // fpsnum
-    static const char *kFpsDen;       // fpsden
-    static const char *kRateControl;  // rc       crf/bitrate/q
-    static const char *kCrf;          // crf
-    static const char *kBitrate;      // bitrate  bps,可能超过 int32
-    static const char *kGopSeconds;   // gop     0 = 编码器默认
-    static const char *kProfile;      // profile 可空
-    static const char *kLut;          // lut      .cube 绝对路径,可空
-    static const char *kLutIntensity; // lutint   0..1,<1 时 split+blend
-    static const char *kScaleFlags;   // scale    lanczos/bicubic/fast_bilinear
-    static const char *kRotate;       // rotate   auto/0/90/180/270
-    static const char *kColorSpace;   // cspace   可空,只写 metadata
-    static const char *kColorPrimaries;// cprim  可空,只写 metadata
-    static const char *kColorTrc;     // ctrc    可空,只写 metadata
-    static const char *kAudio;        // audio    copy/aac/drop
-    static const char *kFastStart;    // faststart 0/1
-    static const char *kTitle;        // title   可空
-    static const char *kSource;       // src     dngzip / mcraw / mcraw_noshade(契约 §10/§12)
-    static const char *kDngQuality;   // dngq    0 快速/1 均衡/2 精细(仅 RAW 序列源)
-    static const char *kDngColor;     // dngcolor camera/auto/d65(仅 RAW 序列源)
-    static const char *kDngMap;       // dngmap  none/applelog(仅 RAW 序列源)
-    static const char *kDngThreads;   // dngthreads 并行解码线程数,0=按内存预算自动(仅 RAW 序列源)
-    static const char *kDngDepth;     // dngdepth  预取深度(已解码帧排队数),0=自动(仅 RAW 序列源)
-    static const char *kTrim;         // trim      startUs,endUs (0=不截断)
-    static const char *kCrop;         // crop      x,y,w,h 归一化裁切框(旋转后显示坐标系 0..1)
-    static const char *kTransform;    // xform     extraRotateDeg,flipH,flipV,straightenDeg
-    static const char *kSpeed;        // speed     factor,retime|conform
-    static const char *kGrade;        // grade     v1,ev,temp,tint,contrast,pivot,hi,sh,wh,bl,sat,vib
-    static const char *kAudioGain;    // again     gainDb,fadeInMs,fadeOutMs
-    static const char *kTonemap;      // tonemap   hable (仅对 HDR PQ/HLG 源生效,转 BT.709 SDR)
-    static const char *kFx;           // fx        vignette,grain,sharpen
-    static const char *kAudioMap;     // amap      逗号分隔的输入音轨流索引(如 1,2),缺省保留最佳单轨
-
-    // 全部键名(共 36 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
-    static const char *const kAll[36];
+    static constexpr int kProtocolVersion = 1; // 当前 spec 协议版本
+    static const char *kSpecVersion; // specver  spec 协议版本,当前恒为 `1`;缺省视为 `1`(向后兼容),其他值或非法值整份 spec 拒绝(`Spec::parse` 返回 false,转码返回 2)
+    static const char *kVideoCodec; // vcodec  首选编码器名,见 §3.2 fallback 链
+    static const char *kPixFmt; // pixfmt  输出像素格式:`yuv420p` / `yuv420p10le` / `yuv422p10le`
+    static const char *kWidth; // w  输出宽度,0 = 保持源宽高(仍按 rotate/显示矩阵修正方向)
+    static const char *kHeight; // h  输出高度,0 = 保持源宽高(同上)
+    static const char *kFpsNum; // fpsnum  输出帧率分子;与 `fpsden` 同为 0 表示源帧率,否则用 `fps` filter 固定
+    static const char *kFpsDen; // fpsden  输出帧率分母
+    static const char *kRateControl; // rc  `crf`(质量优先) / `bitrate`(目标码率) / `q`(VP9 CQ)
+    static const char *kCrf; // crf  rc=crf 时使用
+    static const char *kBitrate; // bitrate  rc=bitrate 时(bps)
+    static const char *kGopSeconds; // gop  关键帧间隔秒,0 = 编码器默认(换算成帧数给编码器)
+    static const char *kProfile; // profile  可空,如 `high` `main` `main10`
+    static const char *kLut; // lut  LUT 绝对路径(cacheDir),空 = 不应用 LUT
+    static const char *kLutIntensity; // lutint  0.0~1.0,<1 时用 split+blend 与原帧混合;仅在 `lut` 行存在时写(无 LUT 时 `lut`/`lutint` 两行都省略,B11)
+    static const char *kScaleFlags; // scale  `lanczos`(默认) / `bicubic` / `fast_bilinear`
+    static const char *kRotate; // rotate  `auto`(按显示矩阵,ProRes 常见) / `0` / `90` / `180` / `270`
+    static const char *kColorSpace; // cspace  可空输出色彩空间标签(如 `bt709`,记入流 metadata,不转换)
+    static const char *kColorPrimaries; // cprim  可空输出色彩原色标签(记入流 metadata,不转换)
+    static const char *kColorTrc; // ctrc  可空输出传递特性标签(记入流 metadata,不转换)
+    static const char *kAudio; // audio  `copy`(容器兼容则直接拷贝,必要时 bsf;MP4/MOV 不兼容时降级 AAC;WebM 不兼容且非 Opus/Vorbis 时显式失败) / `aac`(重采样 48k stereo,仅 MP4/MOV) / `drop`
+    static const char *kFastStart; // faststart  0/1,MP4/MOV 结束时二次扫描把 moov 前置
+    static const char *kTitle; // title  可空元数据
+    static const char *kSource; // src  `dngzip` / `mcraw` / `mcraw_noshade`(默认空=普通容器输入)。MotionCam RAW 序列源,由内置 Rust 条带融合引擎解码(见 §10/§12)
+    static const char *kDngQuality; // dngq  RAW 序列源有效: Rust 解马赛克画质档 `0`(快速,2×2 半尺寸) / `1`(均衡,5×5 Malvar-He-Cutler 全尺寸) / `2`(精细,5×5 方向自适应 Hamilton-Adams + 色差插值全尺寸)。默认 1
+    static const char *kDngColor; // dngcolor  RAW 序列源有效: `camera`(相机/机身 WB,默认) / `auto`(灰世界自动 WB) / `d65`(固定日光,增益全 1)
+    static const char *kDngMap; // dngmap  RAW 序列源有效: `none`(线性,sRGB 输出,默认) / `applelog`(Rec.2020 线性 + Apple Log OETF)
+    static const char *kDngThreads; // dngthreads  RAW 序列源有效: 并行解码线程数,`0`(默认)= 按内存与核数自动推算,见 §10.7/§12
+    static const char *kDngDepth; // dngdepth  RAW 序列源有效: 预取深度(已解码帧在队列里排队的上限),`0`(默认)= 2
+    static const char *kTrim; // trim  Studio 裁剪区间:`startUs,endUs`(`endUs=0` 表示到片尾;RAW 直接切片帧区间)
+    static const char *kCrop; // crop  Studio 构图裁切:`x,y,w,h`(归一化 `0..1`,旋转后显示坐标系,导出自动偶数对齐)
+    static const char *kTransform; // xform  Studio 几何变换:`extraRotateDeg,flipH,flipV,straightenDeg`(旋转 0/90/180/270,拉直 -45..+45)
+    static const char *kSpeed; // speed  Studio 变速:`factor,retime|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率)
+    static const char *kGrade; // grade  Studio 调色配方:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib` 或向后兼容 `v2,<11项>,lift(4),gamma(4),gain(4)[;L=x:y,...][;R=...][;G=...][;B=...]`(三向色轮与单调三次 Hermite 曲线;RAW 线性前置 EV/WB,其余烘焙入复合 65³ LUT)
+    static const char *kAudioGain; // again  Studio 音频微调:`gainDb,fadeInMs,fadeOutMs`(`-24..+12 dB`,启用时自动由 copy 切至 AAC)
+    static const char *kTonemap; // tonemap  HDR→SDR Hable 色调映射:`hable`(仅对 PQ/HLG 源生效,输出标记为 BT.709 SDR)
+    static const char *kFx; // fx  FilmFx 质感后处理:`vignette,grain,sharpen`(`vignette ∈ [-1,1]`,`grain/sharpen ∈ [0,1]`)
+    static const char *kAudioMap; // amap  多音轨映射:逗号分隔的输入音轨流索引(如 `1,2`,最多 16 轨);缺省保留最佳单轨
+    // 全部键名(共 37 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
+    static const char *const kAll[37];
 };
+// <<< END GENERATED: SpecKeys struct
 
 // 一份解析后的 spec。构造后调用 parse(spec_text, out)。
 // 只提供 getter,不做校验之外的逻辑;校验由 transcode.cpp 负责。
@@ -104,6 +108,8 @@ public:
     typedef std::pair<std::string, std::string> KV;
 
     // 解析整段文本;失败返回 false(spec_text 为空时视为空 spec,返回 true)。
+    // 协议版本:specver 缺省或为空视为 1(兼容旧 spec);显式值必须是
+    // SpecKeys::kProtocolVersion,否则整份 spec 拒绝(未知版本不能静默按当前语义执行)。
     bool parse(const char *text) {
         pairs.clear();
         if (!text) return true;
@@ -123,6 +129,15 @@ public:
                 }
             }
             pos = nl + 1;
+        }
+        std::string ver;
+        if (find(pairs, SpecKeys::kSpecVersion, &ver) && !ver.empty()) {
+            char *end = nullptr;
+            const long v = std::strtol(ver.c_str(), &end, 10);
+            if (end == ver.c_str() || *end != '\0' || v != SpecKeys::kProtocolVersion) {
+                pairs.clear();
+                return false;
+            }
         }
         return true;
     }
@@ -276,7 +291,9 @@ private:
     }
 };
 
-// 键名定义(契约 §3,逐字对应)
+// >>> BEGIN GENERATED: SpecKeys definitions (spec/spec_keys.json via scripts/gen-spec-keys.py) -->
+// 键名定义(由 spec/spec_keys.json 生成,协议版本 1)
+inline const char *SpecKeys::kSpecVersion = "specver";
 inline const char *SpecKeys::kVideoCodec = "vcodec";
 inline const char *SpecKeys::kPixFmt = "pixfmt";
 inline const char *SpecKeys::kWidth = "w";
@@ -314,26 +331,20 @@ inline const char *SpecKeys::kTonemap = "tonemap";
 inline const char *SpecKeys::kFx = "fx";
 inline const char *SpecKeys::kAudioMap = "amap";
 
-// 键名清单(契约 §3 表顺序,共 36 个);inline 变量,不需要额外的 .cpp 定义。
-//   kSource/kDngQuality/kDngColor/kDngMap 是 RAW 序列源(dngzip / mcraw / mcraw_noshade,
-//   契约 §10/§12)使用的四个键:由 Rust 条带融合引擎(libprf_dng_engine.a)解码;
-//   dngq=0|1|2 是解马赛克画质档(快速半尺寸 / 均衡 Malvar / 精细方向自适应),
-//   dngcolor=camera|auto|d65 是白平衡档。
-//   kDngThreads/kDngDepth 控制并行解码线程与队列预取深度;0 表示自动推导。
-//   kTrim/kCrop/kTransform/kSpeed/kGrade/kAudioGain/kTonemap/kFx/kAudioMap 为 Studio 扩展键。
-inline const char *const SpecKeys::kAll[36] = {
-    SpecKeys::kVideoCodec, SpecKeys::kPixFmt, SpecKeys::kWidth, SpecKeys::kHeight,
-    SpecKeys::kFpsNum, SpecKeys::kFpsDen, SpecKeys::kRateControl, SpecKeys::kCrf,
-    SpecKeys::kBitrate, SpecKeys::kGopSeconds, SpecKeys::kProfile, SpecKeys::kLut,
-    SpecKeys::kLutIntensity, SpecKeys::kScaleFlags, SpecKeys::kRotate,
-    SpecKeys::kColorSpace, SpecKeys::kColorPrimaries, SpecKeys::kColorTrc,
-    SpecKeys::kAudio, SpecKeys::kFastStart, SpecKeys::kTitle,
-    SpecKeys::kSource, SpecKeys::kDngQuality, SpecKeys::kDngColor, SpecKeys::kDngMap,
-    SpecKeys::kDngThreads, SpecKeys::kDngDepth,
-    SpecKeys::kTrim, SpecKeys::kCrop, SpecKeys::kTransform,
-    SpecKeys::kSpeed, SpecKeys::kGrade, SpecKeys::kAudioGain,
-    SpecKeys::kTonemap, SpecKeys::kFx, SpecKeys::kAudioMap
+// 键名清单(契约 §3 表顺序,共 37 个);inline 变量,不需要额外的 .cpp 定义。
+inline const char *const SpecKeys::kAll[37] = {
+    SpecKeys::kSpecVersion, SpecKeys::kVideoCodec, SpecKeys::kPixFmt, SpecKeys::kWidth,
+    SpecKeys::kHeight, SpecKeys::kFpsNum, SpecKeys::kFpsDen, SpecKeys::kRateControl,
+    SpecKeys::kCrf, SpecKeys::kBitrate, SpecKeys::kGopSeconds, SpecKeys::kProfile,
+    SpecKeys::kLut, SpecKeys::kLutIntensity, SpecKeys::kScaleFlags, SpecKeys::kRotate,
+    SpecKeys::kColorSpace, SpecKeys::kColorPrimaries, SpecKeys::kColorTrc, SpecKeys::kAudio,
+    SpecKeys::kFastStart, SpecKeys::kTitle, SpecKeys::kSource, SpecKeys::kDngQuality,
+    SpecKeys::kDngColor, SpecKeys::kDngMap, SpecKeys::kDngThreads, SpecKeys::kDngDepth,
+    SpecKeys::kTrim, SpecKeys::kCrop, SpecKeys::kTransform, SpecKeys::kSpeed,
+    SpecKeys::kGrade, SpecKeys::kAudioGain, SpecKeys::kTonemap, SpecKeys::kFx,
+    SpecKeys::kAudioMap
 };
+// <<< END GENERATED: SpecKeys definitions
 
 } // namespace proresforge
 

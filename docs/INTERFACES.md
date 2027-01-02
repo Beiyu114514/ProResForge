@@ -20,6 +20,8 @@ ProResForge/
   app/src/main/cpp/**                                        [native 代理]
   scripts/build-ffmpeg-android.sh                            [native 代理]
   app/src/main/java/com/proresforge/app/**                   [kotlin 代理]
+  spec/spec_keys.json                                        [spec 键单一清单,生成 strspec.h/SpecKeys.kt/§3 表]
+  testdata/golden/color_vectors.json                         [跨语言色彩 golden 向量(pf_color_ref.h 生成)]
   docs/, sample-luts/, README.md                             [lead]
 ```
 
@@ -120,12 +122,16 @@ Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstri
 
 ## 3. spec 字符串(UTF-8,`\n` 分行,每行 `k=v`,值内不得出现 `\n`)
 
+<!-- >>> BEGIN GENERATED: spec keys table (spec/spec_keys.json, spec 协议版本 1) -->
 | key | 类型 | 说明 |
 |---|---|---|
+| `specver` | int | spec 协议版本,当前恒为 `1`;缺省视为 `1`(向后兼容),其他值或非法值整份 spec 拒绝(`Spec::parse` 返回 false,转码返回 2) |
 | `vcodec` | str | 首选编码器名,见 §3.2 fallback 链 |
 | `pixfmt` | str | 输出像素格式:`yuv420p` / `yuv420p10le` / `yuv422p10le` |
-| `w`,`h` | int | 输出宽高,0 = 保持源宽高(仍按 rotate/显示矩阵修正方向) |
-| `fpsnum`,`fpsden` | int | 0,0 = 源帧率;否则 `fps` filter 固定 |
+| `w` | int | 输出宽度,0 = 保持源宽高(仍按 rotate/显示矩阵修正方向) |
+| `h` | int | 输出高度,0 = 保持源宽高(同上) |
+| `fpsnum` | int | 输出帧率分子;与 `fpsden` 同为 0 表示源帧率,否则用 `fps` filter 固定 |
+| `fpsden` | int | 输出帧率分母 |
 | `rc` | str | `crf`(质量优先) / `bitrate`(目标码率) / `q`(VP9 CQ) |
 | `crf` | int | rc=crf 时使用 |
 | `bitrate` | long | rc=bitrate 时(bps) |
@@ -135,7 +141,9 @@ Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstri
 | `lutint` | double | 0.0~1.0,<1 时用 split+blend 与原帧混合;仅在 `lut` 行存在时写(无 LUT 时 `lut`/`lutint` 两行都省略,B11) |
 | `scale` | str | `lanczos`(默认) / `bicubic` / `fast_bilinear` |
 | `rotate` | str | `auto`(按显示矩阵,ProRes 常见) / `0` / `90` / `180` / `270` |
-| `cspace`,`cprim`,`ctrc` | str | 可空输出色彩标签,如 `bt709`(记入流 metadata,不转换) |
+| `cspace` | str | 可空输出色彩空间标签(如 `bt709`,记入流 metadata,不转换) |
+| `cprim` | str | 可空输出色彩原色标签(记入流 metadata,不转换) |
+| `ctrc` | str | 可空输出传递特性标签(记入流 metadata,不转换) |
 | `audio` | str | `copy`(容器兼容则直接拷贝,必要时 bsf;MP4/MOV 不兼容时降级 AAC;WebM 不兼容且非 Opus/Vorbis 时显式失败) / `aac`(重采样 48k stereo,仅 MP4/MOV) / `drop` |
 | `faststart` | int | 0/1,MP4/MOV 结束时二次扫描把 moov 前置 |
 | `title` | str | 可空元数据 |
@@ -148,12 +156,17 @@ Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstri
 | `trim` | str | Studio 裁剪区间:`startUs,endUs`(`endUs=0` 表示到片尾;RAW 直接切片帧区间) |
 | `crop` | str | Studio 构图裁切:`x,y,w,h`(归一化 `0..1`,旋转后显示坐标系,导出自动偶数对齐) |
 | `xform` | str | Studio 几何变换:`extraRotateDeg,flipH,flipV,straightenDeg`(旋转 0/90/180/270,拉直 -45..+45) |
-| `speed` | str | Studio 变速:`factor,retime|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率) |
+| `speed` | str | Studio 变速:`factor,retime\|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率) |
 | `grade` | str | Studio 调色配方:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib` 或向后兼容 `v2,<11项>,lift(4),gamma(4),gain(4)[;L=x:y,...][;R=...][;G=...][;B=...]`(三向色轮与单调三次 Hermite 曲线;RAW 线性前置 EV/WB,其余烘焙入复合 65³ LUT) |
 | `again` | str | Studio 音频微调:`gainDb,fadeInMs,fadeOutMs`(`-24..+12 dB`,启用时自动由 copy 切至 AAC) |
 | `tonemap` | str | HDR→SDR Hable 色调映射:`hable`(仅对 PQ/HLG 源生效,输出标记为 BT.709 SDR) |
 | `fx` | str | FilmFx 质感后处理:`vignette,grain,sharpen`(`vignette ∈ [-1,1]`,`grain/sharpen ∈ [0,1]`) |
 | `amap` | str | 多音轨映射:逗号分隔的输入音轨流索引(如 `1,2`,最多 16 轨);缺省保留最佳单轨 |
+<!-- <<< END GENERATED: spec keys table -->
+
+**协议版本(`specver`)**：Kotlin `SpecBuilder` 在 spec 首行写 `specver=1`；native `Spec::parse` 对缺省/空值按 `1` 兼容处理，对非法或非当前版本的值返回 false，`run_transcode` 以返回码 `2`（不支持的参数/格式）拒绝，绝不按当前语义静默执行未知版本。升级协议时同步修改 `spec/spec_keys.json` 的 `spec_version` 与 `SpecKeys::kProtocolVersion`（生成物自动更新）。
+
+**单一清单生成**：上表、`app/src/main/cpp/strspec.h` 的 `SpecKeys` 结构体/`kAll` 定义、Kotlin `engine/SpecKeys.kt` 均由 `python3 scripts/gen-spec-keys.py` 从 `spec/spec_keys.json` 生成；`--check` 模式在 CI 与 `scripts/check-contracts.sh` 中防止生成物过期。改键名/增删键时只改清单并重跑生成脚本。
 
 ### 3.2 编码器 fallback 链(C 端按序尝试 avcodec_find_encoder_by_name,全失败返回 2)
 - H.264: `h264_mediacodec` → `libx264`
@@ -970,7 +983,7 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   **禁止静默降级为 8-bit**,必须返回 `false` 交给上层显式决策。
 - `EglWindowBridge`: 绑定 `EGL_RECORDABLE_ANDROID(0x3142)`,在每次 `eglSwapBuffers` 前调用
   `eglPresentationTimeANDROID(pts_ns)` 注入精确 PTS。
-- JNI 契约(§2)与 36 个 `spec` 键(§3)以 `scripts/check-contracts.sh` 核对为准;与 Vulkan Compute Dispatch 主循环联调
+- JNI 契约(§2)与 37 个 `spec` 键(§3)以 `scripts/check-contracts.sh` 核对为准;与 Vulkan Compute Dispatch 主循环联调
   归入后续 M3.5。
 
 ### 11.4 零拷贝策略接缝与 `HwMuxBridge`(M3.4)
@@ -991,7 +1004,7 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   (`native-lib.cpp`/`preview.cpp`/`hw_encoder.cpp` + `transcode.cpp` 及其 7 个按职责拆分的
   `transcode_*.cpp` 子单元),强制链接 `libprf_dng_engine.a`
   (`PRF_REQUIRE_RUST_DNG_ENGINE=ON`, `PRF_HAS_RUST_DNG_ENGINE=1`),同时保持 7 个 FFmpeg 运行时 `.so`,
-  当前包含 10 个 JNI 函数与 36 个 `spec` 键(含 Studio 调色/剪辑/tonemap/fx/audio_map)。
+  当前包含 10 个 JNI 函数与 37 个 `spec` 键(含 `specver` 版本键与 Studio 调色/剪辑/tonemap/fx/audio_map)。
 
 ### 12.2 纯 Rust ZIP64 (`dngzip.rs`) + Bayer CFA & LinearRaw 条带融合
 - **纯 Rust ZIP64 读取器**(`dngzip.rs`, `prf_rs_dngzip_*`):借用 POSIX `fd` 通过 `FileExt::read_at`
@@ -1045,7 +1058,7 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - **全链路接入(零契约新增)**:
   - `native-lib.cpp`(`nativeInfo`)与 `preview.cpp`(`nativePreview`)先探 8 字节 `"MOTION "\x03` 魔数,
     分别走 `prf_rs_mcraw_open_fd` 探测与 `prf_rs_decode_mcraw_gbrp16` 半尺寸单帧预览;
-  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(现有 36 个
+  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(现有 37 个
     spec 键、11 个 `.cpp`、10 个 JNI 函数; `nativeInfo` 新增 `audio_tracks` 描述多音轨信息),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
     以及经 Rust `GBRP16LE` → `AVFilterGraph` 的完整 RAW 滤镜回退(如 `.3dl` LUT,保持 RGB 域套
     LUT、`out_color_matrix=bt2020(nc)` 与无冗余 `fps`),Kotlin 侧 `HomeViewModel` / `SpecBuilder`

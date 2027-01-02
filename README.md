@@ -68,7 +68,7 @@
 │   │     └── AudioWaveformExtractor (纯 Kotlin MediaExtractor/MediaCodec 128 桶峰值)     │
 │   └── TranscodeService(前台服务,foregroundServiceType=mediaProcessing)                 │
 │         ├── contentResolver.openFileDescriptor(...).detachFd()   ← 零拷贝 IO            │
-│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 36 个 spec 键)               │
+│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 37 个 spec 键)               │
 │         │     nativeRun / nativeInfo / nativePreview / nativeCancel / Studio* / BakeLut │
 │         └── JobStore(kotlinx.serialization, filesDir/jobs.json, 含 editRecipe)          │
 └───────────────────────────────────────────────────────────────────────────────────────┘
@@ -135,7 +135,7 @@ bash scripts/check-contracts.sh
 
 代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(10 个)、
 CMake 源清单(11 个 `.cpp`,含 transcode 按职责拆分的子单元,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
-ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+ProRes profile「按名取」有无回潮、spec 键(37 个,含 `specver` 与 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
 
 ### 3.5 测试与 CI 门禁
 
@@ -143,6 +143,8 @@ ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键
 - **宿主 C++/着色器门禁**：`scripts/test-host-cpp.sh`、`test-gpu-parity.sh`、`test-hw-encoder.sh`、`test-m34-bridge.sh`（ASan/UBSan）
 - **Rust 引擎**：`cd crates/prf-dng-engine && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --release`
 - **跨语言色彩 golden 向量**：`testdata/golden/color_vectors.json` 由 `bash scripts/gen-golden-vectors.sh` 从唯一参考实现 `pf_color_ref.h`（与 GLSL 预览逐式一致）生成；C++ 宿主门禁 `test-gpu-parity.sh` 与 Rust 测试 `tests/golden_vectors.rs` 消费同一份文件，CI 用 `--check` 阻止向量过期
+- **spec 协议与单一清单**：`spec/spec_keys.json` 是 spec 键名的唯一真源，`python3 scripts/gen-spec-keys.py` 生成 `strspec.h` 的 `SpecKeys`/`kAll`、Kotlin `engine/SpecKeys.kt` 与 `docs/INTERFACES.md` §3 表；Kotlin 首行写 `specver=1`，native `Spec::parse` 拒绝未知/非法版本（转码返回 2）；`--check` 由 `check-contracts.sh` 调用
+- **解析器鲁棒性**：`cargo test` 自动运行 `crates/prf-dng-engine/tests/parser_robustness.rs`（确定性变异语料覆盖 grade/curve/.cube/LJpeg/mcraw JSON/mcraw type7·6/uncompressed/tiff_dng/dngzip inflate+open/McrawReader）；宿主 `test-host-cpp.sh` 在 ASan/UBSan 下对 spec、grade、.cube 与 Studio 扩展参数解析器喂随机/畸形输入
 - **设备端端到端冒烟**：`app/src/androidTest/java/com/proresforge/app/NativeTranscodeSmokeTest.kt`
   —— 用 1 秒样例 `smoke_1s.mp4` 在设备/模拟器上真实跑通 `nativeInfo` → `SpecBuilder.buildSpec` → `FFmpeg.nativeRun` → 输出 ISO BMFF/`nativeInfo` 复探 → 暂存文件清理；
   在 x86_64 模拟器上执行：`./gradlew :app:connectedDebugAndroidTest -PprfEmulatorX8664=true`
@@ -169,11 +171,14 @@ ProResForge/
 │  ├─ INTERFACES.md               # 跨模块接口契约(JNI/spec/数据类)
 │  └─ store-media/                # 应用界面截图
 ├─ sample-luts/                   # identity/teal-orange/golden-hour 示例 LUT
+├─ spec/spec_keys.json            # spec 键单一清单(键名/C++ 名/类型/说明/协议版本)
+├─ testdata/golden/               # 跨语言色彩 golden 向量(C++ 参考实现生成,Rust/C++ 共消费)
 ├─ scripts/
 │  ├─ build-ffmpeg-android.sh     # NDK 交叉编译 FFmpeg 6.1 + x264/x265/vpx
 │  ├─ build-rust-android.sh       # NDK 交叉编译 Rust 引擎 (libprf_dng_engine.a)
 │  ├─ check-contracts.sh          # 契约自检:JNI 数/源清单/runtime 库/spec 键 vs INTERFACES
 │  ├─ gen-golden-vectors.sh       # 生成/校验 testdata/golden/color_vectors.json(--check 门禁)
+│  ├─ gen-spec-keys.py            # 从 spec/spec_keys.json 生成 strspec.h/SpecKeys.kt/契约 §3 表
 │  ├─ gen_sample_luts.py          # 重新生成示例 LUT
 │  ├─ applelog-curve-check.sh     # Apple Log 曲线核对
 │  ├─ transcode_harness.cpp · probe_harness.cpp   # native 侧本地测试桩(已入库)
@@ -192,7 +197,7 @@ ProResForge/
       │  ├─ transcode_pipe.cpp · transcode_audio.cpp · transcode_raw.cpp # 视频管线 · 音频管线 · Rust RAW 辅助
       │  ├─ preview.cpp/.h        # JPEG 抽帧预览 + Studio 常驻 RGBA16F 解码会话
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
-      │  ├─ strspec.h             # spec k=v 解析 + 36 键清单(契约 §3)
+      │  ├─ strspec.h             # spec k=v 解析 + 37 键清单(生成自 spec/spec_keys.json)
       │  ├─ pf_filtergraph.h      # 视频/音频滤镜图与剪辑参数解析(header-only)
       │  ├─ pf_color_ref.h        # 色彩与 ColorGrade v1/v2 + Hable Tonemap/FilmFx 参考实现(与 Rust/GLSL 对齐)
       │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/Grade/ProRes C ABI

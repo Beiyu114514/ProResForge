@@ -78,6 +78,7 @@ class FFmpegBuildSpecTest {
     @Test
     fun h264MediumDefaults() {
         val s = parse(SpecBuilder.buildSpec(spec(), facts()))
+        assertEquals("1", s[SpecKeys.SPEC_VERSION]) // 协议版本首行
         assertEquals("h264_mediacodec", s["vcodec"])
         assertEquals("yuv420p", s["pixfmt"])
         assertEquals(0, s.geti("w"))          // ORIG → 0,0 = 源尺寸
@@ -306,5 +307,35 @@ class FFmpegBuildSpecTest {
         assertEquals(0, recommendedDngThreads(2)) // MODERATE
         assertEquals(1, recommendedDngThreads(3)) // SEVERE
         assertEquals(1, recommendedDngThreads(4)) // CRITICAL
+    }
+
+    @Test
+    fun emittedSpecKeysAreInGeneratedManifest() {
+        // 生成物自检:清单首键 specver、37 个键互不重复
+        assertEquals(37, SpecKeys.ALL.size)
+        assertEquals("specver", SpecKeys.ALL.first())
+        assertEquals(SpecKeys.ALL.size, SpecKeys.ALL.toSet().size)
+        assertEquals(1, SpecKeys.PROTOCOL_VERSION)
+
+        val zipFacts = facts(codec = "dng", container = "zip").copy(frames = 10)
+        val emitted = listOf(
+            SpecBuilder.buildSpec(spec(), facts()),
+            SpecBuilder.buildSpec(spec(format = OutFormat.H265, tenBit = true), facts()),
+            SpecBuilder.buildSpec(spec(format = OutFormat.VP9), facts()),
+            SpecBuilder.buildSpec(spec(format = OutFormat.PRORES), facts()),
+            SpecBuilder.buildSpec(
+                spec(format = OutFormat.H264, lutPath = "/data/cache/luts/x.cube", lutIntensity = 0.5f),
+                facts(),
+            ),
+            SpecBuilder.buildSpec(spec(format = OutFormat.H265), zipFacts),
+        )
+        for (text in emitted) {
+            val s = parse(text)
+            val keys = s.keys.toList()
+            assertEquals("spec 首行必须是协议版本", SpecKeys.SPEC_VERSION, keys.first())
+            assertEquals("1", s[SpecKeys.SPEC_VERSION])
+            val unknown = keys.filter { it !in SpecKeys.ALL }
+            assertTrue("spec 出现清单外的键: $unknown", unknown.isEmpty())
+        }
     }
 }

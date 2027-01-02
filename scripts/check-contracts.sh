@@ -28,6 +28,19 @@ for f in "$nativelib" "$cmake" "$iface" "$gradle" "$strspec" "$proguard"; do
 done
 
 # ---------------------------------------------------------------------------
+# 0) spec 键单一清单:strspec.h / SpecKeys.kt / INTERFACES §3 必须与 spec/spec_keys.json 一致
+# ---------------------------------------------------------------------------
+if [[ -f spec/spec_keys.json ]]; then
+    if python3 scripts/gen-spec-keys.py --check >/dev/null 2>&1; then
+        ok "spec 键生成物(strspec.h / SpecKeys.kt / INTERFACES §3)与 spec/spec_keys.json 一致"
+    else
+        bad "spec 键生成物过期: 运行 python3 scripts/gen-spec-keys.py"
+    fi
+else
+    bad "缺少 spec/spec_keys.json(spec 键单一清单)"
+fi
+
+# ---------------------------------------------------------------------------
 # 1) JNI 入口:native-lib.cpp 的定义数与 INTERFACES 列举数一致(历史上 4→5→6→10 漏过多次)
 # ---------------------------------------------------------------------------
 jni_names=$(grep -o 'Java_com_proresforge_app_engine_FFmpeg_[A-Za-z0-9_]*' "$nativelib" | sort -u)

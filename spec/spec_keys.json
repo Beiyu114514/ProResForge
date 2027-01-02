@@ -1,0 +1,227 @@
+{
+  "spec_version": 1,
+  "keys": [
+    {
+      "name": "specver",
+      "cpp": "kSpecVersion",
+      "type": "int",
+      "desc": "spec 协议版本,当前恒为 `1`;缺省视为 `1`(向后兼容),其他值或非法值整份 spec 拒绝(`Spec::parse` 返回 false,转码返回 2)"
+    },
+    {
+      "name": "vcodec",
+      "cpp": "kVideoCodec",
+      "type": "str",
+      "desc": "首选编码器名,见 §3.2 fallback 链"
+    },
+    {
+      "name": "pixfmt",
+      "cpp": "kPixFmt",
+      "type": "str",
+      "desc": "输出像素格式:`yuv420p` / `yuv420p10le` / `yuv422p10le`"
+    },
+    {
+      "name": "w",
+      "cpp": "kWidth",
+      "type": "int",
+      "desc": "输出宽度,0 = 保持源宽高(仍按 rotate/显示矩阵修正方向)"
+    },
+    {
+      "name": "h",
+      "cpp": "kHeight",
+      "type": "int",
+      "desc": "输出高度,0 = 保持源宽高(同上)"
+    },
+    {
+      "name": "fpsnum",
+      "cpp": "kFpsNum",
+      "type": "int",
+      "desc": "输出帧率分子;与 `fpsden` 同为 0 表示源帧率,否则用 `fps` filter 固定"
+    },
+    {
+      "name": "fpsden",
+      "cpp": "kFpsDen",
+      "type": "int",
+      "desc": "输出帧率分母"
+    },
+    {
+      "name": "rc",
+      "cpp": "kRateControl",
+      "type": "str",
+      "desc": "`crf`(质量优先) / `bitrate`(目标码率) / `q`(VP9 CQ)"
+    },
+    {
+      "name": "crf",
+      "cpp": "kCrf",
+      "type": "int",
+      "desc": "rc=crf 时使用"
+    },
+    {
+      "name": "bitrate",
+      "cpp": "kBitrate",
+      "type": "long",
+      "desc": "rc=bitrate 时(bps)"
+    },
+    {
+      "name": "gop",
+      "cpp": "kGopSeconds",
+      "type": "int",
+      "desc": "关键帧间隔秒,0 = 编码器默认(换算成帧数给编码器)"
+    },
+    {
+      "name": "profile",
+      "cpp": "kProfile",
+      "type": "str",
+      "desc": "可空,如 `high` `main` `main10`"
+    },
+    {
+      "name": "lut",
+      "cpp": "kLut",
+      "type": "str",
+      "desc": "LUT 绝对路径(cacheDir),空 = 不应用 LUT"
+    },
+    {
+      "name": "lutint",
+      "cpp": "kLutIntensity",
+      "type": "double",
+      "desc": "0.0~1.0,<1 时用 split+blend 与原帧混合;仅在 `lut` 行存在时写(无 LUT 时 `lut`/`lutint` 两行都省略,B11)"
+    },
+    {
+      "name": "scale",
+      "cpp": "kScaleFlags",
+      "type": "str",
+      "desc": "`lanczos`(默认) / `bicubic` / `fast_bilinear`"
+    },
+    {
+      "name": "rotate",
+      "cpp": "kRotate",
+      "type": "str",
+      "desc": "`auto`(按显示矩阵,ProRes 常见) / `0` / `90` / `180` / `270`"
+    },
+    {
+      "name": "cspace",
+      "cpp": "kColorSpace",
+      "type": "str",
+      "desc": "可空输出色彩空间标签(如 `bt709`,记入流 metadata,不转换)"
+    },
+    {
+      "name": "cprim",
+      "cpp": "kColorPrimaries",
+      "type": "str",
+      "desc": "可空输出色彩原色标签(记入流 metadata,不转换)"
+    },
+    {
+      "name": "ctrc",
+      "cpp": "kColorTrc",
+      "type": "str",
+      "desc": "可空输出传递特性标签(记入流 metadata,不转换)"
+    },
+    {
+      "name": "audio",
+      "cpp": "kAudio",
+      "type": "str",
+      "desc": "`copy`(容器兼容则直接拷贝,必要时 bsf;MP4/MOV 不兼容时降级 AAC;WebM 不兼容且非 Opus/Vorbis 时显式失败) / `aac`(重采样 48k stereo,仅 MP4/MOV) / `drop`"
+    },
+    {
+      "name": "faststart",
+      "cpp": "kFastStart",
+      "type": "int",
+      "desc": "0/1,MP4/MOV 结束时二次扫描把 moov 前置"
+    },
+    {
+      "name": "title",
+      "cpp": "kTitle",
+      "type": "str",
+      "desc": "可空元数据"
+    },
+    {
+      "name": "src",
+      "cpp": "kSource",
+      "type": "str",
+      "desc": "`dngzip` / `mcraw` / `mcraw_noshade`(默认空=普通容器输入)。MotionCam RAW 序列源,由内置 Rust 条带融合引擎解码(见 §10/§12)"
+    },
+    {
+      "name": "dngq",
+      "cpp": "kDngQuality",
+      "type": "int",
+      "desc": "RAW 序列源有效: Rust 解马赛克画质档 `0`(快速,2×2 半尺寸) / `1`(均衡,5×5 Malvar-He-Cutler 全尺寸) / `2`(精细,5×5 方向自适应 Hamilton-Adams + 色差插值全尺寸)。默认 1"
+    },
+    {
+      "name": "dngcolor",
+      "cpp": "kDngColor",
+      "type": "str",
+      "desc": "RAW 序列源有效: `camera`(相机/机身 WB,默认) / `auto`(灰世界自动 WB) / `d65`(固定日光,增益全 1)"
+    },
+    {
+      "name": "dngmap",
+      "cpp": "kDngMap",
+      "type": "str",
+      "desc": "RAW 序列源有效: `none`(线性,sRGB 输出,默认) / `applelog`(Rec.2020 线性 + Apple Log OETF)"
+    },
+    {
+      "name": "dngthreads",
+      "cpp": "kDngThreads",
+      "type": "int",
+      "desc": "RAW 序列源有效: 并行解码线程数,`0`(默认)= 按内存与核数自动推算,见 §10.7/§12"
+    },
+    {
+      "name": "dngdepth",
+      "cpp": "kDngDepth",
+      "type": "int",
+      "desc": "RAW 序列源有效: 预取深度(已解码帧在队列里排队的上限),`0`(默认)= 2"
+    },
+    {
+      "name": "trim",
+      "cpp": "kTrim",
+      "type": "str",
+      "desc": "Studio 裁剪区间:`startUs,endUs`(`endUs=0` 表示到片尾;RAW 直接切片帧区间)"
+    },
+    {
+      "name": "crop",
+      "cpp": "kCrop",
+      "type": "str",
+      "desc": "Studio 构图裁切:`x,y,w,h`(归一化 `0..1`,旋转后显示坐标系,导出自动偶数对齐)"
+    },
+    {
+      "name": "xform",
+      "cpp": "kTransform",
+      "type": "str",
+      "desc": "Studio 几何变换:`extraRotateDeg,flipH,flipV,straightenDeg`(旋转 0/90/180/270,拉直 -45..+45)"
+    },
+    {
+      "name": "speed",
+      "cpp": "kSpeed",
+      "type": "str",
+      "desc": "Studio 变速:`factor,retime|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率)"
+    },
+    {
+      "name": "grade",
+      "cpp": "kGrade",
+      "type": "str",
+      "desc": "Studio 调色配方:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib` 或向后兼容 `v2,<11项>,lift(4),gamma(4),gain(4)[;L=x:y,...][;R=...][;G=...][;B=...]`(三向色轮与单调三次 Hermite 曲线;RAW 线性前置 EV/WB,其余烘焙入复合 65³ LUT)"
+    },
+    {
+      "name": "again",
+      "cpp": "kAudioGain",
+      "type": "str",
+      "desc": "Studio 音频微调:`gainDb,fadeInMs,fadeOutMs`(`-24..+12 dB`,启用时自动由 copy 切至 AAC)"
+    },
+    {
+      "name": "tonemap",
+      "cpp": "kTonemap",
+      "type": "str",
+      "desc": "HDR→SDR Hable 色调映射:`hable`(仅对 PQ/HLG 源生效,输出标记为 BT.709 SDR)"
+    },
+    {
+      "name": "fx",
+      "cpp": "kFx",
+      "type": "str",
+      "desc": "FilmFx 质感后处理:`vignette,grain,sharpen`(`vignette ∈ [-1,1]`,`grain/sharpen ∈ [0,1]`)"
+    },
+    {
+      "name": "amap",
+      "cpp": "kAudioMap",
+      "type": "str",
+      "desc": "多音轨映射:逗号分隔的输入音轨流索引(如 `1,2`,最多 16 轨);缺省保留最佳单轨"
+    }
+  ]
+}

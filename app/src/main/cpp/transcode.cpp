@@ -338,7 +338,9 @@ int run_transcode(const TranscodeParams &params)
 
     // ---------------- spec ----------------
     proresforge::Spec spec;
-    spec.parse(params.spec_text);
+    // 协议版本校验(specver,见 strspec.h):失败时不在此处 goto(会跨过后续局部变量
+    // 初始化),记录 spec_ok 后在启动前的统一检查点以 result=2 拒绝。
+    const bool spec_ok = spec.parse(params.spec_text);
 
     std::string vcodec = spec.get(SpecKeys::kVideoCodec);
     if (vcodec.empty()) vcodec = "h264";
@@ -401,6 +403,12 @@ int run_transcode(const TranscodeParams &params)
     }
 
     vp.rep.p = &params;
+    if (!spec_ok) {
+        av_log(nullptr, AV_LOG_ERROR,
+               "transcode: spec parse failed (unsupported specver or malformed spec)\n");
+        result = 2; // 参数 / 协议版本不支持(与输出格式/编码器不支持同码)
+        goto done;
+    }
     // nativeCancel 可以在 JNI 参数准备完成、真正打开输入之前到达。此时直接
     // 返回取消码,避免启动窗口继续创建输出头或消费首帧。
     if (is_cancelled()) {
