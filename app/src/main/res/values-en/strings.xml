@@ -418,5 +418,11 @@
     <string name="studio_mask_audio">Audio</string>
     <string name="studio_mask_speed">Speed</string>
     <string name="studio_mask_trim">Trim</string>
+    <string name="studio_tonemap_hable_title">HDR → SDR (Hable Tonemap)</string>
+    <string name="studio_tonemap_hable_desc">Maps PQ / HLG BT.2020 to Rec.709 SDR (203 nits ref white)</string>
+    <string name="studio_fx_section">Film Texture</string>
+    <string name="studio_fx_vignette">Vignette</string>
+    <string name="studio_fx_grain">Film Grain</string>
+    <string name="studio_fx_sharpen">Sharpen</string>
 
 </resources>

@@ -272,4 +272,30 @@ class EditModelSpecTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun tonemapAndFilmFxEmitSpecKeysAndSanitizeBounds() {
+        val edit = ClipEdit(
+            tonemapHable = true,
+            fxVignette = -0.5f,
+            fxGrain = 0.25f,
+            fxSharpen = 0.4f,
+        )
+        assertFalse(edit.isIdentity)
+        assertEquals("hable", edit.tonemapSpecValue())
+        assertEquals("-0.500,0.250,0.400", edit.fxSpecValue())
+
+        val specText = SpecBuilder.build(
+            baseSpec(EditRecipe(clip = edit)),
+            baseFacts(isMcraw = false),
+            dngThreadsOverride = 0,
+        )
+        assertTrue(specText.contains("tonemap=hable\n"))
+        assertTrue(specText.contains("fx=-0.500,0.250,0.400\n"))
+
+        val dirty = ClipEdit(fxVignette = -5f, fxGrain = 9f, fxSharpen = Float.NaN).sanitized()
+        assertEquals(-1f, dirty.fxVignette, 1e-4f)
+        assertEquals(1f, dirty.fxGrain, 1e-4f)
+        assertEquals(0f, dirty.fxSharpen, 1e-4f)
+    }
 }

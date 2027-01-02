@@ -680,6 +680,131 @@ inline Rgb3f ref_eval_full_grade_pixel(Rgb3f rgb, const PrimaryGradeRef &gr,
     return {std::clamp(rgb.r, 0.0f, 1.0f), std::clamp(rgb.g, 0.0f, 1.0f), std::clamp(rgb.b, 0.0f, 1.0f)};
 }
 
+// ---------------------------------------------------------------------------
+// HDR → SDR Hable (Uncharted 2) Filmic Tonemap（与 StudioGlRenderer.kt GLSL 逐式一致）
+// ---------------------------------------------------------------------------
+enum class HdrTransferRef {
+    kNone = 0,
+    kPqSmpte2084 = 1,
+    kHlgAribB67 = 2,
+};
+
+inline float ref_pq_eotf_nits(float v) {
+    constexpr float m1 = 2610.0f / 16384.0f;
+    constexpr float m2 = (2523.0f / 4096.0f) * 128.0f;
+    constexpr float c1 = 3424.0f / 4096.0f;
+    constexpr float c2 = (2413.0f / 4096.0f) * 32.0f;
+    constexpr float c3 = (2392.0f / 4096.0f) * 32.0f;
+    const float vp = std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / m2);
+    const float num = std::max(vp - c1, 0.0f);
+    const float den = std::max(c2 - c3 * vp, 1e-6f);
+    return 10000.0f * std::pow(num / den, 1.0f / m1);
+}
+
+inline float ref_hlg_inv_oetf(float e) {
+    constexpr float a = 0.17883277f;
+    constexpr float b = 0.28466892f;
+    constexpr float c = 0.55991073f;
+    const float x = std::clamp(e, 0.0f, 1.0f);
+    if (x <= 0.5f) return (x * x) / 3.0f;
+    return (std::exp((x - c) / a) + b) / 12.0f;
+}
+
+inline float ref_hable_partial(float x) {
+    constexpr float A = 0.15f;
+    constexpr float B = 0.50f;
+    constexpr float C = 0.10f;
+    constexpr float D = 0.20f;
+    constexpr float E = 0.02f;
+    constexpr float F = 0.30f;
+    if (x <= 0.0f) return 0.0f;
+    constexpr float kBase = (D * E) / (D * F);
+    return std::max(0.0f, ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - kBase);
+}
+
+/**
+ * 将 PQ / HLG BT.2020 非线性信号映射为 Rec.709 SDR [0..1]（参考白 203 nits，峰值 1000 nits）。
+ */
+inline Rgb3f ref_tonemap_hable_rgb(Rgb3f src, HdrTransferRef trc) {
+    if (trc == HdrTransferRef::kNone) {
+        return {std::clamp(src.r, 0.0f, 1.0f), std::clamp(src.g, 0.0f, 1.0f), std::clamp(src.b, 0.0f, 1.0f)};
+    }
+    constexpr float kRefWhiteNits = 203.0f;
+    constexpr float kPeakRatio = 1000.0f / kRefWhiteNits; // ~4.9261
+    Rgb3f lin;
+    if (trc == HdrTransferRef::kPqSmpte2084) {
+        lin = {
+            ref_pq_eotf_nits(src.r) / kRefWhiteNits,
+            ref_pq_eotf_nits(src.g) / kRefWhiteNits,
+            ref_pq_eotf_nits(src.b) / kRefWhiteNits,
+        };
+    } else {
+        lin = {
+            ref_hlg_inv_oetf(src.r) * kPeakRatio,
+            ref_hlg_inv_oetf(src.g) * kPeakRatio,
+            ref_hlg_inv_oetf(src.b) * kPeakRatio,
+        };
+    }
+    // BT.2020 → BT.709 线性色域矩阵
+    float r709 = std::max(0.0f, 1.6605f * lin.r - 0.5876f * lin.g - 0.0728f * lin.b);
+    float g709 = std::max(0.0f, -0.1246f * lin.r + 1.1329f * lin.g - 0.0083f * lin.b);
+    float b709 = std::max(0.0f, -0.0182f * lin.r - 0.1006f * lin.g + 1.1187f * lin.b);
+
+    const float white_scale = 1.0f / ref_hable_partial(kPeakRatio);
+    float mr = std::clamp(ref_hable_partial(r709) * white_scale, 0.0f, 1.0f);
+    float mg = std::clamp(ref_hable_partial(g709) * white_scale, 0.0f, 1.0f);
+    float mb = std::clamp(ref_hable_partial(b709) * white_scale, 0.0f, 1.0f);
+
+    // 轻度高光去饱和，避免亮部霓虹色偏
+    const float y = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+    const float desat = std::clamp((y - 0.72f) / 0.28f, 0.0f, 1.0f) * 0.35f;
+    mr = mr + (y - mr) * desat;
+    mg = mg + (y - mg) * desat;
+    mb = mb + (y - mb) * desat;
+
+    constexpr float inv_gamma = 1.0f / 2.2f;
+    return {
+        std::pow(std::clamp(mr, 0.0f, 1.0f), inv_gamma),
+        std::pow(std::clamp(mg, 0.0f, 1.0f), inv_gamma),
+        std::pow(std::clamp(mb, 0.0f, 1.0f), inv_gamma),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// FilmFx（暗角 / 胶片颗粒 / 轻度 3x3 锐化）纯 C++ 参考实现（与 GLSL 同式）
+// ---------------------------------------------------------------------------
+inline float ref_vignette_gain(float u, float v, float amount) {
+    const float a = std::clamp(amount, -1.0f, 1.0f);
+    if (std::fabs(a) <= 1e-4f) return 1.0f;
+    const float dx = (u - 0.5f) * 2.0f;
+    const float dy = (v - 0.5f) * 2.0f;
+    const float r2 = std::min(dx * dx + dy * dy, 2.0f);
+    return std::clamp(1.0f + a * 0.45f * (r2 * 0.5f), 0.15f, 1.85f);
+}
+
+inline float ref_grain_hash(uint32_t x, uint32_t y, uint32_t frame_idx) {
+    uint32_t h = x * 374761393u + y * 668265263u + frame_idx * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return (static_cast<float>(h & 0x00FFFFFFu) / 8388607.5f) - 1.0f; // [-1, +1]
+}
+
+inline float ref_grain_delta(uint32_t x, uint32_t y, uint32_t frame_idx, float luma, float amount) {
+    const float a = std::clamp(amount, 0.0f, 1.0f);
+    if (a <= 1e-4f) return 0.0f;
+    const float y0 = std::clamp(luma, 0.0f, 1.0f);
+    const float mid_w = 4.0f * y0 * (1.0f - y0);
+    return ref_grain_hash(x, y, frame_idx) * (a * 0.085f) * (0.35f + 0.65f * mid_w);
+}
+
+inline float ref_sharpen_luma(float center, float left, float right, float up, float down, float amount) {
+    const float a = std::clamp(amount, 0.0f, 1.0f);
+    if (a <= 1e-4f) return center;
+    const float blur = (left + right + up + down) * 0.25f;
+    const float detail = std::clamp(center - blur, -0.18f, 0.18f);
+    return std::clamp(center + detail * (a * 1.4f), 0.0f, 1.0f);
+}
+
 } // namespace proresforge
 
 #endif // PRORESFORGE_PF_COLOR_REF_H

@@ -42,6 +42,7 @@ data class StudioRenderParams(
     val zebraThreshold: Float = 0.96f,
     val falseColorEnabled: Boolean = false,
     val scopeMode: ScopeMode = ScopeMode.OFF,
+    val hdrTransferCode: Int = 0, // 0=SDR, 1=PQ(smpte2084), 2=HLG(arib-std-b67)
 )
 
 /**
@@ -599,6 +600,27 @@ class StudioGlRenderer(
             GLES30.glGetUniformLocation(prog, "uFalseColor"),
             if (!forScope && p.falseColorEnabled) 1 else 0,
         )
+        GLES30.glUniform1i(
+            GLES30.glGetUniformLocation(prog, "uTonemapTrc"),
+            if (!activeIsRawLinear && p.clip.tonemapHable) p.hdrTransferCode else 0,
+        )
+        GLES30.glUniform3f(
+            GLES30.glGetUniformLocation(prog, "uFx"),
+            p.clip.fxVignette.coerceIn(-1f, 1f),
+            p.clip.fxGrain.coerceIn(0f, 1f),
+            p.clip.fxSharpen.coerceIn(0f, 1f),
+        )
+        GLES30.glUniform1f(
+            GLES30.glGetUniformLocation(prog, "uFrameSeed"),
+            (System.nanoTime() and 0xFFFFL).toFloat(),
+        )
+        val stepW = (if (activeIsOes) sourceW else texRgbaW).coerceAtLeast(1)
+        val stepH = (if (activeIsOes) sourceH else texRgbaH).coerceAtLeast(1)
+        GLES30.glUniform2f(
+            GLES30.glGetUniformLocation(prog, "uTexelStep"),
+            1f / stepW.toFloat(),
+            1f / stepH.toFloat(),
+        )
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
         val aPos = GLES30.glGetAttribLocation(prog, "aPos")
@@ -812,6 +834,54 @@ uniform int uSplitMode;   // 0=graded, 1=A/B split, 2=full bypass (original)
 uniform float uSplitX;
 uniform float uZebraThresh;
 uniform int uFalseColor;
+uniform int uTonemapTrc;  // 0=off, 1=PQ(smpte2084), 2=HLG(arib-std-b67)
+uniform vec3 uFx;         // (vignette, grain, sharpen)
+uniform float uFrameSeed;
+uniform vec2 uTexelStep;
+
+float pqEotfNits(float v) {
+    float vp = pow(clamp(v, 0.0, 1.0), 1.0 / ((2523.0 / 4096.0) * 128.0));
+    float num = max(vp - (3424.0 / 4096.0), 0.0);
+    float den = max((2413.0 / 4096.0) * 32.0 - (2392.0 / 4096.0) * 32.0 * vp, 1e-6);
+    return 10000.0 * pow(num / den, 1.0 / (2610.0 / 16384.0));
+}
+
+float hlgInvOetf(float e) {
+    float x = clamp(e, 0.0, 1.0);
+    if (x <= 0.5) return (x * x) / 3.0;
+    return (exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+
+vec3 hablePartial(vec3 x) {
+    vec3 k = max(x, vec3(0.0));
+    return max(vec3(0.0), ((k * (0.15 * k + 0.05) + 0.004) / (k * (0.15 * k + 0.50) + 0.06)) - (0.004 / 0.06));
+}
+
+vec3 applyHableTonemap(vec3 src, int trc) {
+    if (trc == 0) return clamp(src, 0.0, 1.0);
+    const float kRefWhite = 203.0;
+    const float kPeak = 1000.0 / 203.0;
+    vec3 lin = (trc == 1)
+        ? vec3(pqEotfNits(src.r), pqEotfNits(src.g), pqEotfNits(src.b)) / kRefWhite
+        : vec3(hlgInvOetf(src.r), hlgInvOetf(src.g), hlgInvOetf(src.b)) * kPeak;
+    vec3 c709 = max(vec3(
+         1.6605 * lin.r - 0.5876 * lin.g - 0.0728 * lin.b,
+        -0.1246 * lin.r + 1.1329 * lin.g - 0.0083 * lin.b,
+        -0.0182 * lin.r - 0.1006 * lin.g + 1.1187 * lin.b
+    ), vec3(0.0));
+    float wScale = 1.0 / hablePartial(vec3(kPeak)).r;
+    vec3 m = clamp(hablePartial(c709) * wScale, 0.0, 1.0);
+    float y = dot(m, vec3(0.2126, 0.7152, 0.0722));
+    float desat = clamp((y - 0.72) / 0.28, 0.0, 1.0) * 0.35;
+    m = mix(m, vec3(y), desat);
+    return pow(clamp(m, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+float fxGrainHash(vec2 p, float seed) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031 + seed * 0.017);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z) * 2.0 - 1.0;
+}
 
 vec2 transformUv(vec2 uv) {
     // 1. Crop window
@@ -970,7 +1040,7 @@ vec3 evalLutTetrahedral(vec3 rgb) {
     return c000 + w1 * (c1 - c000) + w2 * (c2 - c1) + w3 * (c111 - c2);
 }
 
-vec4 shadePixel(vec3 srcRgb) {
+vec4 shadePixel(vec3 srcRgb, float sharpenDelta) {
     bool showOriginal = (uSplitMode == 2) || (uSplitMode == 1 && vUv.x < uSplitX);
     vec3 rgb;
     if (showOriginal) {
@@ -988,7 +1058,7 @@ vec4 shadePixel(vec3 srcRgb) {
             rgb = clamp(rgb, 0.0, 1.0);
             if (uApplyAppleLog != 0) rgb = appleLogRgb(rgb);
         } else {
-            rgb = clamp(srcRgb, 0.0, 1.0);
+            rgb = (uTonemapTrc != 0) ? applyHableTonemap(srcRgb, uTonemapTrc) : clamp(srcRgb, 0.0, 1.0);
             if (uHasLinearPre != 0) {
                 vec3 lin = pow(rgb, vec3(2.2)) * uLinearPre;
                 rgb = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
@@ -998,6 +1068,22 @@ vec4 shadePixel(vec3 srcRgb) {
         if (uLutSize > 1 && uLutInt > 0.0) {
             vec3 graded = evalLutTetrahedral(rgb);
             rgb = clamp(mix(rgb, graded, uLutInt), 0.0, 1.0);
+        }
+        // FilmFx: sharpen, radial vignette, midtone-weighted organic film grain
+        if (uFx.z > 0.0001) {
+            rgb = clamp(rgb + vec3(sharpenDelta * (uFx.z * 1.4)), 0.0, 1.0);
+        }
+        if (abs(uFx.x) > 0.0001) {
+            vec2 d = (vUv - 0.5) * 2.0;
+            float r2 = min(dot(d, d), 2.0);
+            float vig = clamp(1.0 + uFx.x * 0.45 * (r2 * 0.5), 0.15, 1.85);
+            rgb = clamp(rgb * vig, 0.0, 1.0);
+        }
+        if (uFx.y > 0.0001) {
+            float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float midW = 4.0 * y * (1.0 - y);
+            float g = fxGrainHash(gl_FragCoord.xy, uFrameSeed) * (uFx.y * 0.085) * (0.35 + 0.65 * midW);
+            rgb = clamp(rgb + vec3(g), 0.0, 1.0);
         }
     }
     // ARRI/SmallHD-style Rec.709 IRE False Color exposure map (display pass only)
@@ -1043,7 +1129,18 @@ void main() {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    fragColor = shadePixel(texture(uTex, uv).rgb);
+    vec3 c = texture(uTex, uv).rgb;
+    float sDelta = 0.0;
+    if (uFx.z > 0.0001) {
+        vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+        float cl = dot(clamp(c, 0.0, 1.0), lw);
+        float l0 = dot(clamp(texture(uTex, uv + vec2(-uTexelStep.x, 0.0)).rgb, 0.0, 1.0), lw);
+        float l1 = dot(clamp(texture(uTex, uv + vec2( uTexelStep.x, 0.0)).rgb, 0.0, 1.0), lw);
+        float l2 = dot(clamp(texture(uTex, uv + vec2(0.0, -uTexelStep.y)).rgb, 0.0, 1.0), lw);
+        float l3 = dot(clamp(texture(uTex, uv + vec2(0.0,  uTexelStep.y)).rgb, 0.0, 1.0), lw);
+        sDelta = clamp(cl - (l0 + l1 + l2 + l3) * 0.25, -0.18, 0.18);
+    }
+    fragColor = shadePixel(c, sDelta);
 }
 """
 
@@ -1061,7 +1158,20 @@ void main() {
     }
     // SurfaceTexture uses bottom-left origin; flip Y before OES matrix
     vec2 st = (uOesMatrix * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy;
-    fragColor = shadePixel(texture(uTex, st).rgb);
+    vec3 c = texture(uTex, st).rgb;
+    float sDelta = 0.0;
+    if (uFx.z > 0.0001) {
+        vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+        vec2 dx = (uOesMatrix * vec4(uTexelStep.x, 0.0, 0.0, 0.0)).xy;
+        vec2 dy = (uOesMatrix * vec4(0.0, -uTexelStep.y, 0.0, 0.0)).xy;
+        float cl = dot(clamp(c, 0.0, 1.0), lw);
+        float l0 = dot(clamp(texture(uTex, st - dx).rgb, 0.0, 1.0), lw);
+        float l1 = dot(clamp(texture(uTex, st + dx).rgb, 0.0, 1.0), lw);
+        float l2 = dot(clamp(texture(uTex, st - dy).rgb, 0.0, 1.0), lw);
+        float l3 = dot(clamp(texture(uTex, st + dy).rgb, 0.0, 1.0), lw);
+        sDelta = clamp(cl - (l0 + l1 + l2 + l3) * 0.25, -0.18, 0.18);
+    }
+    fragColor = shadePixel(c, sDelta);
 }
 """
     }

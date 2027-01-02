@@ -2176,6 +2176,51 @@ private fun ColorPanel(
         onDragFinish = studioVm::commitSliderDrag,
         onReset = { studioVm.commitGrade { it.copy(vibrance = 0f) } },
     )
+    if (state.facts?.isHdr == true && !state.isRawSource) {
+        HorizontalDivider(thickness = 1.dp, color = DarkroomTheme.colors.hairline)
+        StudioSwitchRow(
+            title = stringResource(R.string.studio_tonemap_hable_title),
+            subtitle = stringResource(R.string.studio_tonemap_hable_desc),
+            checked = state.recipe.clip.tonemapHable,
+            onCheckedChange = { enabled -> studioVm.commitClip { it.copy(tonemapHable = enabled) } },
+        )
+    }
+    HorizontalDivider(thickness = 1.dp, color = DarkroomTheme.colors.hairline)
+    StudioSectionLabel(stringResource(R.string.studio_fx_section))
+    val clip = state.recipe.clip
+    StudioGradeSlider(
+        label = stringResource(R.string.studio_fx_vignette),
+        value = clip.fxVignette,
+        defaultValue = 0f,
+        valueRange = -1f..1f,
+        valueText = String.format(Locale.US, "%+.0f%%", clip.fxVignette * 100f),
+        onDragStart = studioVm::beginSliderDrag,
+        onValueChange = { v -> studioVm.previewClip { it.copy(fxVignette = v) } },
+        onDragFinish = studioVm::commitSliderDrag,
+        onReset = { studioVm.commitClip { it.copy(fxVignette = 0f) } },
+    )
+    StudioGradeSlider(
+        label = stringResource(R.string.studio_fx_grain),
+        value = clip.fxGrain,
+        defaultValue = 0f,
+        valueRange = 0f..1f,
+        valueText = String.format(Locale.US, "%.0f%%", clip.fxGrain * 100f),
+        onDragStart = studioVm::beginSliderDrag,
+        onValueChange = { v -> studioVm.previewClip { it.copy(fxGrain = v) } },
+        onDragFinish = studioVm::commitSliderDrag,
+        onReset = { studioVm.commitClip { it.copy(fxGrain = 0f) } },
+    )
+    StudioGradeSlider(
+        label = stringResource(R.string.studio_fx_sharpen),
+        value = clip.fxSharpen,
+        defaultValue = 0f,
+        valueRange = 0f..1f,
+        valueText = String.format(Locale.US, "%.0f%%", clip.fxSharpen * 100f),
+        onDragStart = studioVm::beginSliderDrag,
+        onValueChange = { v -> studioVm.previewClip { it.copy(fxSharpen = v) } },
+        onDragFinish = studioVm::commitSliderDrag,
+        onReset = { studioVm.commitClip { it.copy(fxSharpen = 0f) } },
+    )
 }
 
 // =========================================================================

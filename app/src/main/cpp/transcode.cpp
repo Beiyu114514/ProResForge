@@ -25,6 +25,7 @@
 #include "dngframeq.h"
 #include "pf_tuning.h"
 #include "pf_filtergraph.h"
+#include "pf_color_ref.h"
 #include "pf_encpump.h"
 #include "gpu_caps.h"
 #include "gpu_pipeline.h"
@@ -1174,6 +1175,9 @@ struct Pipe {
     int64_t trim_start_us = 0;
     int64_t trim_end_us = 0;
     bool trim_done = false;
+    bool tonemap_active = false;
+    HdrTransferRef src_hdr_trc = HdrTransferRef::kNone;
+    PfFx fx;
     AVRational src_vtb{1, 25};
     Reporter rep;
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
@@ -1187,6 +1191,223 @@ struct Pipe {
     uint8_t rs_prores_cspace = 2;
 #endif
 };
+
+// ---------------------------------------------------------------------------
+// HDR -> SDR Hable Tonemap 与 FilmFx（暗角 / 胶片颗粒 / 轻度 3x3 锐化）YUV 平面实现
+// 支持 YUV420P / YUVJ420P / YUV422P / NV12 / YUV420P10LE / YUV422P10LE
+// ---------------------------------------------------------------------------
+static void pf_apply_tonemap_hable_frame(AVFrame *f, HdrTransferRef trc)
+{
+    if (!f || trc == HdrTransferRef::kNone || f->width <= 0 || f->height <= 0) return;
+    const int w = f->width;
+    const int h = f->height;
+    const int fmt = f->format;
+    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_422 = (fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_nv12 = (fmt == AV_PIX_FMT_NV12);
+    const bool is_8bit_planar = (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV422P);
+    if (!is_10bit && !is_nv12 && !is_8bit_planar) return;
+
+    const bool full = (f->color_range == AVCOL_RANGE_JPEG || fmt == AV_PIX_FMT_YUVJ420P);
+    const float max_v = is_10bit ? 1023.0f : 255.0f;
+    const float y_off = full ? 0.0f : (is_10bit ? 64.0f : 16.0f);
+    const float y_rng = full ? max_v : (is_10bit ? 876.0f : 219.0f);
+    const float c_mid = is_10bit ? 512.0f : 128.0f;
+    const float c_rng = full ? max_v : (is_10bit ? 896.0f : 224.0f);
+    const int sy = is_422 ? 1 : 2;
+    const int cw = (w + 1) / 2;
+    const int ch = is_422 ? h : (h + 1) / 2;
+
+    auto read_y = [&](int x, int y) -> float {
+        if (is_10bit) {
+            const uint16_t *row = reinterpret_cast<const uint16_t *>(f->data[0] + (size_t)y * (size_t)f->linesize[0]);
+            return std::clamp(((float)row[x] - y_off) / y_rng, 0.0f, 1.0f);
+        }
+        return std::clamp(((float)f->data[0][(size_t)y * (size_t)f->linesize[0] + x] - y_off) / y_rng, 0.0f, 1.0f);
+    };
+    auto write_y = [&](int x, int y, float v) {
+        const float raw = std::clamp(v * y_rng + y_off, 0.0f, max_v);
+        if (is_10bit) {
+            uint16_t *row = reinterpret_cast<uint16_t *>(f->data[0] + (size_t)y * (size_t)f->linesize[0]);
+            row[x] = (uint16_t)std::lround(raw);
+        } else {
+            f->data[0][(size_t)y * (size_t)f->linesize[0] + x] = (uint8_t)std::lround(raw);
+        }
+    };
+    auto read_uv = [&](int cx, int cy, float &u, float &v) {
+        if (is_10bit) {
+            const uint16_t *ur = reinterpret_cast<const uint16_t *>(f->data[1] + (size_t)cy * (size_t)f->linesize[1]);
+            const uint16_t *vr = reinterpret_cast<const uint16_t *>(f->data[2] + (size_t)cy * (size_t)f->linesize[2]);
+            u = ((float)ur[cx] - c_mid) / c_rng;
+            v = ((float)vr[cx] - c_mid) / c_rng;
+        } else if (is_nv12) {
+            const uint8_t *uvr = f->data[1] + (size_t)cy * (size_t)f->linesize[1];
+            u = ((float)uvr[cx * 2] - c_mid) / c_rng;
+            v = ((float)uvr[cx * 2 + 1] - c_mid) / c_rng;
+        } else {
+            u = ((float)f->data[1][(size_t)cy * (size_t)f->linesize[1] + cx] - c_mid) / c_rng;
+            v = ((float)f->data[2][(size_t)cy * (size_t)f->linesize[2] + cx] - c_mid) / c_rng;
+        }
+    };
+    auto write_uv = [&](int cx, int cy, float u, float v) {
+        const float ur = std::clamp(u * c_rng + c_mid, 0.0f, max_v);
+        const float vr = std::clamp(v * c_rng + c_mid, 0.0f, max_v);
+        if (is_10bit) {
+            uint16_t *up = reinterpret_cast<uint16_t *>(f->data[1] + (size_t)cy * (size_t)f->linesize[1]);
+            uint16_t *vp = reinterpret_cast<uint16_t *>(f->data[2] + (size_t)cy * (size_t)f->linesize[2]);
+            up[cx] = (uint16_t)std::lround(ur);
+            vp[cx] = (uint16_t)std::lround(vr);
+        } else if (is_nv12) {
+            uint8_t *uvp = f->data[1] + (size_t)cy * (size_t)f->linesize[1];
+            uvp[cx * 2] = (uint8_t)std::lround(ur);
+            uvp[cx * 2 + 1] = (uint8_t)std::lround(vr);
+        } else {
+            f->data[1][(size_t)cy * (size_t)f->linesize[1] + cx] = (uint8_t)std::lround(ur);
+            f->data[2][(size_t)cy * (size_t)f->linesize[2] + cx] = (uint8_t)std::lround(vr);
+        }
+    };
+
+    // BT.2020nc -> RGB -> Hable -> BT.709
+    for (int cy = 0; cy < ch; ++cy) {
+        for (int cx = 0; cx < cw; ++cx) {
+            float u = 0.0f, v = 0.0f;
+            read_uv(cx, cy, u, v);
+            float u_acc = 0.0f, v_acc = 0.0f;
+            int cnt = 0;
+            const int y0 = cy * sy;
+            const int x0 = cx * 2;
+            for (int dy = 0; dy < sy && (y0 + dy) < h; ++dy) {
+                for (int dx = 0; dx < 2 && (x0 + dx) < w; ++dx) {
+                    const float yv = read_y(x0 + dx, y0 + dy);
+                    // BT.2020nc (Kr=0.2627, Kb=0.0593) -> R'G'B'
+                    const float r2020 = yv + 1.4746f * v;
+                    const float b2020 = yv + 1.8814f * u;
+                    const float g2020 = yv - 0.16455f * u - 0.57135f * v;
+                    const Rgb3f sdr = ref_tonemap_hable_rgb({r2020, g2020, b2020}, trc);
+                    // R'G'B' -> BT.709 (Kr=0.2126, Kb=0.0722)
+                    const float y709 = 0.2126f * sdr.r + 0.7152f * sdr.g + 0.0722f * sdr.b;
+                    const float u709 = (sdr.b - y709) / 1.8556f;
+                    const float v709 = (sdr.r - y709) / 1.5748f;
+                    write_y(x0 + dx, y0 + dy, y709);
+                    u_acc += u709;
+                    v_acc += v709;
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) write_uv(cx, cy, u_acc / (float)cnt, v_acc / (float)cnt);
+        }
+    }
+    f->colorspace = AVCOL_SPC_BT709;
+    f->color_primaries = AVCOL_PRI_BT709;
+    f->color_trc = AVCOL_TRC_BT709;
+}
+
+static void pf_apply_fx_frame(AVFrame *f, const PfFx &fx, uint32_t frame_idx)
+{
+    if (!f || !fx.active || f->width <= 0 || f->height <= 0) return;
+    const int w = f->width;
+    const int h = f->height;
+    const int fmt = f->format;
+    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_422 = (fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_nv12 = (fmt == AV_PIX_FMT_NV12);
+    const bool is_8bit_planar = (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV422P);
+    if (!is_10bit && !is_nv12 && !is_8bit_planar) return;
+
+    const bool full = (f->color_range == AVCOL_RANGE_JPEG || fmt == AV_PIX_FMT_YUVJ420P);
+    const float max_v = is_10bit ? 1023.0f : 255.0f;
+    const float y_off = full ? 0.0f : (is_10bit ? 64.0f : 16.0f);
+    const float y_rng = full ? max_v : (is_10bit ? 876.0f : 219.0f);
+    const float c_mid = is_10bit ? 512.0f : 128.0f;
+    const bool do_vig = (std::fabs(fx.vignette) > 1e-4f);
+    const bool do_grain = (fx.grain > 1e-4f);
+    const bool do_sharp = (fx.sharpen > 1e-4f);
+
+    auto read_y = [&](int x, int y) -> float {
+        if (is_10bit) {
+            const uint16_t *row = reinterpret_cast<const uint16_t *>(f->data[0] + (size_t)y * (size_t)f->linesize[0]);
+            return std::clamp(((float)row[x] - y_off) / y_rng, 0.0f, 1.0f);
+        }
+        return std::clamp(((float)f->data[0][(size_t)y * (size_t)f->linesize[0] + x] - y_off) / y_rng, 0.0f, 1.0f);
+    };
+    auto write_y = [&](int x, int y, float v) {
+        const float raw = std::clamp(v * y_rng + y_off, 0.0f, max_v);
+        if (is_10bit) {
+            uint16_t *row = reinterpret_cast<uint16_t *>(f->data[0] + (size_t)y * (size_t)f->linesize[0]);
+            row[x] = (uint16_t)std::lround(raw);
+        } else {
+            f->data[0][(size_t)y * (size_t)f->linesize[0] + x] = (uint8_t)std::lround(raw);
+        }
+    };
+
+    // 1) 轻度 3x3 锐化（先行缓冲避免原地读写污染）
+    if (do_sharp && w >= 3 && h >= 3) {
+        std::vector<float> prev_row((size_t)w), cur_row((size_t)w), next_row((size_t)w);
+        for (int x = 0; x < w; ++x) prev_row[(size_t)x] = read_y(x, 0);
+        for (int x = 0; x < w; ++x) cur_row[(size_t)x] = read_y(x, 0);
+        for (int y = 0; y < h; ++y) {
+            const int ny = (y + 1 < h) ? (y + 1) : (h - 1);
+            for (int x = 0; x < w; ++x) next_row[(size_t)x] = read_y(x, ny);
+            for (int x = 0; x < w; ++x) {
+                const int lx = (x > 0) ? (x - 1) : 0;
+                const int rx = (x + 1 < w) ? (x + 1) : (w - 1);
+                const float out = ref_sharpen_luma(
+                    cur_row[(size_t)x], cur_row[(size_t)lx], cur_row[(size_t)rx],
+                    prev_row[(size_t)x], next_row[(size_t)x], fx.sharpen);
+                write_y(x, y, out);
+            }
+            prev_row.swap(cur_row);
+            cur_row.swap(next_row);
+        }
+    }
+
+    // 2) 暗角 + 胶片颗粒
+    if (do_vig || do_grain) {
+        const float inv_w = 1.0f / (float)std::max(w - 1, 1);
+        const float inv_h = 1.0f / (float)std::max(h - 1, 1);
+        for (int y = 0; y < h; ++y) {
+            const float vv = (float)y * inv_h;
+            for (int x = 0; x < w; ++x) {
+                float yv = read_y(x, y);
+                if (do_vig) {
+                    yv = std::clamp(yv * ref_vignette_gain((float)x * inv_w, vv, fx.vignette), 0.0f, 1.0f);
+                }
+                if (do_grain) {
+                    yv = std::clamp(yv + ref_grain_delta((uint32_t)x, (uint32_t)y, frame_idx, yv, fx.grain), 0.0f, 1.0f);
+                }
+                write_y(x, y, yv);
+            }
+        }
+        if (do_vig) {
+            const int cw = (w + 1) / 2;
+            const int ch = is_422 ? h : (h + 1) / 2;
+            const float inv_cw = 1.0f / (float)std::max(cw - 1, 1);
+            const float inv_ch = 1.0f / (float)std::max(ch - 1, 1);
+            for (int cy = 0; cy < ch; ++cy) {
+                const float vv = (float)cy * inv_ch;
+                for (int cx = 0; cx < cw; ++cx) {
+                    const float vg = ref_vignette_gain((float)cx * inv_cw, vv, fx.vignette);
+                    const float cg = (vg < 1.0f) ? std::sqrt(vg) : 1.0f;
+                    if (is_10bit) {
+                        uint16_t *up = reinterpret_cast<uint16_t *>(f->data[1] + (size_t)cy * (size_t)f->linesize[1]);
+                        uint16_t *vp = reinterpret_cast<uint16_t *>(f->data[2] + (size_t)cy * (size_t)f->linesize[2]);
+                        up[cx] = (uint16_t)std::lround(std::clamp(((float)up[cx] - c_mid) * cg + c_mid, 0.0f, max_v));
+                        vp[cx] = (uint16_t)std::lround(std::clamp(((float)vp[cx] - c_mid) * cg + c_mid, 0.0f, max_v));
+                    } else if (is_nv12) {
+                        uint8_t *uvp = f->data[1] + (size_t)cy * (size_t)f->linesize[1];
+                        uvp[cx * 2] = (uint8_t)std::lround(std::clamp(((float)uvp[cx * 2] - c_mid) * cg + c_mid, 0.0f, max_v));
+                        uvp[cx * 2 + 1] = (uint8_t)std::lround(std::clamp(((float)uvp[cx * 2 + 1] - c_mid) * cg + c_mid, 0.0f, max_v));
+                    } else {
+                        uint8_t &u = f->data[1][(size_t)cy * (size_t)f->linesize[1] + cx];
+                        uint8_t &v = f->data[2][(size_t)cy * (size_t)f->linesize[2] + cx];
+                        u = (uint8_t)std::lround(std::clamp(((float)u - c_mid) * cg + c_mid, 0.0f, max_v));
+                        v = (uint8_t)std::lround(std::clamp(((float)v - c_mid) * cg + c_mid, 0.0f, max_v));
+                    }
+                }
+            }
+        }
+    }
+}
 
 // sframe 里的帧 → 编码 → 写盘(内含 pts 单调化;泵控核心见 pf_encpump.h)
 int encode_out(Pipe *p)
@@ -1311,6 +1532,15 @@ int drain_graph(Pipe *p)
         if (pct < 0.0) pct = 0.0;
         if (pct > 100.0) pct = 100.0;
 
+        if (p->tonemap_active && p->src_hdr_trc != HdrTransferRef::kNone) {
+            ret = av_frame_make_writable(p->sframe);
+            if (ret < 0) {
+                av_frame_unref(p->sframe);
+                return ret;
+            }
+            pf_apply_tonemap_hable_frame(p->sframe, p->src_hdr_trc);
+        }
+
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
         if (p->rs_lut) {
             ret = av_frame_make_writable(p->sframe);
@@ -1341,6 +1571,15 @@ int drain_graph(Pipe *p)
             }
         }
 #endif
+
+        if (p->fx.active) {
+            ret = av_frame_make_writable(p->sframe);
+            if (ret < 0) {
+                av_frame_unref(p->sframe);
+                return ret;
+            }
+            pf_apply_fx_frame(p->sframe, p->fx, (uint32_t)p->frames);
+        }
 
         // sink 输出的 pts 已在 sink_tb,转成编码器 time_base
         const AVRational dst_tb = p->enc ? p->enc->time_base : p->enc_tb;
@@ -2050,6 +2289,8 @@ int run_transcode(const TranscodeParams &params)
     edit.xform = pf_parse_xform(spec.get(SpecKeys::kTransform));
     edit.speed = pf_parse_speed(spec.get(SpecKeys::kSpeed));
     edit.audio_gain = pf_parse_audio_gain(spec.get(SpecKeys::kAudioGain));
+    edit.tonemap_hable = pf_parse_tonemap_hable(spec.get(SpecKeys::kTonemap));
+    edit.fx = pf_parse_fx(spec.get(SpecKeys::kFx));
     const std::string grade_spec = spec.get(SpecKeys::kGrade);
     const bool has_grade = !grade_spec.empty();
     const bool raw_has_geom =
@@ -3084,6 +3325,13 @@ int run_transcode(const TranscodeParams &params)
                     v_ost->codecpar->color_space = AVCOL_SPC_BT709;
             }
         }
+        if (edit.tonemap_hable && !zip_src && v_ist && v_ist->codecpar &&
+            (v_ist->codecpar->color_trc == AVCOL_TRC_SMPTE2084 ||
+             v_ist->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
+            v_ost->codecpar->color_space = AVCOL_SPC_BT709;
+            v_ost->codecpar->color_primaries = AVCOL_PRI_BT709;
+            v_ost->codecpar->color_trc = AVCOL_TRC_BT709;
+        }
         // 容器级 title 元数据(契约 §3:可空)
         {
             const std::string ttl = spec.get(SpecKeys::kTitle);
@@ -3606,6 +3854,16 @@ int run_transcode(const TranscodeParams &params)
         vp.sframe = sframe;
         vp.pkt = pkt;
         vp.enc_tb = (AVRational){fps_den, fps_num};
+        vp.fx = edit.fx;
+        if (edit.tonemap_hable && !zip_src && v_ist && v_ist->codecpar) {
+            if (v_ist->codecpar->color_trc == AVCOL_TRC_SMPTE2084) {
+                vp.tonemap_active = true;
+                vp.src_hdr_trc = HdrTransferRef::kPqSmpte2084;
+            } else if (v_ist->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+                vp.tonemap_active = true;
+                vp.src_hdr_trc = HdrTransferRef::kHlgAribB67;
+            }
+        }
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
         if (rs_lut_guard.lut) {
             vp.rs_lut = rs_lut_guard.lut;
@@ -4089,6 +4347,9 @@ int run_transcode(const TranscodeParams &params)
                         vp.sframe->colorspace = v_ost->codecpar->color_space;
                         vp.sframe->color_primaries = v_ost->codecpar->color_primaries;
                         vp.sframe->color_trc = v_ost->codecpar->color_trc;
+                    }
+                    if (vp.fx.active) {
+                        pf_apply_fx_frame(vp.sframe, vp.fx, (uint32_t)vp.frames);
                     }
                     vp.sframe->pts = (int64_t)i;
                     ret = encode_out(&vp);

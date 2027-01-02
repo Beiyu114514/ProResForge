@@ -429,5 +429,11 @@
     <string name="studio_mask_audio">音频</string>
     <string name="studio_mask_speed">变速</string>
     <string name="studio_mask_trim">裁剪区间</string>
+    <string name="studio_tonemap_hable_title">HDR → SDR（Hable 色调映射）</string>
+    <string name="studio_tonemap_hable_desc">将 PQ / HLG BT.2020 实时映射为 Rec.709 SDR（203 nits 参考白）</string>
+    <string name="studio_fx_section">胶片质感</string>
+    <string name="studio_fx_vignette">暗角 Vignette</string>
+    <string name="studio_fx_grain">胶片颗粒 Grain</string>
+    <string name="studio_fx_sharpen">轻度锐化 Sharpen</string>
 
 </resources>

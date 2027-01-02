@@ -1053,6 +1053,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 zebraEnabled = st.zebraEnabled,
                 falseColorEnabled = st.falseColorEnabled,
                 scopeMode = st.scopeMode,
+                hdrTransferCode = when {
+                    st.facts?.ctrc.equals("smpte2084", true) -> 1
+                    st.facts?.ctrc.equals("arib-std-b67", true) -> 2
+                    else -> 0
+                },
             ),
         )
     }

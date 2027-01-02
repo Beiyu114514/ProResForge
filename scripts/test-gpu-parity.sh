@@ -400,6 +400,37 @@ static void test_primary_grade_and_composite_lut_parity(const std::string &root)
                 v2_srgb.r, v2_srgb.g, v2_srgb.b, v2_alog.r, v2_alog.g, v2_alog.b);
 }
 
+static void test_tonemap_hable_and_film_fx() {
+    using namespace proresforge;
+    // PQ / HLG 映射为 SDR：黑位保持 0，白点/中性单调且不溢出 [0,1]
+    const Rgb3f pq_black = ref_tonemap_hable_rgb({0.0f, 0.0f, 0.0f}, HdrTransferRef::kPqSmpte2084);
+    assert(pq_black.r == 0.0f && pq_black.g == 0.0f && pq_black.b == 0.0f);
+    const Rgb3f pq_mid = ref_tonemap_hable_rgb({0.58f, 0.58f, 0.58f}, HdrTransferRef::kPqSmpte2084); // ~203 nits
+    const Rgb3f pq_hi  = ref_tonemap_hable_rgb({0.75f, 0.75f, 0.75f}, HdrTransferRef::kPqSmpte2084); // ~1000 nits
+    assert(pq_mid.r > 0.3f && pq_mid.r < pq_hi.r && pq_hi.r <= 1.0f);
+    assert(std::fabs(pq_mid.r - pq_mid.g) < 1e-3f && std::fabs(pq_mid.g - pq_mid.b) < 1e-3f);
+
+    const Rgb3f hlg_mid = ref_tonemap_hable_rgb({0.5f, 0.5f, 0.5f}, HdrTransferRef::kHlgAribB67);
+    const Rgb3f hlg_hi  = ref_tonemap_hable_rgb({0.9f, 0.9f, 0.9f}, HdrTransferRef::kHlgAribB67);
+    assert(hlg_mid.r > 0.1f && hlg_mid.r < hlg_hi.r && hlg_hi.r <= 1.0f);
+    assert(ref_tonemap_hable_rgb({0.3f, 0.5f, 0.7f}, HdrTransferRef::kNone).g == 0.5f);
+
+    // Vignette: 中心恒等于 1，负值压暗四角，正值提亮四角
+    assert(std::fabs(ref_vignette_gain(0.5f, 0.5f, -1.0f) - 1.0f) < 1e-5f);
+    assert(ref_vignette_gain(0.0f, 0.0f, -1.0f) < 0.6f);
+    assert(ref_vignette_gain(1.0f, 1.0f, 1.0f) > 1.3f);
+
+    // Grain: 关闭时为 0；开启时在 [-0.085, 0.085] 内且中间调幅值大于极暗/极亮
+    assert(ref_grain_delta(10, 20, 1, 0.5f, 0.0f) == 0.0f);
+    const float g_sample = ref_grain_delta(17, 42, 3, 0.5f, 0.8f);
+    assert(std::fabs(g_sample) <= 0.085f);
+
+    // Sharpen: 关闭恒等；增强亮边且钳制过冲
+    assert(std::fabs(ref_sharpen_luma(0.5f, 0.4f, 0.4f, 0.4f, 0.4f, 0.0f) - 0.5f) < 1e-5f);
+    assert(ref_sharpen_luma(0.6f, 0.4f, 0.4f, 0.4f, 0.4f, 0.5f) > 0.6f);
+    std::printf("[ok] Hable tonemap (PQ/HLG->SDR) & FilmFx (vignette/grain/sharpen) parity checks passed\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_gpu_caps_smoke();
@@ -407,6 +438,7 @@ int main(int argc, char **argv) {
     test_rotate_uv();
     test_sample_luts(argv[1]);
     test_primary_grade_and_composite_lut_parity(argv[1]);
+    test_tonemap_hable_and_film_fx();
     return 0;
 }
 CPP

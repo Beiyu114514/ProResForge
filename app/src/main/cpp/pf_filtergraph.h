@@ -53,12 +53,21 @@ struct PfAudioGain {
     int fade_out_ms = 0;
 };
 
+struct PfFx {
+    bool active = false;
+    float vignette = 0.0f; // -1 .. +1 (negative darkens corners)
+    float grain = 0.0f;    //  0 ..  1
+    float sharpen = 0.0f;  //  0 ..  1
+};
+
 struct PfEditSpec {
     PfTrim trim;
     PfCrop crop;
     PfXform xform;
     PfSpeed speed;
     PfAudioGain audio_gain;
+    bool tonemap_hable = false;
+    PfFx fx;
     // 已按显示坐标系解析好的偶数像素裁切框（由 pf_compute_crop_rect 计算）
     int crop_px_x = 0;
     int crop_px_y = 0;
@@ -204,6 +213,29 @@ inline PfAudioGain pf_parse_audio_gain(const std::string &val) {
     ag.fade_in_ms = static_cast<int>(fi);
     ag.fade_out_ms = static_cast<int>(fo);
     return ag;
+}
+
+/** 解析 tonemap=hable。 */
+inline bool pf_parse_tonemap_hable(const std::string &val) {
+    return val == "hable" || val == "1" || val == "true";
+}
+
+/** 解析 fx=vignette,grain,sharpen。 */
+inline PfFx pf_parse_fx(const std::string &val) {
+    PfFx fx;
+    if (val.empty()) return fx;
+    const auto p = pf_split_csv(val);
+    if (p.size() != 3) return fx;
+    double vig = 0.0, gr = 0.0, sh = 0.0;
+    if (!pf_parse_double_strict(p[0], vig) || !pf_parse_double_strict(p[1], gr) ||
+        !pf_parse_double_strict(p[2], sh)) {
+        return fx;
+    }
+    fx.vignette = static_cast<float>(std::clamp(vig, -1.0, 1.0));
+    fx.grain = static_cast<float>(std::clamp(gr, 0.0, 1.0));
+    fx.sharpen = static_cast<float>(std::clamp(sh, 0.0, 1.0));
+    fx.active = (std::fabs(fx.vignette) > 1e-4f || fx.grain > 1e-4f || fx.sharpen > 1e-4f);
+    return fx;
 }
 
 /** 将归一化裁切框换算为偶数对齐的像素裁切框，安全钳制在 [0, disp_w] x [0, disp_h]。 */

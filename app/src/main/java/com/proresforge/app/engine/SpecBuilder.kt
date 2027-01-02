@@ -159,6 +159,8 @@ object SpecBuilder {
         edit.speedSpecValue()?.let { sb.append("speed=").append(it).append('\n') }
         grade.toSpecValue()?.let { sb.append("grade=").append(it).append('\n') }
         edit.audioGainSpecValue()?.let { sb.append("again=").append(it).append('\n') }
+        edit.tonemapSpecValue()?.let { sb.append("tonemap=").append(it).append('\n') }
+        edit.fxSpecValue()?.let { sb.append("fx=").append(it).append('\n') }
         // title 行省略(§3 未要求写入容器标题)
         return sb.toString()
     }

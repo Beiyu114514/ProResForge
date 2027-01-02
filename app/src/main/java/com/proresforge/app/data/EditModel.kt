@@ -458,6 +458,10 @@ data class ClipEdit(
     val audioMute: Boolean = false,
     val fadeInMs: Int = 0,
     val fadeOutMs: Int = 0,
+    val tonemapHable: Boolean = false,
+    val fxVignette: Float = 0f, // -1 .. +1 (negative darkens corners)
+    val fxGrain: Float = 0f,    //  0 ..  1
+    val fxSharpen: Float = 0f,  //  0 ..  1
 ) {
     val normalizedRotateDeg: Int
         get() = (((extraRotateDeg % 360) + 360) % 360).let {
@@ -479,8 +483,11 @@ data class ClipEdit(
     val hasAudioAdjust: Boolean
         get() = audioMute || abs(audioGainDb) >= 0.05f || fadeInMs > 0 || fadeOutMs > 0
 
+    val hasFx: Boolean
+        get() = abs(fxVignette) > 1e-4f || fxGrain > 1e-4f || fxSharpen > 1e-4f
+
     val isIdentity: Boolean
-        get() = !hasTrim && !hasCrop && !hasXform && !hasSpeed && !hasAudioAdjust
+        get() = !hasTrim && !hasCrop && !hasXform && !hasSpeed && !hasAudioAdjust && !tonemapHable && !hasFx
 
     fun trimSpecValue(): String? {
         if (!hasTrim) return null
@@ -517,6 +524,16 @@ data class ClipEdit(
         return String.format(Locale.US, "%.2f,%d,%d", db, fi, fo)
     }
 
+    fun tonemapSpecValue(): String? = if (tonemapHable) "hable" else null
+
+    fun fxSpecValue(): String? {
+        if (!hasFx) return null
+        val vig = fxVignette.coerceIn(-1f, 1f)
+        val gr = fxGrain.coerceIn(0f, 1f)
+        val sh = fxSharpen.coerceIn(0f, 1f)
+        return String.format(Locale.US, "%.3f,%.3f,%.3f", vig, gr, sh)
+    }
+
     /** 边界清洗（用于外部 JSON 配方导入与跨片段合并，防止 NaN / 越界值进入渲染或转码管线）。 */
     fun sanitized(): ClipEdit {
         val safeStart = trimStartUs.coerceAtLeast(0L)
@@ -537,6 +554,9 @@ data class ClipEdit(
             audioGainDb = if (audioGainDb.isFinite()) audioGainDb.coerceIn(-24f, 12f) else 0f,
             fadeInMs = fadeInMs.coerceIn(0, 15_000),
             fadeOutMs = fadeOutMs.coerceIn(0, 15_000),
+            fxVignette = if (fxVignette.isFinite()) fxVignette.coerceIn(-1f, 1f) else 0f,
+            fxGrain = if (fxGrain.isFinite()) fxGrain.coerceIn(0f, 1f) else 0f,
+            fxSharpen = if (fxSharpen.isFinite()) fxSharpen.coerceIn(0f, 1f) else 0f,
         )
     }
 }
@@ -563,6 +583,10 @@ data class EditRecipe(
             audioMute = source.clip.audioMute,
             fadeInMs = source.clip.fadeInMs,
             fadeOutMs = source.clip.fadeOutMs,
+            tonemapHable = source.clip.tonemapHable,
+            fxVignette = source.clip.fxVignette,
+            fxGrain = source.clip.fxGrain,
+            fxSharpen = source.clip.fxSharpen,
         ),
         grade = source.grade,
     )
