@@ -5,17 +5,23 @@
 [![Platform](https://img.shields.io/badge/platform-Android%2024%2B-informational)](https://github.com/Beiyu114514/ProResForge/releases)
 [![隐私](https://img.shields.io/badge/%E9%9A%90%E7%A7%81-%E9%9B%B6%E4%B8%8A%E4%BC%A0-success)](PRIVACY.md)
 
-把 **MotionCam 拍摄 raw → 转出的 Apple ProRes(.mov/.mxf)** 在 Android 手机上直接转码为
-**H.264 / H.265 / VP9 / ProRes 母版**,并可把 **LUT(.cube / .3dl)烘焙进画面**(支持强度 0–100%)。
+把 **MotionCam 拍摄 RAW（`.mcraw` / DNG 序列 zip）与 Apple ProRes（`.mov` / `.mxf`）** 在 Android 手机上直接进行
+**实时 60fps 剪辑调色**，并转码为 **H.264 / H.265 / VP9 / ProRes 母版**；支持把一级调色与 **3D LUT（`.cube` / `.3dl`）**
+烘焙进画面或导出为通用 `.cube` 文件（33³ / 65³）。
 
 | 首页(选文件/格式) | 任务页(进度/取消) | 历史页(分享/许可) |
 |:---:|:---:|:---:|
 | ![Home](docs/store-media/01-home.png) | ![Jobs](docs/store-media/02-jobs.png) | ![History](docs/store-media/03-history.png) |
 
+> 注：上方商店截图仍为早期 3 Tab 界面，后续发版时将补充第 4 个「剪辑（Studio）」Tab 截图。
+
 - 硬件编码优先(`h264_mediacodec` / `hevc_mediacodec`),软件兜底(`libx264` / `libx265`)
+- **剪辑与调色工作台（Studio Tab）**：GLES 3.0 实时 60fps 预览（普通视频走 MediaCodec 零拷贝 OES；`.mcraw` / DNG ZIP / ProRes 走常驻 RGBA16F 会话）
+- **MotionCam RAW 线性显影**：曝光 EV / 色温 / 色调在未截断线性传感器空间（Apple Log / sRGB OETF 之前）生效，叠加一级调色与 3D LUT（65³ 复合 LUT 零额外开销导出）
+- **实时专业示波器与对比**：直方图、亮度波形、RGB Parade、过曝斑马纹、A/B 拖动分屏、按住看原片
+- **单片段剪辑与自定义 `.cube` 导出**：Trim 入出点、裁切/比例/旋转/翻转/拉直、0.25x–4x 变速（RAW 支持 `CONFORM_FPS` 无损慢放）、音频增益/静音/淡入淡出、预设持久化与 33³/65³ `.cube` 导出
 - 批量队列:一次选多个文件,后台前台服务逐个转码,通知栏进度,可取消
 - SAF + `detachFd` + `pread/pwrite` 自定义 AVIO:**不拷贝、不占双倍空间**,G 级文件也直接读
-- LUT 前/后单帧预览(JPEG),压缩前先看效果
 - 全 FFmpeg 6.1 本地交叉编译,无任何远程依赖、无隐私上传
 
 ## 0. 下载安装
@@ -41,23 +47,25 @@
 | 输入 | **MotionCam `.mcraw` 原生直读 / DNG 序列 zip(Bayer CFA & LinearRaw)** → Rust NEON 条带融合解码;可选线性或 Apple Log / Rec.2020 |
 | 输出 | MP4·H.264 · MP4·H.265(可选 10bit) · WebM·VP9 · MOV·ProRes 422(HQ) 母版 |
 | 质量 | 三档预设(高/中/低)→ CRF/CQ;约 20 种分辨率/帧率选项(原始、1080p、720p、50%、25%、60/30/24fps) |
-| LUT | `.cube`(3D,任意点数)、`.3dl`;强度 0–100%;自动识别 `LUT_3D_SIZE`;前后对比预览 |
-| 音频 | 保留直通(自动加 aac_adtstoasc 等 bsf)/ 重编码 AAC(MP4·MOV)/ 丢弃；WebM 仅支持 Opus/Vorbis 直通拷贝或丢弃 |
-| 方向 | 按 display matrix 自动旋转(ProRes 常见横拍竖存) |
-| 色彩 | 输出流写 `bt709` 等 tag;DNG zip 可选内置 Apple Log(Rec.2020)映射;HDR(HLG/PQ)输入给提示,建议先套 tonemap LUT |
-| 其它 | 输出 moov 前置(faststart)、队列可取消(整队取消/单个任务取消)、历史记录、分享输出 |
+| 剪辑/调色 | **Studio 工作台（第 4 Tab）**：Trim 裁剪、裁切/旋转/镜像/拉直、0.25x–4x 变速与 RAW `CONFORM_FPS` 慢放、音频增益/淡入淡出、RAW 线性 EV/WB + 一级调色、Undo/Redo、批量同步 Look（保留各自裁剪区间） |
+| 示波器 | GLES 3.0 双缓冲 PBO 异步回读：**直方图 / 亮度波形 / RGB Parade**、过曝斑马纹、高光/暗部裁切占比、A/B 分屏与按住对比原片 |
+| LUT | `.cube`(3D,任意点数)、`.3dl` 导入与强度 0–100%；**自定义 `.cube`（33³/65³，Apple Log / Rec.709 / Working）导出**（支持合并基础 LUT）与调色预设保存 |
+| 其它 | 输出 moov 前置(faststart)、队列可取消(整队取消/单个任务取消)、历史记录（含剪辑配方复用）、分享输出 |
 
 ## 2. 架构
 
 ```
 ┌─────────────────────────── 手机端 App(com.proresforge.app) ──────────────────────────┐
-│ Compose UI(Home/Jobs/History)                                                         │
-│   ├── HomeViewModel:SAF 选文件 → MediaProbe(nativeInfo) → 输出参数 → JobBus.enqueue     │
+│ Compose UI(转码 Home / 剪辑 Studio / 任务 Jobs / 历史 History)                          │
+│   ├── HomeViewModel:SAF 选文件 → MediaProbe → 配方与 per-clip EditRecipe → JobBus       │
+│   ├── StudioViewModel:GLES 3.0(EGL14/GLES30) 实时调色 + PBO 示波器 + 预设/.cube 导出    │
+│   │     ├── HwVideoPlayer (MediaCodec → SurfaceTexture OES, 60fps 零拷贝)               │
+│   │     └── NativeRawPlayer (常驻会话 → RGBA16F 3 帧环, 暂停自动高分精解)               │
 │   └── TranscodeService(前台服务,foregroundServiceType=mediaProcessing)                 │
 │         ├── contentResolver.openFileDescriptor(...).detachFd()   ← 零拷贝 IO            │
-│         ├── FFmpeg JNI(libffmpeg-transcode.so)                                          │
-│         │     nativeRun / nativeInfo / nativePreview / nativeCancel                   │
-│         └── JobStore(kotlinx.serialization, filesDir/jobs.json)                        │
+│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 33 个 spec 键)               │
+│         │     nativeRun / nativeInfo / nativePreview / nativeCancel / Studio* / BakeLut │
+│         └── JobStore(kotlinx.serialization, filesDir/jobs.json, 含 editRecipe)          │
 └───────────────────────────────────────────────────────────────────────────────────────┘
                     │ JNI(参数:输入 fd、输出 fd、spec k=v 串)
                     ▼
@@ -120,18 +128,17 @@ ABI 同时打进 `arm64-v8a + armeabi-v7a`;单 ABI 瘦身见 `app/build.gradle.k
 bash scripts/check-contracts.sh
 ```
 
-代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(6 个)、
-CMake 源清单、FFmpeg 运行库清单(7 个,含 `postproc`)、ProRes profile「按名取」有无回潮、
-spec 键(27 个)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(10 个)、
+CMake 源清单(4 个 `.cpp`,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
+ProRes profile「按名取」有无回潮、spec 键(33 个)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
 
 ## 4. 使用
 
-1. 安装后授予通知权限;点「选择文件」可多选 ProRes 素材
-2. 选输出格式(MP4·H.264 / MP4·H.265 / WebM·VP9 / MOV·ProRes)、质量档、缩放与帧率
-3. 可选:加载 LUT(`sample-luts/` 里有 3 个示例可先推到手机验证),拖动强度条,
-   点预览对比 LUT 前后效果
-4. 输出目录默认 `Movies/ProResForge`(可改);点「开始转码」
-5. 通知栏/任务页看进度,可取消;完成后在历史页打开或分享
+1. 安装后授予通知权限;点「选择文件」可多选 `.mcraw` / DNG ZIP / ProRes 或普通视频
+2. 在「转码」页选输出格式(MP4·H.264 / MP4·H.265 / WebM·VP9 / MOV·ProRes)、质量档、缩放与帧率
+3. 切到「剪辑」Tab（Studio 工作台）进行实时 60fps 预览、RAW 线性显影、一级调色、3D LUT（`sample-luts/` 提供 3 个示例）、示波器监看、Trim 裁剪、构图裁切/拉直、变速与音频微调；支持一键导出自定义 `.cube` 预设或将调色同步至整批素材
+4. 输出目录默认 `Movies/ProResForge`(可改);点「开始转码」或从「剪辑」页一键「导出视频」
+5. 通知栏/任务页看进度,可取消;完成后在历史页打开、分享或复用完整配方（含剪辑与调色参数）
 
 ## 5. 目录树
 
@@ -158,19 +165,22 @@ ProResForge/
       ├─ AndroidManifest.xml
       ├─ cpp/
       │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
-      │  ├─ native-lib.cpp        # JNI 入口(6 个函数,契约 §2)
-      │  ├─ transcode.cpp/.h      # 转码管线 + CUSTOM_IO(M-1)
-      │  ├─ preview.cpp/.h        # 预览/缩略图
+      │  ├─ native-lib.cpp        # JNI 入口(10 个函数,契约 §2,含 Studio 会话句柄表)
+      │  ├─ transcode.cpp/.h      # 转码管线 + 裁剪/构图/变速/一级调色/音频 DSP
+      │  ├─ preview.cpp/.h        # JPEG 抽帧预览 + Studio 常驻 RGBA16F 解码会话
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
-      │  ├─ strspec.h             # spec k=v 解析 + 27 键清单(契约 §3)
-      │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/ProRes C ABI
+      │  ├─ strspec.h             # spec k=v 解析 + 33 键清单(契约 §3)
+      │  ├─ pf_filtergraph.h      # 视频/音频滤镜图与剪辑参数解析(header-only)
+      │  ├─ pf_color_ref.h        # 色彩与一级调色参考实现(与 Rust/GLSL 对齐)
+      │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/Grade/ProRes C ABI
       │  ├─ dngframeq.h           # 跨线程帧队列
       │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
       │                             #   版本 pin/BUILDINFO 见 prebuilt/README.md
       ├─ java/com/proresforge/app/
-      │  ├─ MainActivity.kt · ui/(Home/Jobs/History/ViewModel/theme)
-      │  ├─ engine/{FFmpeg,JobBus,TranscodeService,Notifications}.kt
-      │  └─ data/{model,FormatCatalog,MediaProbe,LutFile,JobStore,OutputDir,SettingsStore}.kt
+      │  ├─ MainActivity.kt · ui/(Home/Studio/Jobs/History/ViewModel/theme)
+      │  ├─ studio/{StudioGlRenderer,HwVideoPlayer,NativeRawPlayer,ScopeCalculator}.kt
+      │  ├─ engine/{FFmpeg,SpecBuilder,JobBus,TranscodeService,Notifications}.kt
+      │  └─ data/{model,EditModel,FormatCatalog,MediaProbe,LutManager,JobStore,OutputDir,SettingsStore}.kt
       └─ res/                     # 中文默认 + values-en、Material3 主题、自适应图标
 ```
 
@@ -206,7 +216,7 @@ ProResForge/
 - **WebM(VP9)音频限制**:当前构建未内置 Opus/Vorbis 编码器,WebM 容器仅支持源为 Opus/Vorbis
   时的直通拷贝(`copy`)或丢弃音轨(`drop`);若对非 Opus/Vorbis 源强行保留/转 AAC 会显式报错,
   不会静默丢弃音轨
-- 计划:**TODO** 波形/直方图监看、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
+- 计划:**TODO** 矢量示波器(Vectorscope)与伪色曝光图(False Color)、Lift/Gamma/Gain 色轮与 RGB 曲线、时间线音频波形、配方 Sidecar 导入/导出、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
 
 ### DNG 序列 zip / `.mcraw` 验收口径(`docs/INTERFACES.md` §10.8 / §12)
 
