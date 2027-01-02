@@ -45,11 +45,10 @@ API_LEVEL=24                                       # 契约 §6 / Android minSdk
 # 版本 pin —— 可复现构建(2026-10-06 审计后的加固)
 #
 #   修订前:FFmpeg 跟 n6.1 分支 tip(移动目标,实测产物 libavcodec 60.31.102,而
-#   6.1.0 tag 的版本头是 60.31.100);x264/x265/libvpx/LibRaw-cmake 全部跟上游
-#   默认分支(clone_once 第三参数 "-"),即"今天 clone 到 tip、明天 clone 到另一个
-#   tip"。现在每个源码都 pin 到发布 tag 或提交 SHA(x264 上游一个 tag 都没有,
-#   只能 pin stable 分支 + 提交;LibRaw-cmake 同),clone 后由 verify_pin() 复核,
-#   不一致直接 die,防止上游强推 / 镜像漂移悄悄改变产物。
+#   6.1.0 tag 的版本头是 60.31.100);x264/x265/libvpx 全部跟上游默认分支
+#   (clone_once 第三参数 "-"),即"今天 clone 到 tip、明天 clone 到另一个 tip"。
+#   现在每个源码都 pin 到发布 tag + 提交 SHA(x264 上游无 tag,直接按固定 SHA 拉取),
+#   clone 后由 verify_pin() 复核,不一致直接 die,防止上游强推 / 镜像漂移悄悄改变产物。
 #
 #   有意升级:改 tag/SHA、重跑脚本、提交产物与 BUILDINFO 一起更新。换机构建前
 #   先同步这里的 SHA(verify_pin 失败信息会写清 HEAD 与期望值)。
@@ -62,7 +61,8 @@ API_LEVEL=24                                       # 契约 §6 / Android minSdk
 # 注:现存的 FFmpeg/x264/x265/vpx 二进制由更早的脚本版本构建;版本头与下表一致,
 # commit 级归属以下一次完整重建为准(见 prebuilt/BUILDINFO 的 provenance 说明)。
 FFMPEG_TAG="${FFMPEG_TAG:-n6.1.6}"   # 2026-06-20(libavcodec 60.31.102)
-X264_REF="${X264_REF:-stable}"       # 上游无 tag,只能 pin 分支 + 提交 SHA
+FFMPEG_SHA="${FFMPEG_SHA:-f1e3a2bf7a2f2cde936d1ed97f09a26853d20125}"
+X264_REF="${X264_REF:-stable}"       # 上游无 tag,固定按 X264_SHA 拉取(避免 stable 推进破坏干净缓存构建)
 X264_SHA="${X264_SHA:-b35605ace3ddf7c1a5d67a2eb553f034aef41d55}"   # stable head 2025-06-08, X264_BUILD 165
 X265_TAG="${X265_TAG:-4.2}"          # X265_BUILD 216(4.1 是 215,与产物不符)
 X265_SHA="${X265_SHA:-e444744c03978c1fb4e037168967020cf2648427}"
@@ -177,24 +177,29 @@ log "目标 ABI   = ${ABIS[*]}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 # fetch_commit_once <dir> <url> <sha> —— 按完整 SHA 取源码。
-#   git clone -b 匹配的是引用名,吃不下提交值(实测 fatal: Remote branch <sha>
-#   not found in upstream origin);GitHub 服务端开了 allowReachableSHA1InWant,
-#   可达提交允许 fetch --depth 1 origin <sha>。失败必须删掉半截 init 目录:
-#   留着 .git 会让下次运行撞上「源码已存在」的跳过,把损坏树当成功复用。
+#   优先浅层按 SHA 拉取(支持 allowReachableSHA1InWant 的主机如 GitHub);若上游未开启
+#   浅层 SHA 拉取(部分自建 GitLab/Gitea 实例),回退到完整 clone 后 detached checkout 固定 SHA。
+#   失败必须删掉半截目录,避免留下 .git 误触发下次「源码已存在」跳过。
 fetch_commit_once() {
     local dir="$1" url="$2" sha="$3"
+    rm -rf "${dir}"
     git init -q "${dir}" || return 1
-    if git -C "${dir}" fetch -q --depth 1 "${url}" "${sha}" \
+    if git -C "${dir}" fetch -q --depth 1 "${url}" "${sha}" 2>/dev/null \
         && git -C "${dir}" checkout -q FETCH_HEAD; then
+        return 0
+    fi
+    rm -rf "${dir}"
+    if git clone -q "${url}" "${dir}" \
+        && git -C "${dir}" checkout -q --detach "${sha}"; then
         return 0
     fi
     rm -rf "${dir}"
     return 1
 }
 
-# clone_once <dir> <url> <branch|-> <mirror|->
-#   第三个参数是 40 位完整 SHA 时改走 fetch_commit_once(clone_once 的调用方里
-#   只有 LibRaw-cmake 这么 pin;tag/分支名照旧走 clone -b)。
+# clone_once <dir> <url> <branch|sha|-> <mirror|->
+#   第三个参数是 40 位完整 SHA 时改走 fetch_commit_once(直接固定到该提交,不受上游分支推进影响);
+#   tag/分支名照旧走 clone --depth 1 -b。
 clone_once() {
     local dir="$1" url="$2" branch="$3" mirror="$4"
     if [[ -d "${dir}/.git" ]]; then
@@ -283,8 +288,7 @@ build_abi() {
     local STRIP_BIN="${TC}/bin/llvm-strip"
     local SYSROOT="${TC}/sysroot"
 
-    # FFmpeg 产物已存在则跳过它的编译 —— 但不整体 return:DNG zip 支持引入后,
-    # 老产物目录里没有 libraw.a,必须让下面的 LibRaw 段继续跑(它有各自的 skip)。
+    # FFmpeg 产物已存在则跳过它的编译。
     local ff_skip=0
     if [[ -f "${prefix}/lib/libavcodec.so" && -f "${prefix}/include/libavcodec/avcodec.h" \
           && -f "${prefix}/prf-prores-fast-rc" ]]; then
@@ -302,10 +306,10 @@ build_abi() {
     if [[ -n "${cpu}" ]]; then cpu_flag="--cpu=${cpu}"; fi
 
     # -----------------------------------------------------------------------
-    # 1) x264 —— 静态库,只用于 H.264 软编
+    # 1) x264 —— 静态库,只用于 H.264 软编（直接按 X264_SHA 拉取,不依赖移动的 stable 分支）
     # -----------------------------------------------------------------------
     local x264_dir="${SRC}/x264"
-    clone_once "${x264_dir}" "${X264_REPO}" "${X264_REF}" "${X264_MIRROR}"
+    clone_once "${x264_dir}" "${X264_REPO}" "${X264_SHA}" "${X264_MIRROR}"
     verify_pin "${x264_dir}" "${X264_SHA}"
     if [[ ! -f "${prefix}/lib/libx264.a" ]]; then
         log "[${abi}] 编译 libx264"
@@ -461,6 +465,7 @@ EOF
     local ff_dir="${SRC}/ffmpeg"
     clone_once "${ff_dir}" "${FFMPEG_REPO}" "${FFMPEG_TAG}" "${FFMPEG_MIRROR}"
     verify_pin "${ff_dir}" "--ref:${FFMPEG_TAG}"
+    verify_pin "${ff_dir}" "${FFMPEG_SHA}"
 
     # ProRes 422 HQ 的 prores_ks 默认逐 slice 做 trellis 码控搜索:每个 slice 把
     # min..max 档位与 overquant 逐个做 DCT/熵估算,4K 噪声帧动辄几十遍才真正编码

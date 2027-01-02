@@ -61,17 +61,16 @@
 └───────────────────────────────────────────────────────────────────────────────────────┘
                     │ JNI(参数:输入 fd、输出 fd、spec k=v 串)
                     ▼
-┌──────────────────────── FFmpeg 6.1(native C) ────────────────────────┐
-│ 自定义 AVIOContext(pread/pwrite/seek)                                  │
-│   avformat(探测 ProRes) → avcodec(prores 解码, 4 线程)                  │
-│   avfilter: buffer → autorotate → scale(lanczos) → setsar → format     │
-│            → [split+blend: lut3d(强度<1 混原帧)] → fps                 │
-│   avcodec:   h264_mediacodec ─失败→ libx264                            │
-│              hevc_mediacodec ─失败→ libx265                            │
-│              libvpx-vp9 · prores_ks · aac                              │
-│   音频 copy(bsf) / swr→AAC;faststart(moov 前置)                        │
-│   进度回调(AttachCurrentThread)+ std::atomic<bool> 取消                │
-└───────────────────────────────────────────────────────────────────────┘
+┌────────────────── Native Engine (C++17 + FFmpeg 6.1 + Rust NEON) ──────────────────┐
+│ 自定义 AVIOContext(pread/pwrite/seek) + AMediaCodec Surface 硬编桥(dlopen)          │
+│   普通视频: avformat → avcodec(4 线程解码) → avfilter(autorotate/scale/fps)        │
+│            + Rust NEON 原地 .cube 3D LUT (非 .cube 回落 FFmpeg lut3d)              │
+│   RAW 序列(.mcraw / DNG zip): crates/prf-dng-engine 纯 Rust ZIP64/DEFLATE/mcraw    │
+│            → NEON 条带融合解马赛克(Bayer/LinearRaw) + Apple Log + .cube 3D LUT     │
+│   编码输出: h264_mediacodec ─失败→ libx264 │ hevc_mediacodec ─失败→ libx265         │
+│            libvpx-vp9 │ Rust ProRes 422/4444 (SMPTE RDD 36) │ aac                  │
+│   音频 copy(bsf)/swr→AAC; 单遍 moov 预留 + faststart; 进度回调 + atomic 取消       │
+└────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 跨模块唯一契约:`docs/INTERFACES.md`(JNI 签名、spec 键名、数据类、Manifest 权限)。
@@ -183,7 +182,7 @@ ProResForge/
 - **发布的 APK 二进制:整体按 GPL-3.0 分发** —— 构建启用 `--enable-gpl
   --enable-version3`(x264/x265 为 GPL 组件),因此对外分发的二进制须遵守
   GPL-3.0。对应源码随每个 Release 以 source zip 形式提供(GPL-3.0 §6(b)
-  书面 offer,有效期至 2029-10-10;详见 NOTICE.md §6)。
+  书面 offer,自 2026-12-30 起至少三年内有效;详见 `app/src/main/assets/licenses/NOTICE.md` §2「GPL-3.0 §6 书面源码 offer」)。
 - 想形成闭源友好构建,仅删除 x264/x265 不够;还需关闭 GPL 选项并重新核对
   FFmpeg、libvpx、libpostproc 与其他依赖的许可证义务。
 - DNG 序列 ZIP64、MotionCam `.mcraw`、Bayer/LinearRaw 解码、NEON `.cube` 3D LUT 与 ProRes 422/4444

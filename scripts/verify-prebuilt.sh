@@ -109,6 +109,14 @@ else
     fail "X265_BUILD 不符: got ${x265b:-?}, expected 216"
 fi
 
+vpx_pc="${PREFIX}/lib/pkgconfig/vpx.pc"
+vpx_ver="$(sed -n 's/^Version:[[:space:]]*\([^[:space:]]\+\).*/\1/p' "${vpx_pc}" 2>/dev/null | head -n 1 || true)"
+if [[ -f "${vpx_pc}" && "${vpx_ver}" == "1.17.0" ]]; then
+    pass "vpx.pc 版本匹配 (${vpx_ver})"
+else
+    fail "vpx.pc 版本不符或缺失: got ${vpx_ver:-missing}, expected 1.17.0 (${vpx_pc})"
+fi
+
 if [[ ${REQUIRE_RUST} -eq 1 ]]; then
     rust_a="${PREFIX}/lib/libprf_dng_engine.a"
     if [[ -s "${rust_a}" ]]; then

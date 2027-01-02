@@ -23,7 +23,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -255,6 +255,8 @@ jobs:
   build-and-release:
     name: Assemble Release APK & Publish
     needs: [preflight, build-prebuilt]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

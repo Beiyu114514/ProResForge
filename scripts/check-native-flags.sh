@@ -9,8 +9,8 @@
 #
 # 用法:
 #   check-native-flags.sh [compile_commands.json 路径] [选项]
-#     --expect-release   只检查条目里含 "Release" 的编译命令(默认)
-#     --all              全量检查(不按 Release 过滤)
+#     --expect-release   严格校验所有编译命令均为 Release（缺 -DNDEBUG / 含 -O0 等直接 FAIL，默认）
+#     --all              全量检查（等价严格模式）
 #     --help             显示本帮助
 #
 # 判定(每条被检查的命令):
@@ -108,27 +108,20 @@ for idx in "${!CMDS[@]}"; do
         SKIPPED=$((SKIPPED+1)); continue
     fi
 
-    # Release 判定:命令里有 -DNDEBUG / CMAKE_BUILD_TYPE=Release 即视为 Release;
-    # 认不出来时按 mode 决定(release 模式跳过并计数,all 模式一律严查)
+    # Release 判定: --expect-release / --all 均严查每一条编译命令;
+    # 绝不将缺少 -DNDEBUG 或带 -O0/-O1/-O2/Debug 的编译条目当作 UNDECIDED 跳过,
+    # 防止 Debug/-O0 产物绕过 Release 门禁。
     is_release=0
     if [[ "${cmd}" == *"-DNDEBUG"* || "${cmd}" == *"CMAKE_BUILD_TYPE=Release"* ]]; then
         is_release=1
     fi
-
     if [[ "${MODE}" == "release" && ${is_release} -eq 0 ]]; then
-        # 看起来是 Debug/-g 条目:release 模式下不判,单独计数提示
-        if [[ "${cmd}" == *"-O0"* || "${cmd}" == *" -g"* || "${cmd}" == *"-O1"* \
-              || "${cmd}" == *"-O2"* || "${cmd}" == *"Debug"* ]]; then
-            UNDECIDED=$((UNDECIDED+1))
-            echo "-- [跳过] ${src}"
-            echo "   认不出是 Release 条目(命令里没有 -DNDEBUG / CMAKE_BUILD_TYPE=Release),已跳过"
-            echo "   如想连它一起严查,加 --all"
-            continue
-        fi
+        UNDECIDED=$((UNDECIDED+1))
     fi
     CHECKED=$((CHECKED+1))
 
     bad_list=()
+    if [[ "${MODE}" == "release" && ${is_release} -eq 0 ]]; then bad_list+=("未识别为 Release 编译命令"); fi
     if [[ "${cmd}" != *"-O3"* ]]; then bad_list+=("缺 -O3"); fi
     if [[ "${cmd}" != *"-DNDEBUG"* ]]; then bad_list+=("缺 -DNDEBUG"); fi
     for bad in -O0 -O1 -O2 -Os -Oz -Ofast; do
@@ -143,7 +136,11 @@ for idx in "${!CMDS[@]}"; do
 done
 
 echo
-echo "-- 条目总数 ${TOTAL},编译命令 ${CHECKED},跳过(链接/非编译)${SKIPPED},无法判定 Release ${UNDECIDED}"
+echo "-- 条目总数 ${TOTAL},编译命令 ${CHECKED},跳过(链接/非编译)${SKIPPED},非 Release 条目 ${UNDECIDED}"
+if [[ ${CHECKED} -eq 0 ]]; then
+    echo "FAIL: ${CCJSON} 中未找到任何可校验的 C/C++ 编译命令"
+    exit 1
+fi
 if [[ ${FAILS} -gt 0 ]]; then
     echo
     echo "FAIL: ${FAILS} 条编译命令不符合 Release 优化要求(-O3 + -DNDEBUG,无 -O0/-O1/-O2/-ffast-math):"
