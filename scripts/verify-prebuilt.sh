@@ -111,7 +111,10 @@ if [[ ${NO_SYMBOLS} -eq 0 && -n "${NM_BIN}" ]]; then
         arc="${sym_check%%:*}"
         sym="${sym_check##*:}"
         if [[ -s "${PREFIX}/lib/${arc}" ]]; then
-            if "${NM_BIN}" -g --defined-only "${PREFIX}/lib/${arc}" 2>/dev/null | grep -q "${sym}"; then
+            # 不能用 grep -q:它匹配到首个符号就提前退出并关闭管道,大静态库(如 53MB 的
+            # libx265.a)会让上游 nm 收到 SIGPIPE,在 `set -o pipefail` 下整条管道被判失败
+            # (NDK llvm-nm 在 release 工作流 --ndk-bin 路径下必现)。改为 grep 读完全部输入。
+            if "${NM_BIN}" -g --defined-only "${PREFIX}/lib/${arc}" 2>/dev/null | grep "${sym}" >/dev/null; then
                 pass "${arc} 包含关键符号 ${sym}"
             else
                 fail "${arc} 缺少关键符号 ${sym}"
