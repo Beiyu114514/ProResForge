@@ -477,10 +477,15 @@ fn decode_t7_block(out: &mut [u16; 64], bits: u16, input: &[u8], offset: usize) 
     need
 }
 
-fn decode_t7_metadata(input: &[u8], mut offset: usize) -> Result<Vec<u16>> {
+/// Upper bound on reasonable alignment padding for MotionCam type-7 encoded dimensions.
+const T7_MAX_PAD_W: usize = 512;
+const T7_MAX_PAD_H: usize = 64;
+const T7_MAX_PIXELS: usize = crate::tiff_dng::MAX_RAW_SAMPLES;
+
+fn decode_t7_metadata(input: &[u8], mut offset: usize, max_blocks: usize) -> Result<Vec<u16>> {
     let num_blocks = read_u32_le(input, offset)? as usize;
     offset += 4;
-    if num_blocks > 32 * 1024 * 1024 {
+    if num_blocks > max_blocks || num_blocks > 32 * 1024 * 1024 {
         return Err(EngineError::invalid("mcraw metadata block count too large"));
     }
     let min_meta_bytes = num_blocks
@@ -613,14 +618,24 @@ pub(crate) fn validate_mcraw_payload(
                 || encoded_w == 0
                 || encoded_w % T7_ENCODING_BLOCK != 0
                 || encoded_w < width
+                || encoded_w > width.saturating_add(T7_MAX_PAD_W)
                 || encoded_h == 0
                 || encoded_h % 4 != 0
                 || encoded_h < height
+                || encoded_h > height.saturating_add(T7_MAX_PAD_H)
             {
                 return Err(EngineError::invalid(format!(
                     "mcraw type-7 invalid header: enc={encoded_w}x{encoded_h} raw={width}x{height} bits_off={bits_offset} refs_off={refs_offset} len={}",
                     input.len()
                 )));
+            }
+            let encoded_pixels = encoded_w
+                .checked_mul(encoded_h)
+                .ok_or_else(|| EngineError::invalid("mcraw type-7 pixel count overflow"))?;
+            if encoded_pixels > T7_MAX_PIXELS {
+                return Err(EngineError::invalid(
+                    "mcraw type-7 encoded dimensions exceed maximum pixel budget",
+                ));
             }
             let blocks_per_band = encoded_w / T7_ENCODING_BLOCK;
             let num_bands = encoded_h / 4;
@@ -701,9 +716,11 @@ pub fn decode_mcraw_type7(
         || encoded_w == 0
         || encoded_w % T7_ENCODING_BLOCK != 0
         || encoded_w < width
+        || encoded_w > width.saturating_add(T7_MAX_PAD_W)
         || encoded_h == 0
         || encoded_h % 4 != 0
         || encoded_h < height
+        || encoded_h > height.saturating_add(T7_MAX_PAD_H)
     {
         return Err(EngineError::invalid(format!(
             "mcraw type-7 invalid header: enc={}x{} raw={}x{} bits_off={} refs_off={} len={}",
@@ -716,9 +733,14 @@ pub fn decode_mcraw_type7(
             input.len()
         )));
     }
-
-    let bits = decode_t7_metadata(input, bits_offset)?;
-    let refs = decode_t7_metadata(input, refs_offset)?;
+    let encoded_pixels = encoded_w
+        .checked_mul(encoded_h)
+        .ok_or_else(|| EngineError::invalid("mcraw type-7 pixel count overflow"))?;
+    if encoded_pixels > T7_MAX_PIXELS {
+        return Err(EngineError::invalid(
+            "mcraw type-7 encoded dimensions exceed maximum pixel budget",
+        ));
+    }
 
     let blocks_per_band = encoded_w / T7_ENCODING_BLOCK;
     let num_bands = encoded_h / 4;
@@ -726,6 +748,14 @@ pub fn decode_mcraw_type7(
         .checked_mul(blocks_per_band)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| EngineError::invalid("mcraw type-7 block count overflow"))?;
+    // MotionCam pads bits/refs metadata streams to a multiple of T7_ENCODING_BLOCK (64).
+    let max_meta_entries = total_meta_entries
+        .div_ceil(T7_ENCODING_BLOCK)
+        .checked_mul(T7_ENCODING_BLOCK)
+        .ok_or_else(|| EngineError::invalid("mcraw type-7 block count overflow"))?;
+
+    let bits = decode_t7_metadata(input, bits_offset, max_meta_entries)?;
+    let refs = decode_t7_metadata(input, refs_offset, max_meta_entries)?;
     if bits.len() < total_meta_entries || refs.len() < total_meta_entries {
         return Err(EngineError::invalid(format!(
             "mcraw type-7 metadata too short: bits={} refs={} need={}",
@@ -840,18 +870,19 @@ pub fn decode_mcraw_type7(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn decode_t6_block(out: &mut [u16; T6_BLOCK_SIZE], input: &[u8], offset: usize) -> (usize, u16) {
-    // Match `RawData_Legacy.cpp` exact boundary checks.
-    if offset + T6_HEADER_LEN >= input.len() {
-        out.fill(0);
-        return (input.len().saturating_sub(offset), 0);
+fn decode_t6_block(
+    out: &mut [u16; T6_BLOCK_SIZE],
+    input: &[u8],
+    offset: usize,
+) -> Result<(usize, u16)> {
+    if offset + T6_HEADER_LEN > input.len() {
+        return Err(EngineError::invalid("mcraw legacy block header truncated"));
     }
     let (raw_bits, reference) = decode_block_header(&input[offset..offset + 2]);
     let bits = (raw_bits as usize).min(16);
     let block_bytes = T6_BLOCK_LENGTH[bits];
-    if offset + T6_HEADER_LEN + block_bytes >= input.len() {
-        out.fill(0);
-        return (input.len().saturating_sub(offset), reference);
+    if offset + T6_HEADER_LEN + block_bytes > input.len() {
+        return Err(EngineError::invalid("mcraw legacy block payload truncated"));
     }
 
     let payload = &input[offset + T6_HEADER_LEN..offset + T6_HEADER_LEN + block_bytes];
@@ -879,7 +910,7 @@ fn decode_t6_block(out: &mut [u16; T6_BLOCK_SIZE], input: &[u8], offset: usize) 
             }
         }
     }
-    (T6_HEADER_LEN + block_bytes, reference)
+    Ok((T6_HEADER_LEN + block_bytes, reference))
 }
 
 /// Decode a MotionCam Legacy CompressionType 6 frame into `out` (`width * height` `u16`).
@@ -910,9 +941,9 @@ pub fn decode_mcraw_type6_legacy(
     for y in 0..height {
         let mut x = 0usize;
         while x < padded_w {
-            let (c0, ref0) = decode_t6_block(&mut p0, input, offset);
+            let (c0, ref0) = decode_t6_block(&mut p0, input, offset)?;
             offset += c0;
-            let (c1, ref1) = decode_t6_block(&mut p1, input, offset);
+            let (c1, ref1) = decode_t6_block(&mut p1, input, offset)?;
             offset += c1;
             for k in 0..T6_BLOCK_SIZE {
                 row[x + k * 2] = p0[k].wrapping_add(ref0);
@@ -1075,7 +1106,7 @@ mod tests {
     #[test]
     fn type6_legacy_alternating_frame_matches_reference() {
         // 32x1 frame: even pixels = 100 (bits=0, ref=100), odd pixels = 200 (bits=0, ref=200)
-        // Plus 1 trailing byte because `RawData_Legacy.cpp` uses `offset + HEADER_LEN >= len`.
+        // Exact end (no trailing padding byte required now that boundary checks use `>`).
         let mut encoded = Vec::new();
         let write_hdr = |buf: &mut Vec<u8>, bits: u8, r: u16| {
             buf.push((bits << 4) | (((r >> 8) as u8) & 0x0F));
@@ -1083,12 +1114,40 @@ mod tests {
         };
         write_hdr(&mut encoded, 0, 100);
         write_hdr(&mut encoded, 0, 200);
-        encoded.push(0);
 
         let mut out = vec![0u16; 32];
         decode_mcraw_type6_legacy(&encoded, 32, 1, &mut out).unwrap();
         for (x, &val) in out.iter().enumerate().take(32) {
             assert_eq!(val, if x % 2 == 0 { 100 } else { 200 });
         }
+
+        // Truncated legacy payload (missing second block payload) must return Err, not zero-fill Ok.
+        let mut trunc = Vec::new();
+        write_hdr(&mut trunc, 0, 100);
+        write_hdr(&mut trunc, 8, 200); // claims 16 bytes payload, none present
+        assert!(decode_mcraw_type6_legacy(&trunc, 32, 1, &mut out).is_err());
+    }
+
+    #[test]
+    fn type7_rejects_excessive_padding_and_huge_encoded_dims() {
+        // 131 KiB payload claiming 16384x16384 encoded dims for a 64x4 frame must be rejected.
+        let mut bad = vec![0u8; 32];
+        bad[0..4].copy_from_slice(&16384u32.to_le_bytes());
+        bad[4..8].copy_from_slice(&16384u32.to_le_bytes());
+        bad[8..12].copy_from_slice(&16u32.to_le_bytes());
+        bad[12..16].copy_from_slice(&24u32.to_le_bytes());
+        assert!(validate_mcraw_payload(&bad, 64, 4, 0, true, 7, "").is_err());
+        let mut out = vec![0u16; 64 * 4];
+        assert!(decode_mcraw_type7(&bad, 64, 4, &mut out).is_err());
+
+        // num_blocks exceeding padded max_meta_entries (64 for 64x4) must be rejected.
+        let mut bad_meta = vec![0u8; 28];
+        bad_meta[0..4].copy_from_slice(&64u32.to_le_bytes());
+        bad_meta[4..8].copy_from_slice(&4u32.to_le_bytes());
+        bad_meta[8..12].copy_from_slice(&16u32.to_le_bytes());
+        bad_meta[12..16].copy_from_slice(&22u32.to_le_bytes());
+        bad_meta[16..20].copy_from_slice(&128u32.to_le_bytes()); // > 64 padded entries
+        bad_meta[22..26].copy_from_slice(&64u32.to_le_bytes());
+        assert!(decode_mcraw_type7(&bad_meta, 64, 4, &mut out).is_err());
     }
 }

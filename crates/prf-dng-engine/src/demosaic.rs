@@ -1000,7 +1000,7 @@ pub(crate) fn demosaic_row_half_size_scalar(
     color: &FrameColorParams,
     out_rgb: &mut [[f32; 3]],
 ) {
-    let y0 = (hy * 2).min(h - 1);
+    let y0 = (hy * 2).min(h.saturating_sub(2));
     let y1 = (y0 + 1).min(h - 1);
     let half_w = w / 2;
     assert!(out_rgb.len() >= half_w);
@@ -1048,7 +1048,7 @@ unsafe fn demosaic_row_half_size_neon(
 ) {
     use std::arch::aarch64::*;
 
-    let y0 = (hy * 2).min(h - 1);
+    let y0 = (hy * 2).min(h.saturating_sub(2));
     let y1 = (y0 + 1).min(h - 1);
     let half_w = w / 2;
     assert!(out_rgb.len() >= half_w && bayer.len() >= (y1 + 1) * w);
@@ -1161,7 +1161,7 @@ pub fn demosaic_row_half_size_shaded(
         demosaic_row_half_size(bayer, w, h, hy, cfa, color, out_rgb);
         return;
     };
-    let y0 = (hy * 2).min(h - 1);
+    let y0 = (hy * 2).min(h.saturating_sub(2));
     let y1 = (y0 + 1).min(h - 1);
     let half_w = w / 2;
     assert!(out_rgb.len() >= half_w);

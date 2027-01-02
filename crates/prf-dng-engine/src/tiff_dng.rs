@@ -295,9 +295,21 @@ fn parse_ifd(r: Reader<'_>, ifd_off: usize) -> Result<(Vec<IfdEntry>, usize)> {
     Ok((entries, next_ifd))
 }
 
-fn read_u32_vec(r: Reader<'_>, e: IfdEntry) -> Result<Vec<u32>> {
+const MAX_TIFF_STRIP_OR_TILE_COUNT: usize = 262_144;
+const MAX_LINEARIZATION_COUNT: usize = 65_536;
+const MAX_COLOR_LEVEL_COUNT: usize = 256;
+
+fn read_u32_vec(r: Reader<'_>, e: IfdEntry, max_count: usize) -> Result<Vec<u32>> {
     let n = e.count as usize;
-    let mut out = Vec::with_capacity(n);
+    if n > max_count {
+        return Err(EngineError::invalid(format!(
+            "TIFF tag {} count {} exceeds limit {}",
+            e.tag, n, max_count
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| EngineError::nomem("Out of memory reading TIFF u32 tag"))?;
     for i in 0..n {
         let v = match e.typ {
             1 => r.data[e.val_off + i] as u32,
@@ -315,9 +327,17 @@ fn read_u32_vec(r: Reader<'_>, e: IfdEntry) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-fn read_f64_vec(r: Reader<'_>, e: IfdEntry) -> Result<Vec<f64>> {
+fn read_f64_vec(r: Reader<'_>, e: IfdEntry, max_count: usize) -> Result<Vec<f64>> {
     let n = e.count as usize;
-    let mut out = Vec::with_capacity(n);
+    if n > max_count {
+        return Err(EngineError::invalid(format!(
+            "TIFF tag {} count {} exceeds limit {}",
+            e.tag, n, max_count
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| EngineError::nomem("Out of memory reading TIFF f64 tag"))?;
     for i in 0..n {
         let v = match e.typ {
             1 => r.data[e.val_off + i] as f64,
@@ -369,7 +389,7 @@ fn find_tag(entries: &[IfdEntry], tag: u16) -> Option<IfdEntry> {
 
 fn read_u32_first(r: Reader<'_>, entries: &[IfdEntry], tag: u16) -> Result<Option<u32>> {
     match find_tag(entries, tag) {
-        Some(e) if e.count >= 1 => Ok(Some(read_u32_vec(r, IfdEntry { count: 1, ..e })?[0])),
+        Some(e) if e.count >= 1 => Ok(Some(read_u32_vec(r, IfdEntry { count: 1, ..e }, 1)?[0])),
         _ => Ok(None),
     }
 }
@@ -377,7 +397,7 @@ fn read_u32_first(r: Reader<'_>, entries: &[IfdEntry], tag: u16) -> Result<Optio
 fn read_matrix9(r: Reader<'_>, entries: &[IfdEntry], tag: u16) -> Result<Option<[f64; 9]>> {
     match find_tag(entries, tag) {
         Some(e) if e.count == 9 => {
-            let v = read_f64_vec(r, e)?;
+            let v = read_f64_vec(r, e, 9)?;
             let mut m = [0.0; 9];
             m.copy_from_slice(&v);
             Ok(Some(m))
@@ -424,8 +444,8 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     candidates.push(ifd0.clone());
 
     if let Some(sub_e) = find_tag(&ifd0, TAG_SUB_IFDS) {
-        let offs = read_u32_vec(r, sub_e)?;
-        for off in offs.into_iter().take(MAX_SUBIFDS) {
+        let offs = read_u32_vec(r, sub_e, MAX_SUBIFDS)?;
+        for off in offs {
             if let Ok((sub, _)) = parse_ifd(r, off as usize) {
                 candidates.push(sub);
             }
@@ -486,19 +506,19 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         )));
     }
 
-    let spp = read_u32_first(r, raw_ifd, TAG_SAMPLES_PER_PIXEL)?.unwrap_or(1) as u16;
+    let spp_u32 = read_u32_first(r, raw_ifd, TAG_SAMPLES_PER_PIXEL)?.unwrap_or(1);
     match photometric {
         RawPhotometric::BayerCfa => {
-            if spp != 1 {
+            if spp_u32 != 1 {
                 return Err(EngineError::unsupported(format!(
-                    "SamplesPerPixel={spp} unsupported for Bayer CFA"
+                    "SamplesPerPixel={spp_u32} unsupported for Bayer CFA"
                 )));
             }
         }
         RawPhotometric::LinearRaw => {
-            if spp != 3 && spp != 1 {
+            if spp_u32 != 3 && spp_u32 != 1 {
                 return Err(EngineError::unsupported(format!(
-                    "LinearRaw SamplesPerPixel={spp} unsupported (only 3-channel RGB or 1-channel mono)"
+                    "LinearRaw SamplesPerPixel={spp_u32} unsupported (only 3-channel RGB or 1-channel mono)"
                 )));
             }
             let planar = read_u32_first(r, raw_ifd, TAG_PLANAR_CONFIGURATION)?.unwrap_or(1);
@@ -509,24 +529,26 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
             }
         }
     }
+    let spp = spp_u32 as u16;
 
     let bps_e = find_tag(raw_ifd, TAG_BITS_PER_SAMPLE)
         .ok_or_else(|| EngineError::invalid("Missing BitsPerSample"))?;
-    let bps_vec = read_u32_vec(r, bps_e)?;
+    let bps_vec = read_u32_vec(r, bps_e, 16)?;
     if bps_vec.is_empty() {
         return Err(EngineError::invalid("Empty BitsPerSample"));
     }
-    let bps = bps_vec[0] as u16;
-    if !(8..=16).contains(&bps) {
+    let bps_u32 = bps_vec[0];
+    if !(8..=16).contains(&bps_u32) {
         return Err(EngineError::unsupported(format!(
-            "BitsPerSample={bps} unsupported"
+            "BitsPerSample={bps_u32} unsupported"
         )));
     }
-    if bps_vec.iter().any(|&b| b as u16 != bps) {
+    if bps_vec.iter().any(|&b| b != bps_u32) {
         return Err(EngineError::unsupported(format!(
             "Non-uniform BitsPerSample {bps_vec:?} unsupported"
         )));
     }
+    let bps = bps_u32 as u16;
 
     let comp_val = read_u32_first(r, raw_ifd, TAG_COMPRESSION)?.unwrap_or(1);
     let compression = match comp_val {
@@ -542,7 +564,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     // CFA pattern (required for Bayer CFA 2x2; unused for LinearRaw).
     let raw_cfa = if photometric == RawPhotometric::BayerCfa {
         if let Some(dim_e) = find_tag(raw_ifd, TAG_CFA_REPEAT_DIM) {
-            let dims = read_u32_vec(r, dim_e)?;
+            let dims = read_u32_vec(r, dim_e, 2)?;
             if dims.len() != 2 || dims[0] != 2 || dims[1] != 2 {
                 return Err(EngineError::unsupported(format!(
                     "Non-2x2 CFARepeatPatternDim: {dims:?}"
@@ -582,8 +604,8 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
             .ok_or_else(|| EngineError::invalid("Missing TileWidth"))?;
         let tile_h = read_u32_first(r, raw_ifd, TAG_TILE_LENGTH)?
             .ok_or_else(|| EngineError::invalid("Missing TileLength"))?;
-        let offsets = read_u32_vec(r, toff_e)?;
-        let byte_counts = read_u32_vec(r, tcnt_e)?;
+        let offsets = read_u32_vec(r, toff_e, MAX_TIFF_STRIP_OR_TILE_COUNT)?;
+        let byte_counts = read_u32_vec(r, tcnt_e, MAX_TIFF_STRIP_OR_TILE_COUNT)?;
         if tile_w == 0
             || tile_h == 0
             || tile_w > MAX_DIM
@@ -603,8 +625,8 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         find_tag(raw_ifd, TAG_STRIP_OFFSETS),
         find_tag(raw_ifd, TAG_STRIP_BYTE_COUNTS),
     ) {
-        let offsets = read_u32_vec(r, soff_e)?;
-        let byte_counts = read_u32_vec(r, scnt_e)?;
+        let offsets = read_u32_vec(r, soff_e, MAX_TIFF_STRIP_OR_TILE_COUNT)?;
+        let byte_counts = read_u32_vec(r, scnt_e, MAX_TIFF_STRIP_OR_TILE_COUNT)?;
         let rows_per_strip = read_u32_first(r, raw_ifd, TAG_ROWS_PER_STRIP)?.unwrap_or(raw_h);
         if rows_per_strip == 0 || offsets.len() != byte_counts.len() || offsets.is_empty() {
             return Err(EngineError::invalid("Invalid TIFF strip geometry"));
@@ -624,7 +646,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     // DefaultCropOrigin/DefaultCropSize only in `raw_inset_crops` and does not crop pixels).
     let (mut active_x, mut active_y, mut active_w, mut active_h) = (0u32, 0u32, raw_w, raw_h);
     if let Some(aa_e) = find_tag(raw_ifd, TAG_ACTIVE_AREA) {
-        let aa = read_u32_vec(r, aa_e)?;
+        let aa = read_u32_vec(r, aa_e, 4)?;
         if aa.len() == 4 {
             let (top, left, bottom, right) = (aa[0], aa[1], aa[2], aa[3]);
             if top < bottom
@@ -649,7 +671,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
 
     // LinearizationTable.
     let linearization_table = if let Some(lt_e) = find_tag(raw_ifd, TAG_LINEARIZATION_TABLE) {
-        let v = read_u32_vec(r, lt_e)?;
+        let v = read_u32_vec(r, lt_e, MAX_LINEARIZATION_COUNT)?;
         if v.is_empty() || v.len() > 65536 {
             return Err(EngineError::invalid("Invalid LinearizationTable size"));
         }
@@ -670,7 +692,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     if let Some(bl_e) =
         find_tag(raw_ifd, TAG_BLACK_LEVEL).or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL))
     {
-        let vals = read_f64_vec(r, bl_e)?;
+        let vals = read_f64_vec(r, bl_e, MAX_COLOR_LEVEL_COUNT)?;
         if photometric == RawPhotometric::LinearRaw {
             if spp == 1 {
                 if !vals.is_empty() {
@@ -701,7 +723,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
             let (rep_r, rep_c) = if let Some(dim_e) = find_tag(raw_ifd, TAG_BLACK_LEVEL_REPEAT_DIM)
                 .or_else(|| find_tag(&ifd0, TAG_BLACK_LEVEL_REPEAT_DIM))
             {
-                let d = read_u32_vec(r, dim_e)?;
+                let d = read_u32_vec(r, dim_e, 2)?;
                 if d.len() == 2 && d[0] >= 1 && d[1] >= 1 {
                     (d[0] as usize, d[1] as usize)
                 } else {
@@ -742,7 +764,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
     let white_level = if let Some(wl_e) =
         find_tag(raw_ifd, TAG_WHITE_LEVEL).or_else(|| find_tag(&ifd0, TAG_WHITE_LEVEL))
     {
-        let v = read_f64_vec(r, wl_e)?;
+        let v = read_f64_vec(r, wl_e, 16)?;
         if !v.is_empty() && v[0] > 0.0 {
             v[0] as f32
         } else {
@@ -775,7 +797,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
 
     let as_shot_neutral = find_tag(&ifd0, TAG_AS_SHOT_NEUTRAL)
         .or_else(|| find_tag(raw_ifd, TAG_AS_SHOT_NEUTRAL))
-        .map(|e| read_f64_vec(r, e))
+        .map(|e| read_f64_vec(r, e, 16))
         .transpose()?
         .and_then(|v| {
             if v.len() >= 3 && v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0 {
@@ -787,7 +809,7 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
 
     let as_shot_white_xy = find_tag(&ifd0, TAG_AS_SHOT_WHITE_XY)
         .or_else(|| find_tag(raw_ifd, TAG_AS_SHOT_WHITE_XY))
-        .map(|e| read_f64_vec(r, e))
+        .map(|e| read_f64_vec(r, e, 4))
         .transpose()?
         .and_then(|v| {
             if v.len() >= 2 && v[0] > 0.0 && v[1] > 0.0 {

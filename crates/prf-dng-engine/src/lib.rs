@@ -2415,4 +2415,223 @@ mod tests {
         );
         unsafe { ffi::prf_rs_session_destroy(sess) };
     }
+
+    #[test]
+    fn lens_shading_gbrg_bggr_preserve_row_parity_g_even_g_odd() {
+        use crate::tiff_dng::CfaPattern;
+        // Camera2 order: [R, G_even (row 0), G_odd (row 1), B]
+        let ch = [
+            vec![1.0f32; 4], // R
+            vec![1.5f32; 4], // G_even (even rows: cells 0, 1)
+            vec![2.5f32; 4], // G_odd  (odd rows: cells 2, 3)
+            vec![1.0f32; 4], // B
+        ];
+        for cfa in [
+            CfaPattern::RGGB,
+            CfaPattern::GRBG,
+            CfaPattern::GBRG,
+            CfaPattern::BGGR,
+        ] {
+            let ls =
+                LensShadingMap::from_camera2_rgbg(cfa, 2, 2, ch.clone(), 4, 4, 4, 4).expect("ls");
+            for cell in 0..4 {
+                if cfa.0[cell] == 1 {
+                    let expected = if cell < 2 { 1.5f32 } else { 2.5f32 };
+                    let got = ls.sample_cell(cell, 0, 0);
+                    assert!(
+                        (got - expected).abs() < 1e-5,
+                        "cfa={:?} cell={cell}: got {got}, expected {expected}",
+                        cfa.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiff_dng_rejects_unbounded_tag_count_and_u16_truncation() {
+        let build_ifd = |tags: &[(u16, u16, u32, u32)]| -> Vec<u8> {
+            let mut d = Vec::new();
+            d.extend_from_slice(b"II");
+            d.extend_from_slice(&42u16.to_le_bytes());
+            d.extend_from_slice(&8u32.to_le_bytes());
+            d.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for &(tag, typ, cnt, val) in tags {
+                d.extend_from_slice(&tag.to_le_bytes());
+                d.extend_from_slice(&typ.to_le_bytes());
+                d.extend_from_slice(&cnt.to_le_bytes());
+                d.extend_from_slice(&val.to_le_bytes());
+            }
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.resize(512, 0);
+            d
+        };
+
+        // SubIFDs BYTE count=64 exceeds MAX_SUBIFDS (16) even though file is only 512 bytes.
+        let sub_overflow = build_ifd(&[
+            (256, 4, 1, 8),
+            (257, 4, 1, 8),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 256),
+            (279, 4, 1, 128),
+            (330, 1, 64, 200), // SubIFDs count=64
+            (33421, 3, 2, 0x00020002),
+            (33422, 1, 4, 0x02010100),
+        ]);
+        assert!(crate::tiff_dng::parse_dng(&sub_overflow).is_err());
+
+        // SamplesPerPixel=65537 must NOT truncate to 1 and pass as Bayer.
+        let spp_trunc = build_ifd(&[
+            (256, 4, 1, 8),
+            (257, 4, 1, 8),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 256),
+            (277, 4, 1, 65537), // truncates to 1 if cast to u16 before validation!
+            (279, 4, 1, 128),
+            (33421, 3, 2, 0x00020002),
+            (33422, 1, 4, 0x02010100),
+        ]);
+        assert!(crate::tiff_dng::parse_dng(&spp_trunc).is_err());
+
+        // BitsPerSample=65544 must NOT truncate to 8 and pass validation.
+        let bps_trunc = build_ifd(&[
+            (256, 4, 1, 8),
+            (257, 4, 1, 8),
+            (258, 4, 1, 65544), // truncates to 8 if cast to u16 before validation!
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 256),
+            (279, 4, 1, 128),
+            (33421, 3, 2, 0x00020002),
+            (33422, 1, 4, 0x02010100),
+        ]);
+        assert!(crate::tiff_dng::parse_dng(&bps_trunc).is_err());
+    }
+
+    #[test]
+    fn ffi_rejects_invalid_pix_fmt_and_dims_before_slice_creation() {
+        let cfg = ffi::PrfRsConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: 3,
+            dng_quality: 0,
+            dng_color: 2,
+            dng_map: 0,
+            lut_path: std::ptr::null(),
+            lut_intensity: 0.0,
+            threads: 1,
+            disable_lens_shading: 0,
+        };
+        let mut err_buf = [0 as std::os::raw::c_char; 256];
+        let sess = unsafe { ffi::prf_rs_session_create(&cfg, err_buf.as_mut_ptr(), err_buf.len()) };
+        assert!(!sess.is_null());
+
+        let dummy = [0u8; 64];
+        let mut out_ptr: *const u8 = std::ptr::null();
+        let mut out_len: usize = 0;
+
+        // YUV420P (0) must be rejected cleanly before from_raw_parts.
+        let rc_fmt = unsafe {
+            ffi::prf_rs_encode_yuv_prores(
+                sess,
+                0, // YUV420P - unsupported for ProRes encode
+                16,
+                16,
+                1,
+                1,
+                1,
+                dummy.as_ptr(),
+                16,
+                dummy.as_ptr(),
+                8,
+                dummy.as_ptr(),
+                8,
+                &mut out_ptr,
+                &mut out_len,
+                std::ptr::null_mut(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc_fmt, 1, "expected PRF_RS_UNSUPPORTED for YUV420P");
+
+        // Zero width with valid YUV422P10LE (3) must return PRF_RS_INVALID.
+        let rc_dim = unsafe {
+            ffi::prf_rs_encode_yuv_prores(
+                sess,
+                3, // YUV422P10LE
+                0,
+                16,
+                1,
+                1,
+                1,
+                dummy.as_ptr(),
+                32,
+                dummy.as_ptr(),
+                16,
+                dummy.as_ptr(),
+                16,
+                &mut out_ptr,
+                &mut out_len,
+                std::ptr::null_mut(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc_dim, 2, "expected PRF_RS_INVALID for width=0");
+
+        // prf_rs_lut_apply_yuv must reject oversized dimensions before constructing slices.
+        let mut lut_dummy = [0u8; 64];
+        let rc_lut_dim = unsafe {
+            ffi::prf_rs_lut_apply_yuv(
+                std::ptr::NonNull::dangling().as_ptr(),
+                3, // YUV422P10LE
+                crate::tiff_dng::MAX_DIM + 1,
+                16,
+                0,
+                0,
+                lut_dummy.as_mut_ptr(),
+                32,
+                lut_dummy.as_mut_ptr(),
+                16,
+                lut_dummy.as_mut_ptr(),
+                16,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc_lut_dim, 2, "expected PRF_RS_INVALID for oversized width");
+
+        unsafe { ffi::prf_rs_session_destroy(sess) };
+    }
+
+    #[test]
+    fn demosaic_half_size_h2_preserves_cfa_parity() {
+        use crate::color::FrameColorParams;
+        use crate::demosaic::demosaic_row_half_size_scalar;
+        use crate::tiff_dng::CfaPattern;
+
+        // 4x2 RGGB Bayer frame: row 0 = [R=1000, G=500, R=1000, G=500], row 1 = [G=500, B=200, G=500, B=200]
+        let bayer: Vec<u16> = vec![1000, 500, 1000, 500, 500, 200, 500, 200];
+        let color = FrameColorParams {
+            black: [0.0; 4],
+            scale: [1.0 / 1000.0; 4],
+            cam_to_target: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+            apply_apple_log: false,
+        };
+        let mut row0 = [[0.0f32; 3]; 2];
+        let mut row1 = [[0.0f32; 3]; 2];
+        demosaic_row_half_size_scalar(&bayer, 4, 2, 0, CfaPattern::RGGB, &color, &mut row0);
+        demosaic_row_half_size_scalar(&bayer, 4, 2, 1, CfaPattern::RGGB, &color, &mut row1);
+        // hy=1 on h=2 must clamp y0 to 0 (not 1), so row1 matches row0 instead of swapping CFA rows.
+        assert_eq!(row0, row1);
+        assert!((row0[0][0] - 1.0).abs() < 1e-4);
+        assert!((row0[0][1] - 0.5).abs() < 1e-4);
+        assert!((row0[0][2] - 0.2).abs() < 1e-4);
+    }
 }

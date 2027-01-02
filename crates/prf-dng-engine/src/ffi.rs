@@ -1168,6 +1168,15 @@ pub unsafe extern "C" fn prf_rs_lut_apply_yuv(
         let fmt = YuvPixFmt::from_i32(pix_fmt).ok_or_else(|| {
             EngineError::unsupported(format!("Unsupported Rust LUT pix_fmt {pix_fmt}"))
         })?;
+        if width == 0
+            || height == 0
+            || width > crate::tiff_dng::MAX_DIM
+            || height > crate::tiff_dng::MAX_DIM
+        {
+            return Err(EngineError::invalid(format!(
+                "Invalid dimensions {width}x{height} in prf_rs_lut_apply_yuv"
+            )));
+        }
         let need_v = fmt != YuvPixFmt::Nv12;
         if need_v && plane_v.is_null() {
             return Err(EngineError::invalid("plane_v is null for 3-plane YUV"));
@@ -1273,6 +1282,20 @@ pub unsafe extern "C" fn prf_rs_encode_yuv_prores(
             let fmt = YuvPixFmt::from_i32(pix_fmt).ok_or_else(|| {
                 EngineError::unsupported(format!("Unsupported Rust ProRes pix_fmt {pix_fmt}"))
             })?;
+            if fmt != YuvPixFmt::Yuv422p10le && fmt != YuvPixFmt::Yuv444p10le {
+                return Err(EngineError::unsupported(format!(
+                    "prf_rs_encode_yuv_prores only supports YUV422P10LE/YUV444P10LE, got {fmt:?}"
+                )));
+            }
+            if width == 0
+                || height == 0
+                || width > crate::tiff_dng::MAX_DIM
+                || height > crate::tiff_dng::MAX_DIM
+            {
+                return Err(EngineError::invalid(format!(
+                    "Invalid dimensions {width}x{height} in prf_rs_encode_yuv_prores"
+                )));
+            }
             let h = height as usize;
             let y_len = h
                 .checked_mul(stride_y)

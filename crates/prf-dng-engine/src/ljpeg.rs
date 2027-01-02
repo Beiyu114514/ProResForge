@@ -40,7 +40,8 @@ struct HuffTable {
     ///   caller reads extra `ssss` bits.
     /// * `0`: rare 11..=16-bit code, falls back to `max_code` / `val_offset`.
     fast_lut: [i32; HUFF_LUT_SIZE],
-    /// For slow path (11..=16 bits): `(max_code[len], val_offset[len])`.
+    /// For slow path (11..=16 bits): `(min_code[len], max_code[len], val_offset[len])`.
+    min_code: [i32; 17],
     max_code: [i32; 17],
     val_offset: [i32; 17],
     symbols: Vec<u8>,
@@ -50,6 +51,7 @@ impl HuffTable {
     fn build(counts: &[u8; 16], symbols: &[u8]) -> Result<Self> {
         let mut t = Self {
             fast_lut: [0i32; HUFF_LUT_SIZE],
+            min_code: [i32::MAX; 17],
             max_code: [-1; 17],
             val_offset: [0; 17],
             symbols: symbols.to_vec(),
@@ -67,9 +69,11 @@ impl HuffTable {
                 return Err(EngineError::invalid("LJpeg oversubscribed Huffman table"));
             }
             if cnt == 0 {
+                t.min_code[bits] = i32::MAX;
                 t.max_code[bits] = -1;
             } else {
                 t.val_offset[bits] = sym_idx as i32 - code as i32;
+                t.min_code[bits] = code as i32;
                 t.max_code[bits] = (code + cnt as u32 - 1) as i32;
                 if bits <= HUFF_LUT_BITS {
                     for j in 0..cnt {
@@ -262,7 +266,7 @@ impl<'a> JpegBitReader<'a> {
             let mut found = None;
             for bits in (HUFF_LUT_BITS + 1)..=16 {
                 code = (code << 1) | (self.get_bits(1) as i32);
-                if code <= table.max_code[bits] {
+                if code >= table.min_code[bits] && code <= table.max_code[bits] {
                     let sym_i = (code + table.val_offset[bits]) as usize;
                     found = table.symbols.get(sym_i).copied();
                     break;
@@ -334,6 +338,15 @@ fn predict(predictor: u8, ra: i32, rb: i32, rc: i32) -> i32 {
 
 /// Decode one Lossless JPEG stream into interleaved `u16` samples (`sof_h * sof_w * ncomp`).
 pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u16>)> {
+    decode_ljpeg_stream_for_region(stream, None)
+}
+
+/// Decode one Lossless JPEG stream, validating SOF3 geometry against the expected
+/// `(box_w, box_h, copy_w, copy_h)` region before allocating the sample buffer.
+fn decode_ljpeg_stream_for_region(
+    stream: &[u8],
+    expected_region: Option<(usize, usize, usize, usize)>,
+) -> Result<(usize, usize, usize, Vec<u16>)> {
     if stream.len() < 4 || stream[0] != 0xFF || stream[1] != 0xD8 {
         return Err(EngineError::invalid("LJpeg stream missing SOI (0xFFD8)"));
     }
@@ -488,6 +501,19 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
     let ncomp = comps.len();
     if sof_w == 0 || sof_h == 0 || ncomp == 0 {
         return Err(EngineError::invalid("LJpeg missing SOF3"));
+    }
+    if let Some((box_w, box_h, copy_w, copy_h)) = expected_region {
+        let row_aligned = (sof_w.saturating_mul(ncomp) == box_w
+            || sof_w.saturating_mul(ncomp) == copy_w)
+            && (sof_h == box_h || sof_h == copy_h);
+        let quad_2x2 = ncomp == 4
+            && (sof_w.saturating_mul(2) == box_w || sof_w.saturating_mul(2) == copy_w)
+            && (sof_h.saturating_mul(2) == box_h || sof_h.saturating_mul(2) == copy_h);
+        if !row_aligned && !quad_2x2 {
+            return Err(EngineError::unsupported(format!(
+                "LJpeg geometry mismatch: SOF {sof_w}x{sof_h}x{ncomp} vs region {box_w}x{box_h}"
+            )));
+        }
     }
     let mut comp_tables: [Option<&HuffTable>; 4] = [None; 4];
     for c in 0..ncomp {
@@ -647,14 +673,10 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             for c in 0..ncomp {
                 let pred = if (x == 0 && y == 0) || is_restart {
                     init_pred
-                } else if y == 0 || (restart_interval > 0 && since_restart < sof_w && x > 0) {
+                } else if y == 0 {
                     out[row_off + (x - 1) * ncomp + c] as i32
                 } else if x == 0 {
-                    if restart_interval > 0 && since_restart < sof_w {
-                        init_pred
-                    } else {
-                        out[(y - 1) * row_stride + c] as i32
-                    }
+                    out[(y - 1) * row_stride + c] as i32
                 } else {
                     let ra = out[row_off + (x - 1) * ncomp + c] as i32;
                     let rb = out[(y - 1) * row_stride + x * ncomp + c] as i32;
@@ -980,7 +1002,8 @@ pub fn unpack_dng_bayer(
                             }
                         }
                         DngCompression::LosslessJpeg => {
-                            let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                            let (sw, sh_lj, nc, samples) =
+                                decode_ljpeg_stream_for_region(src, Some((raw_w, sh, raw_w, sh)))?;
                             scatter_ljpeg_to_region(
                                 &samples, sw, sh_lj, nc, raw_w, sh, dst, raw_w, raw_w, sh,
                             )?;
@@ -1071,7 +1094,10 @@ pub fn unpack_dng_bayer(
                                     }
                                 }
                                 DngCompression::LosslessJpeg => {
-                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream_for_region(
+                                        src,
+                                        Some((tw, th, cw, bh)),
+                                    )?;
                                     scatter_ljpeg_to_region(
                                         &samples,
                                         sw,
@@ -1273,7 +1299,10 @@ pub fn unpack_dng_linear_rgb(
                             }
                         }
                         DngCompression::LosslessJpeg => {
-                            let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                            let (sw, sh_lj, nc, samples) = decode_ljpeg_stream_for_region(
+                                src,
+                                Some((raw_row_samples, sh, raw_row_samples, sh)),
+                            )?;
                             scatter_ljpeg_to_region(
                                 &samples,
                                 sw,
@@ -1375,7 +1404,10 @@ pub fn unpack_dng_linear_rgb(
                                     }
                                 }
                                 DngCompression::LosslessJpeg => {
-                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream(src)?;
+                                    let (sw, sh_lj, nc, samples) = decode_ljpeg_stream_for_region(
+                                        src,
+                                        Some((tile_row_samples, th, cw_samples, bh)),
+                                    )?;
                                     scatter_ljpeg_to_region(
                                         &samples,
                                         sw,
@@ -1452,4 +1484,227 @@ pub fn unpack_dng_linear_rgb(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dht_segment(table_id: u8, counts: &[u8; 16], symbols: &[u8]) -> Vec<u8> {
+        let mut s = vec![0xFF, 0xC4];
+        let len = (2 + 1 + 16 + symbols.len()) as u16;
+        s.extend_from_slice(&len.to_be_bytes());
+        s.push(table_id & 0x03);
+        s.extend_from_slice(counts);
+        s.extend_from_slice(symbols);
+        s
+    }
+
+    fn make_sof3_segment(precision: u8, w: u16, h: u16, ncomp: u8) -> Vec<u8> {
+        let mut s = vec![0xFF, 0xC3];
+        let len = (2 + 1 + 2 + 2 + 1 + (ncomp as usize) * 3) as u16;
+        s.extend_from_slice(&len.to_be_bytes());
+        s.push(precision);
+        s.extend_from_slice(&h.to_be_bytes());
+        s.extend_from_slice(&w.to_be_bytes());
+        s.push(ncomp);
+        for c in 0..ncomp {
+            s.push(c + 1);
+            s.push(0x11);
+            s.push(0);
+        }
+        s
+    }
+
+    fn make_dri_segment(interval: u16) -> Vec<u8> {
+        let mut s = vec![0xFF, 0xDD, 0x00, 0x04];
+        s.extend_from_slice(&interval.to_be_bytes());
+        s
+    }
+
+    fn make_sos_segment(ncomp: u8, predictor: u8) -> Vec<u8> {
+        let mut s = vec![0xFF, 0xDA];
+        let len = (2 + 1 + (ncomp as usize) * 2 + 3) as u16;
+        s.extend_from_slice(&len.to_be_bytes());
+        s.push(ncomp);
+        for c in 0..ncomp {
+            s.push(c + 1);
+            s.push(0x00);
+        }
+        s.push(predictor);
+        s.push(0);
+        s.push(0);
+        s
+    }
+
+    fn push_bit(buf: &mut Vec<u8>, acc: &mut u32, bits: &mut u32, val: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        *acc = (*acc << n) | (val & ((1u32 << n) - 1));
+        *bits += n;
+        while *bits >= 8 {
+            *bits -= 8;
+            let byte = ((*acc >> *bits) & 0xFF) as u8;
+            buf.push(byte);
+            if byte == 0xFF {
+                buf.push(0x00);
+            }
+        }
+    }
+
+    fn flush_bits(buf: &mut Vec<u8>, acc: &mut u32, bits: &mut u32) {
+        if *bits > 0 {
+            let pad = 8 - *bits;
+            push_bit(buf, acc, bits, (1u32 << pad) - 1, pad);
+        }
+    }
+
+    #[test]
+    fn ljpeg_region_check_rejects_oversized_sof_before_alloc() {
+        // Claims a 16384x16384 SOF3 (512 MiB) inside a 64x64 expected tile region.
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        let mut stream = vec![0xFF, 0xD8];
+        stream.extend_from_slice(&make_dht_segment(0, &counts, &[0]));
+        stream.extend_from_slice(&make_sof3_segment(16, 16384, 16384, 1));
+        stream.extend_from_slice(&make_sos_segment(1, 1));
+        stream.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+        let err = decode_ljpeg_stream_for_region(&stream, Some((64, 64, 64, 64))).unwrap_err();
+        assert!(
+            err.to_string().contains("geometry mismatch"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn ljpeg_slow_huffman_rejects_code_below_min_code() {
+        // Build a valid table with a single 13-bit codeword = 0b1_1111_1111_1110 (8190).
+        // Feeding code 0b0_0000_0000_0000 must fail instead of aliasing sym 0.
+        let mut counts = [0u8; 16];
+        counts[0] = 1; // 1-bit code: 0 -> sym 0
+        counts[1] = 1; // 2-bit code: 10 -> sym 1
+        counts[2] = 1; // 3-bit code: 110 -> sym 2
+        counts[3] = 1; // 4-bit code: 1110 -> sym 3
+        counts[4] = 1; // 5-bit code: 11110 -> sym 4
+        counts[5] = 1; // 6-bit code: 111110 -> sym 5
+        counts[6] = 1; // 7-bit code: 1111110 -> sym 6
+        counts[7] = 1; // 8-bit code: 11111110 -> sym 7
+        counts[8] = 1; // 9-bit code: 111111110 -> sym 8
+        counts[9] = 1; // 10-bit code: 1111111110 -> sym 9
+        counts[10] = 0; // no 11-bit codes
+        counts[11] = 0; // no 12-bit codes
+        counts[12] = 1; // 13-bit code: 1111111111110 -> sym 0
+        let syms = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+        let tbl = HuffTable::build(&counts, &syms).expect("valid DHT");
+        assert!(tbl.min_code[11] > tbl.max_code[11]);
+        assert!(tbl.min_code[12] > tbl.max_code[12]);
+        assert_eq!(tbl.min_code[13], tbl.max_code[13]);
+
+        // Feed 16 ones -> exceeds max_code[13], and lower values below min_code[13] must reject.
+        let mut br = JpegBitReader::new(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00], 0);
+        assert!(br.decode_diff_slow(&tbl, 0, 0).is_err());
+
+        // Construct a table where min_code[13] > 0 by reserving 10..12-bit slots on low prefix.
+        let mut counts2 = [0u8; 16];
+        counts2[10] = 0;
+        counts2[11] = 0;
+        counts2[12] = 1; // code 0b0000000000000
+        let tbl2 = HuffTable::build(&counts2, &[0]).expect("valid sparse DHT");
+        // All-1 prefix (code 0x1FFF) is > max_code[13] == 0 and must error.
+        let mut br_hi = JpegBitReader::new(&[0xFF, 0x00, 0xFF, 0x00], 0);
+        assert!(br_hi.decode_diff_slow(&tbl2, 0, 0).is_err());
+        // With 1-bit code 0 taken, the 13-bit code starts at min_code[13] == 0x1000.
+        // Feeding a strictly smaller 13-bit code (0x0800) must fail instead of aliasing sym 0.
+        let mut counts3 = [0u8; 16];
+        counts3[0] = 1; // 1-bit: 0
+        counts3[12] = 1; // 13-bit: 0x1000
+        let tbl3 = HuffTable::build(&counts3, &[0, 0]).expect("valid DHT3");
+        assert_eq!(tbl3.min_code[13], 0x1000);
+        let data3 = [0x40u8, 0x00, 0x00, 0x00]; // 13 bits = 0x0800 < 0x1000
+        let mut br3 = JpegBitReader::new(&data3, 0);
+        assert!(br3.decode_diff_slow(&tbl3, 0, 0).is_err());
+    }
+
+    #[test]
+    fn ljpeg_general_non_row_aligned_restart_with_predictor7() {
+        // 4x2 image, 1 component, predictor 7 = (ra + rb) >> 1, DRI = 3 (not aligned to width=4).
+        // All diffs encoded as 0 (1-bit Huffman code '0').
+        let mut counts = [0u8; 16];
+        counts[0] = 1; // 1-bit '0' -> ssss = 0 (diff = 0)
+        let mut stream = vec![0xFF, 0xD8];
+        stream.extend_from_slice(&make_dht_segment(0, &counts, &[0]));
+        stream.extend_from_slice(&make_dri_segment(3));
+        stream.extend_from_slice(&make_sof3_segment(12, 4, 2, 1)); // init_pred = 2048
+        stream.extend_from_slice(&make_sos_segment(1, 7));
+
+        let mut scan = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0u32;
+        // First 3 MCUs: (0,0)=2048, (1,0)=2048, (2,0)=2048
+        for _ in 0..3 {
+            push_bit(&mut scan, &mut acc, &mut bits, 0, 1);
+        }
+        flush_bits(&mut scan, &mut acc, &mut bits);
+        scan.extend_from_slice(&[0xFF, 0xD0]); // RST0
+                                               // Next 3 MCUs: (3,0)=2048 (restart!), (0,1)=rb=2048, (1,1)=(ra+rb)>>1=2048
+        for _ in 0..3 {
+            push_bit(&mut scan, &mut acc, &mut bits, 0, 1);
+        }
+        flush_bits(&mut scan, &mut acc, &mut bits);
+        scan.extend_from_slice(&[0xFF, 0xD1]); // RST1
+                                               // Last 2 MCUs: (2,1)=2048 (restart!), (3,1)=(ra+rb)>>1=2048
+        for _ in 0..2 {
+            push_bit(&mut scan, &mut acc, &mut bits, 0, 1);
+        }
+        flush_bits(&mut scan, &mut acc, &mut bits);
+        stream.extend_from_slice(&scan);
+        stream.extend_from_slice(&[0xFF, 0xD9]);
+
+        let (dw, dh, nc, px) = decode_ljpeg_stream(&stream).expect("decode pred7 non-aligned DRI");
+        assert_eq!((dw, dh, nc), (4, 2, 1));
+        assert!(px.iter().all(|&v| v == 2048), "got {px:?}");
+
+        // Now repeat with predictor 2 (rb = top neighbor) and non-zero diff at (0,1)
+        // using 1-bit '0' -> ssss=0 and 2-bit '10' -> ssss=1 (+1 or -1).
+        let mut counts2 = [0u8; 16];
+        counts2[0] = 1; // '0' -> ssss=0
+        counts2[1] = 1; // '10' -> ssss=1
+        let mut s2 = vec![0xFF, 0xD8];
+        s2.extend_from_slice(&make_dht_segment(0, &counts2, &[0, 1]));
+        s2.extend_from_slice(&make_dri_segment(3));
+        s2.extend_from_slice(&make_sof3_segment(12, 4, 2, 1)); // init_pred = 2048
+        s2.extend_from_slice(&make_sos_segment(1, 2)); // predictor 2 = Rb (above)
+
+        let mut scan2 = Vec::new();
+        acc = 0;
+        bits = 0;
+        // (0,0): init=2048 + 1 = 2049
+        push_bit(&mut scan2, &mut acc, &mut bits, 0b10, 2);
+        push_bit(&mut scan2, &mut acc, &mut bits, 1, 1); // +1
+                                                         // (1,0): left=2049 + 0 = 2049
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        // (2,0): left=2049 + 0 = 2049
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        flush_bits(&mut scan2, &mut acc, &mut bits);
+        scan2.extend_from_slice(&[0xFF, 0xD0]); // RST0
+                                                // (3,0): restart -> init=2048 + 0 = 2048
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        // (0,1): x==0, since_restart=1 < sof_w=4 -> MUST use Rb=(0,0)=2049 (NOT init_pred=2048!)
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        // (1,1): x=1, since_restart=2 < sof_w=4 -> MUST use pred2(Rb=(1,0)=2049) (NOT Ra!)
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        flush_bits(&mut scan2, &mut acc, &mut bits);
+        scan2.extend_from_slice(&[0xFF, 0xD1]); // RST1
+                                                // (2,1): restart -> init=2048 + 0 = 2048
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        // (3,1): pred2(Rb=(3,0)=2048) + 0 = 2048
+        push_bit(&mut scan2, &mut acc, &mut bits, 0, 1);
+        flush_bits(&mut scan2, &mut acc, &mut bits);
+        s2.extend_from_slice(&scan2);
+        s2.extend_from_slice(&[0xFF, 0xD9]);
+
+        let (_, _, _, px2) = decode_ljpeg_stream(&s2).expect("decode pred2 non-aligned DRI");
+        assert_eq!(px2, vec![2049, 2049, 2049, 2048, 2049, 2049, 2048, 2048]);
+    }
 }

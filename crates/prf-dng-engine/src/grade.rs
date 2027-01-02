@@ -563,6 +563,15 @@ impl ColorGrade {
     /// and `StudioGlRenderer.kt` GLSL ES 3.00 fragment shader.
     #[inline]
     pub fn apply_primary(&self, rgb_in: [f32; 3]) -> [f32; 3] {
+        self.apply_primary_with_curves(rgb_in, None)
+    }
+
+    #[inline]
+    fn apply_primary_with_curves(
+        &self,
+        rgb_in: [f32; 3],
+        pre_curves: Option<&PrecomputedCurves>,
+    ) -> [f32; 3] {
         let mut r = rgb_in[0].clamp(0.0, 1.0);
         let mut g = rgb_in[1].clamp(0.0, 1.0);
         let mut b = rgb_in[2].clamp(0.0, 1.0);
@@ -643,7 +652,11 @@ impl ColorGrade {
         }
 
         // 3c. ColorGrade v2: Monotone Cubic Hermite Tone Curves (Master -> R/G/B).
-        if self.has_curves() {
+        if let Some((m_lut, r_lut, g_lut, b_lut)) = pre_curves {
+            r = sample_lut256_linear(r_lut, sample_lut256_linear(m_lut, r));
+            g = sample_lut256_linear(g_lut, sample_lut256_linear(m_lut, g));
+            b = sample_lut256_linear(b_lut, sample_lut256_linear(m_lut, b));
+        } else if self.has_curves() {
             let m_lut = self.curves.master.sample_table_256();
             let r_lut = self.curves.red.sample_table_256();
             let g_lut = self.curves.green.sample_table_256();
@@ -687,6 +700,18 @@ impl ColorGrade {
         base_lut: Option<&CubeLut3D>,
         lut_intensity: f32,
     ) -> [f32; 3] {
+        self.apply_full_with_curves(rgb_in, input_space, base_lut, lut_intensity, None)
+    }
+
+    #[inline]
+    fn apply_full_with_curves(
+        &self,
+        rgb_in: [f32; 3],
+        input_space: GradeInputSpace,
+        base_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        pre_curves: Option<&PrecomputedCurves>,
+    ) -> [f32; 3] {
         let mut rgb = [
             rgb_in[0].clamp(0.0, 1.0),
             rgb_in[1].clamp(0.0, 1.0),
@@ -720,7 +745,7 @@ impl ColorGrade {
         }
 
         // Stage 2: Working-space primary grade.
-        rgb = self.apply_primary(rgb);
+        rgb = self.apply_primary_with_curves(rgb, pre_curves);
 
         // Stage 3: Base 3D LUT with intensity blend.
         if let Some(lut) = base_lut {
@@ -768,6 +793,16 @@ impl ColorGrade {
         let plane_sz = n * n;
         let total = plane_sz * n;
 
+        let pre_curves: Option<PrecomputedCurves> = if g.has_curves() {
+            Some((
+                g.curves.master.sample_table_256(),
+                g.curves.red.sample_table_256(),
+                g.curves.green.sample_table_256(),
+                g.curves.blue.sample_table_256(),
+            ))
+        } else {
+            None
+        };
         let mut entries = vec![[0.0f32; 3]; total];
         entries
             .par_chunks_mut(plane_sz)
@@ -779,8 +814,13 @@ impl ColorGrade {
                     let row_off = gi * n;
                     for ri in 0..n {
                         let fr = ri as f32 * inv;
-                        b_plane[row_off + ri] =
-                            g.apply_full([fr, fg, fb], input_space, base_lut, li);
+                        b_plane[row_off + ri] = g.apply_full_with_curves(
+                            [fr, fg, fb],
+                            input_space,
+                            base_lut,
+                            li,
+                            pre_curves.as_ref(),
+                        );
                     }
                 }
             });
@@ -788,6 +828,8 @@ impl ColorGrade {
         CubeLut3D::from_entries(n, entries)
     }
 }
+
+type PrecomputedCurves = ([f32; 256], [f32; 256], [f32; 256], [f32; 256]);
 
 #[inline(always)]
 fn sample_lut256_linear(lut: &[f32; 256], x: f32) -> f32 {

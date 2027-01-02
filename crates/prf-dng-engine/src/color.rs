@@ -82,12 +82,12 @@ impl LensShadingMap {
                 0 => 0, // R
                 2 => 3, // B
                 _ => {
-                    let row_base = cell & !1;
-                    let row_has_red = cfa.0[row_base] == 0 || cfa.0[row_base | 1] == 0;
-                    if row_has_red {
-                        1 // Gr (G_even)
+                    // Camera2 COLOR_CORRECTION_SHADING_MAP defines [R, G_even, G_odd, B]
+                    // strictly by Bayer row parity (cells 0/1 = even row, cells 2/3 = odd row).
+                    if cell < 2 {
+                        1 // G_even
                     } else {
-                        2 // Gb (G_odd)
+                        2 // G_odd
                     }
                 }
             }
