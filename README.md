@@ -17,9 +17,9 @@
 
 - 硬件编码优先(`h264_mediacodec` / `hevc_mediacodec`),软件兜底(`libx264` / `libx265`)
 - **剪辑与调色工作台（Studio Tab）**：GLES 3.0 实时 60fps 预览（普通视频走 MediaCodec 零拷贝 OES；`.mcraw` / DNG ZIP / ProRes 走常驻 RGBA16F 会话）
-- **MotionCam RAW 线性显影**：曝光 EV / 色温 / 色调在未截断线性传感器空间（Apple Log / sRGB OETF 之前）生效，叠加一级调色与 3D LUT（65³ 复合 LUT 零额外开销导出）
-- **实时专业示波器与对比**：直方图、亮度波形、RGB Parade、过曝斑马纹、A/B 拖动分屏、按住看原片
-- **单片段剪辑与自定义 `.cube` 导出**：Trim 入出点、裁切/比例/旋转/翻转/拉直、0.25x–4x 变速（RAW 支持 `CONFORM_FPS` 无损慢放）、音频增益/静音/淡入淡出、预设持久化与 33³/65³ `.cube` 导出
+- **MotionCam RAW 线性显影与 ColorGrade v2**：曝光 EV / 色温 / 色调在未截断线性传感器空间（Apple Log / sRGB OETF 之前）生效；内置 **Lift / Gamma / Gain 三向色轮**与 **Fritsch-Carlson 单调三次 Hermite RGB/Luma 色调曲线**（`v1`/`v2` 跨 Rust、C++ 与 GLSL 三端数值一致），可叠加 3D LUT 并导出 33³/65³ 复合 `.cube`
+- **实时专业示波器与对比**：直方图、亮度波形、RGB Parade、**Rec.709 矢量示波器（含 123° I-line 肤色线与 75% 靶点）**、**False Color IRE 伪色曝光图**、过曝斑马纹、A/B 拖动分屏、按住看原片
+- **单片段剪辑、音频波形与配方边车**：Trim 入出点、**时间线音频波形条与可拖拽淡入/淡出包络手柄**（纯 Kotlin `MediaExtractor`）、裁切/比例/旋转/翻转/拉直、0.25x–4x 变速（RAW 支持 `CONFORM_FPS` 无损慢放）、音频增益/静音、预设持久化，以及 **Recipe Sidecar（`.cube` + `.recipe.json`）成对导出、导入与跨片段复制/粘贴属性**
 - 批量队列:一次选多个文件,后台前台服务逐个转码,通知栏进度,可取消
 - SAF + `detachFd` + `pread/pwrite` 自定义 AVIO:**不拷贝、不占双倍空间**,G 级文件也直接读
 - 全 FFmpeg 6.1 本地交叉编译,无任何远程依赖、无隐私上传
@@ -47,9 +47,9 @@
 | 输入 | **MotionCam `.mcraw` 原生直读 / DNG 序列 zip(Bayer CFA & LinearRaw)** → Rust NEON 条带融合解码;可选线性或 Apple Log / Rec.2020 |
 | 输出 | MP4·H.264 · MP4·H.265(可选 10bit) · WebM·VP9 · MOV·ProRes 422(HQ) 母版 |
 | 质量 | 三档预设(高/中/低)→ CRF/CQ;约 20 种分辨率/帧率选项(原始、1080p、720p、50%、25%、60/30/24fps) |
-| 剪辑/调色 | **Studio 工作台（第 4 Tab）**：Trim 裁剪、裁切/旋转/镜像/拉直、0.25x–4x 变速与 RAW `CONFORM_FPS` 慢放、音频增益/淡入淡出、RAW 线性 EV/WB + 一级调色、Undo/Redo、批量同步 Look（保留各自裁剪区间） |
-| 示波器 | GLES 3.0 双缓冲 PBO 异步回读：**直方图 / 亮度波形 / RGB Parade**、过曝斑马纹、高光/暗部裁切占比、A/B 分屏与按住对比原片 |
-| LUT | `.cube`(3D,任意点数)、`.3dl` 导入与强度 0–100%；**自定义 `.cube`（33³/65³，Apple Log / Rec.709 / Working）导出**（支持合并基础 LUT）与调色预设保存 |
+| 剪辑/调色 | **Studio 工作台（第 4 Tab）**：Trim 裁剪 + **音频波形条与淡入/淡出拖拽手柄**、裁切/旋转/镜像/拉直、0.25x–4x 变速与 RAW `CONFORM_FPS` 慢放、音频增益/静音、RAW 线性 EV/WB + **ColorGrade v2（Lift/Gamma/Gain 三向色轮 + RGB/Luma 单调三次曲线）**、Undo/Redo、跨片段复制/粘贴属性（`RecipePasteMask`）与批量同步 Look |
+| 示波器 | GLES 3.0 双缓冲 PBO 异步回读：**直方图 / 亮度波形 / RGB Parade / Rec.709 矢量示波器（123° 肤色线与 75% 靶点）**、**False Color IRE 伪色曝光图**、过曝斑马纹、高光/暗部裁切占比、A/B 分屏与按住对比原片 |
+| LUT / 配方 | `.cube`(3D,任意点数)、`.3dl` 导入与强度 0–100%；**自定义 `.cube`（33³/65³，Apple Log / Rec.709 / Working）**与 **`.recipe.json` 配方边车成对导出/导入**（含 SHA-256 指纹与去 PII 元数据）、调色预设保存 |
 | 其它 | 输出 moov 前置(faststart)、队列可取消(整队取消/单个任务取消)、历史记录（含剪辑配方复用）、分享输出 |
 
 ## 2. 架构
@@ -58,9 +58,10 @@
 ┌─────────────────────────── 手机端 App(com.proresforge.app) ──────────────────────────┐
 │ Compose UI(转码 Home / 剪辑 Studio / 任务 Jobs / 历史 History)                          │
 │   ├── HomeViewModel:SAF 选文件 → MediaProbe → 配方与 per-clip EditRecipe → JobBus       │
-│   ├── StudioViewModel:GLES 3.0(EGL14/GLES30) 实时调色 + PBO 示波器 + 预设/.cube 导出    │
+│   ├── StudioViewModel:GLES 3.0 实时调色(v2 色轮/曲线) + PBO 示波器 + 边车导出 + 波形缓存 │
 │   │     ├── HwVideoPlayer (MediaCodec → SurfaceTexture OES, 60fps 零拷贝)               │
-│   │     └── NativeRawPlayer (常驻会话 → RGBA16F 3 帧环, 暂停自动高分精解)               │
+│   │     ├── NativeRawPlayer (常驻会话 → RGBA16F 3 帧环, 暂停自动高分精解)               │
+│   │     └── AudioWaveformExtractor (纯 Kotlin MediaExtractor/MediaCodec 128 桶峰值)     │
 │   └── TranscodeService(前台服务,foregroundServiceType=mediaProcessing)                 │
 │         ├── contentResolver.openFileDescriptor(...).detachFd()   ← 零拷贝 IO            │
 │         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 33 个 spec 键)               │
@@ -136,7 +137,7 @@ ProRes profile「按名取」有无回潮、spec 键(33 个)是否与 `strspec.h
 
 1. 安装后授予通知权限;点「选择文件」可多选 `.mcraw` / DNG ZIP / ProRes 或普通视频
 2. 在「转码」页选输出格式(MP4·H.264 / MP4·H.265 / WebM·VP9 / MOV·ProRes)、质量档、缩放与帧率
-3. 切到「剪辑」Tab（Studio 工作台）进行实时 60fps 预览、RAW 线性显影、一级调色、3D LUT（`sample-luts/` 提供 3 个示例）、示波器监看、Trim 裁剪、构图裁切/拉直、变速与音频微调；支持一键导出自定义 `.cube` 预设或将调色同步至整批素材
+3. 切到「剪辑」Tab（Studio 工作台）进行实时 60fps 预览、RAW 线性显影、一级调色、Lift/Gamma/Gain 色轮、RGB/Luma 色调曲线、3D LUT（`sample-luts/` 提供 3 个示例）、示波器监看（直方图 / 波形 / Parade / 矢量示波器 / 伪色曝光）、Trim 裁剪与音频波形淡入/淡出拖拽、构图裁切/拉直与变速；支持成对导出 `.cube` + `.recipe.json` 边车、导入配方（应用当前 / 全部 / 存预设）及跨片段复制/粘贴属性
 4. 输出目录默认 `Movies/ProResForge`(可改);点「开始转码」或从「剪辑」页一键「导出视频」
 5. 通知栏/任务页看进度,可取消;完成后在历史页打开、分享或复用完整配方（含剪辑与调色参数）
 
@@ -171,16 +172,16 @@ ProResForge/
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
       │  ├─ strspec.h             # spec k=v 解析 + 33 键清单(契约 §3)
       │  ├─ pf_filtergraph.h      # 视频/音频滤镜图与剪辑参数解析(header-only)
-      │  ├─ pf_color_ref.h        # 色彩与一级调色参考实现(与 Rust/GLSL 对齐)
+      │  ├─ pf_color_ref.h        # 色彩与 ColorGrade v1/v2 参考实现(与 Rust/GLSL 对齐)
       │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/Grade/ProRes C ABI
       │  ├─ dngframeq.h           # 跨线程帧队列
       │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
       │                             #   版本 pin/BUILDINFO 见 prebuilt/README.md
       ├─ java/com/proresforge/app/
       │  ├─ MainActivity.kt · ui/(Home/Studio/Jobs/History/ViewModel/theme)
-      │  ├─ studio/{StudioGlRenderer,HwVideoPlayer,NativeRawPlayer,ScopeCalculator}.kt
+      │  ├─ studio/{StudioGlRenderer,HwVideoPlayer,NativeRawPlayer,ScopeCalculator,AudioWaveformExtractor}.kt
       │  ├─ engine/{FFmpeg,SpecBuilder,JobBus,TranscodeService,Notifications}.kt
-      │  └─ data/{model,EditModel,FormatCatalog,MediaProbe,LutManager,JobStore,OutputDir,SettingsStore}.kt
+      │  └─ data/{model,EditModel,RecipeSidecar,FormatCatalog,MediaProbe,LutFile,JobStore,OutputDir,SettingsStore}.kt
       └─ res/                     # 中文默认 + values-en、Material3 主题、自适应图标
 ```
 
@@ -216,7 +217,7 @@ ProResForge/
 - **WebM(VP9)音频限制**:当前构建未内置 Opus/Vorbis 编码器,WebM 容器仅支持源为 Opus/Vorbis
   时的直通拷贝(`copy`)或丢弃音轨(`drop`);若对非 Opus/Vorbis 源强行保留/转 AAC 会显式报错,
   不会静默丢弃音轨
-- 计划:**TODO** 矢量示波器(Vectorscope)与伪色曝光图(False Color)、Lift/Gamma/Gain 色轮与 RGB 曲线、时间线音频波形、配方 Sidecar 导入/导出、音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
+- 计划:**TODO** 音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
 
 ### DNG 序列 zip / `.mcraw` 验收口径(`docs/INTERFACES.md` §10.8 / §12)
 
