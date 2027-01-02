@@ -397,6 +397,12 @@ private fun HeroRunningJobCard(
                             mono = true,
                         )
                     }
+                    if (!job.spec.editRecipe.grade.isIdentity) {
+                        StatusBadge(text = stringResource(R.string.studio_graded_badge), tone = BadgeTone.PRIMARY)
+                    }
+                    if (job.spec.editRecipe.clip.hasTrim) {
+                        StatusBadge(text = stringResource(R.string.studio_trimmed_badge), tone = BadgeTone.INFO)
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Surface(
@@ -494,6 +500,9 @@ private fun QueuedJobCard(job: JobRecord, onCancel: () -> Unit) {
                     tone = BadgeTone.PRIMARY,
                     mono = true,
                 )
+            }
+            if (!job.spec.editRecipe.isIdentity) {
+                StatusBadge(text = stringResource(R.string.studio_edited_badge), tone = BadgeTone.INFO)
             }
         }
     }

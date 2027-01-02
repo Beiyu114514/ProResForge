@@ -204,6 +204,12 @@ private fun HistoryCard(
                     mono = true,
                 )
             }
+            if (!item.editRecipe.grade.isIdentity) {
+                StatusBadge(text = stringResource(R.string.studio_graded_badge), tone = BadgeTone.PRIMARY)
+            }
+            if (item.editRecipe.clip.hasTrim) {
+                StatusBadge(text = stringResource(R.string.studio_trimmed_badge), tone = BadgeTone.INFO)
+            }
             if (savedPct != null) {
                 StatusBadge(
                     text = stringResource(R.string.saved_size_pct, savedPct),

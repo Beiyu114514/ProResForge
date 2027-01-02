@@ -15,6 +15,7 @@ import com.proresforge.app.data.AudioMode
 import com.proresforge.app.data.DngColorMode
 import com.proresforge.app.data.DngMap
 import com.proresforge.app.data.DngQuality
+import com.proresforge.app.data.EditRecipe
 import com.proresforge.app.data.FormatCatalog
 import com.proresforge.app.data.FpsMode
 import com.proresforge.app.data.HistoryItem
@@ -109,6 +110,8 @@ class HomeViewModel internal constructor(
         val messageSeq: Long = 0L,
         /** U-11:本条 [message] 是否来自「入队成功」(Snackbar 带「查看任务」动作)。 */
         val queuedHint: Boolean = false,
+        /** Studio 剪辑与调色：按素材 URI 保存的单片段编辑配方（恒等条目不入 map）。 */
+        val editRecipes: Map<Uri, EditRecipe> = emptyMap(),
     ) {
         /** 任一异步关键操作进行中时为 true（兼容既有 UI 绑定）。 */
         val busy: Boolean
@@ -117,6 +120,13 @@ class HomeViewModel internal constructor(
         /** 当前在预览监视器与媒体信息条中展示的文件。 */
         val inspectedFile: PickedFile?
             get() = files.firstOrNull { it.uri == inspectedUri } ?: files.firstOrNull()
+
+        /** 查询指定素材的剪辑与调色配方（未编辑返回恒等配方）。 */
+        fun recipeFor(uri: Uri?): EditRecipe = uri?.let { editRecipes[it] } ?: EditRecipe()
+
+        /** 当前批次中有非恒等剪辑/调色的片段数。 */
+        val editedClipCount: Int
+            get() = files.count { !(editRecipes[it.uri]?.isIdentity ?: true) }
 
         /** 批次中是否包含已识别的 DNG zip。 */
         val hasDngZip: Boolean
@@ -245,10 +255,12 @@ class HomeViewModel internal constructor(
                     if (!isCurrentProbe(generation)) return@update it
                     applied = true
                     fpsReset = shouldResetFpsForSelection(it.files, picked, it.fps)
+                    val pickedSet = picked.map { f -> f.uri }.toSet()
                     it.copy(
                         files = picked,
                         inspectedUri = picked.firstOrNull()?.uri,
                         fps = if (fpsReset) FpsMode.ORIG else it.fps,
+                        editRecipes = it.editRecipes.filterKeys { k -> k in pickedSet },
                     )
                 }
                 if (!applied || !isCurrentProbe(generation)) return@launch
@@ -305,10 +317,12 @@ class HomeViewModel internal constructor(
             } else {
                 remaining.firstOrNull()?.uri
             }
+            val remainingSet = remaining.map { it.uri }.toSet()
             st.copy(
                 files = remaining,
                 inspectedUri = nextInspected,
                 fps = if (fpsReset) FpsMode.ORIG else st.fps,
+                editRecipes = st.editRecipes.filterKeys { k -> k in remainingSet },
             )
         }
         if (fpsReset) settings.fps = FpsMode.ORIG
@@ -390,6 +404,12 @@ class HomeViewModel internal constructor(
         val needsLutRepick = !item.lutName.isNullOrEmpty() && current.lut?.title != item.lutName
         val nextLut = if (item.lutName.isNullOrEmpty()) null else current.lut
         val clearLutNow = nextLut == null && item.lutName.isNullOrEmpty()
+        val inspected = current.inspectedFile?.uri
+        val nextRecipes = if (inspected != null && !item.editRecipe.isIdentity) {
+            current.editRecipes + (inspected to item.editRecipe)
+        } else {
+            current.editRecipes
+        }
         val next = current.copy(
             format = item.format,
             tier = item.tier,
@@ -403,6 +423,7 @@ class HomeViewModel internal constructor(
             lut = nextLut,
             isStagingLut = if (clearLutNow) false else current.isStagingLut,
             lutIntensity = item.lutIntensity.coerceIn(0f, 1f),
+            editRecipes = nextRecipes,
         )
         _state.value = next
         if (clearLutNow) {
@@ -545,6 +566,34 @@ class HomeViewModel internal constructor(
         settings.dngMap = m
     }
 
+    // ---------- Studio 单片段编辑配方 ----------
+
+    fun updateEditRecipe(uri: Uri, recipe: EditRecipe) {
+        _state.update { st ->
+            val next = if (recipe.isIdentity) {
+                st.editRecipes - uri
+            } else {
+                st.editRecipes + (uri to recipe)
+            }
+            if (next == st.editRecipes) st else st.copy(editRecipes = next)
+        }
+    }
+
+    /** 将源片段的调色与构图（含音频微调）批量同步到本批所有其他素材，保留各自裁剪区间。 */
+    fun syncLookAndFramingToAll(sourceUri: Uri) {
+        val st = _state.value
+        if (st.files.size <= 1) return
+        val srcRecipe = st.recipeFor(sourceUri)
+        val updated = HashMap<Uri, EditRecipe>(st.editRecipes)
+        for (file in st.files) {
+            if (file.uri == sourceUri) continue
+            val merged = (updated[file.uri] ?: EditRecipe()).applyLookAndFramingFrom(srcRecipe)
+            if (merged.isIdentity) updated.remove(file.uri) else updated[file.uri] = merged
+        }
+        _state.update { it.copy(editRecipes = updated) }
+        postMessage(context.getString(R.string.studio_sync_batch_done, st.files.size))
+    }
+
     // ---------- 输出目录 ----------
 
     fun onOutputDirPicked(uri: Uri) {
@@ -620,33 +669,47 @@ class HomeViewModel internal constructor(
                 files = remaining,
                 inspectedUri = nextInspected,
                 fps = if (fpsReset) FpsMode.ORIG else it.fps,
+                editRecipes = it.editRecipes - uri,
             )
         }
         if (fpsReset) settings.fps = FpsMode.ORIG
     }
 
-    fun startTranscode() {
+    fun startTranscode(onlyUri: Uri? = null) {
         val snapshot = _state.value
-        if (snapshot.busy || !snapshot.canStart) return
+        if (snapshot.busy) return
+        val targetFiles = if (onlyUri != null) {
+            snapshot.files.filter { it.uri == onlyUri && it.probed && it.facts != null }
+        } else {
+            if (!snapshot.canStart) return
+            snapshot.files
+        }
+        if (targetFiles.isEmpty()) return
         if (!enqueueGuard.compareAndSet(false, true)) return
         _state.update { it.copy(isEnqueueing = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val createdDocs = ArrayList<OutputDir.OutputDoc>(snapshot.files.size)
+            val createdDocs = ArrayList<OutputDir.OutputDoc>(targetFiles.size)
             try {
-                val err = preflightError(snapshot)
+                val err = if (outputDir.treeUri.value == null) {
+                    R.string.err_no_output_dir
+                } else if (onlyUri == null) {
+                    preflightError(snapshot)
+                } else {
+                    null
+                }
                 if (err != null) {
                     _state.exitStart(err)
                     return@launch
                 }
-                val names = snapshot.files.map { file ->
+                val names = targetFiles.map { file ->
                     outputDir.fileName(
                         file.name.substringBeforeLast('.', file.name),
                         snapshot.format,
                     )
                 }
                 val docs = outputDir.outputDocsFor(names)
-                val specs = ArrayList<JobSpec>(snapshot.files.size)
-                for (i in snapshot.files.indices) {
+                val specs = ArrayList<JobSpec>(targetFiles.size)
+                for (i in targetFiles.indices) {
                     val doc = docs[i]
                     if (doc == null) {
                         withContext(NonCancellable) {
@@ -656,7 +719,7 @@ class HomeViewModel internal constructor(
                         return@launch
                     }
                     createdDocs += doc
-                    val file = snapshot.files[i]
+                    val file = targetFiles[i]
                     specs += JobSpec(
                         inputUri = file.uri,
                         inputName = file.name,
@@ -676,6 +739,7 @@ class HomeViewModel internal constructor(
                         dngColor = snapshot.dngColor,
                         dngMap = snapshot.dngMap,
                         mcrawLensShading = snapshot.mcrawLensShading,
+                        editRecipe = snapshot.editRecipes[file.uri] ?: EditRecipe(),
                     )
                 }
                 val ids = JobBus.enqueue(specs)

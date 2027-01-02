@@ -124,6 +124,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     vm: HomeViewModel = viewModel(),
     onOpenJobs: () -> Unit = {},
+    onOpenStudio: () -> Unit = {},
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val cs = MaterialTheme.colorScheme
@@ -280,6 +281,7 @@ fun HomeScreen(
                 BatchClipStrip(
                     files = state.files,
                     inspectedUri = inspectedFile?.uri,
+                    editRecipes = state.editRecipes,
                     busy = state.busy,
                     onPickFiles = launchFilePicker,
                     onSelect = vm::selectInspectedFile,
@@ -305,6 +307,8 @@ fun HomeScreen(
                     onClearLut = vm::clearLut,
                     onLutIntensityChange = vm::setLutIntensity,
                     onExpandPreview = { showFullscreenPreview = true },
+                    onOpenStudio = onOpenStudio,
+                    hasEditRecipe = !(state.recipeFor(inspectedFile?.uri).isIdentity),
                 )
             }
 
@@ -498,6 +502,7 @@ fun HomeScreen(
 private fun BatchClipStrip(
     files: List<HomeViewModel.PickedFile>,
     inspectedUri: android.net.Uri?,
+    editRecipes: Map<android.net.Uri, com.proresforge.app.data.EditRecipe>,
     busy: Boolean,
     onPickFiles: () -> Unit,
     onSelect: (android.net.Uri) -> Unit,
@@ -588,6 +593,9 @@ private fun BatchClipStrip(
                 } else if (file.facts?.isDngZip == true) {
                     StatusBadge(text = "DNG", tone = BadgeTone.INFO)
                 }
+                if (!(editRecipes[file.uri]?.isIdentity ?: true)) {
+                    StatusBadge(text = stringResource(R.string.studio_edited_badge), tone = BadgeTone.PRIMARY)
+                }
                 Box(
                     modifier = Modifier
                         .size(20.dp)
@@ -629,6 +637,8 @@ private fun CinemaMonitorCard(
     onClearLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
     onExpandPreview: () -> Unit,
+    onOpenStudio: () -> Unit,
+    hasEditRecipe: Boolean,
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
@@ -778,21 +788,52 @@ private fun CinemaMonitorCard(
                     }
 
                     if (beforeBitmap != null) {
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xC20A0B0E))
-                                .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(8.dp))
-                                .clickable(onClick = onExpandPreview),
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_expand),
-                                contentDescription = stringResource(R.string.preview_expand),
-                                tint = Color(0xFFF2F4F8),
-                                modifier = Modifier.size(14.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (hasEditRecipe) cs.primary else Color(0xC20A0B0E))
+                                    .border(
+                                        1.dp,
+                                        if (hasEditRecipe) Color.Transparent else Color(0x2EFFFFFF),
+                                        RoundedCornerShape(8.dp),
+                                    )
+                                    .clickable(onClick = onOpenStudio)
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_nav_edit),
+                                    contentDescription = null,
+                                    tint = if (hasEditRecipe) cs.onPrimary else Color(0xFFF2F4F8),
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = stringResource(R.string.studio_open_edit_cta),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasEditRecipe) cs.onPrimary else Color(0xFFF2F4F8),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xC20A0B0E))
+                                    .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onExpandPreview),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_expand),
+                                    contentDescription = stringResource(R.string.preview_expand),
+                                    tint = Color(0xFFF2F4F8),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                 }

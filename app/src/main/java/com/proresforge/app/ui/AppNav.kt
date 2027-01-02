@@ -1,6 +1,6 @@
 // AppNav.kt — Darkroom 应用外壳:
-// - 统一单层 TopAppBar(品牌标识 / 活跃任务计数 / 顶栏轻量动作 / 全局设置入口),消除历史页双标题栏;
-// - 底部 3 Tab(转码/任务/历史)配定制电影感图标 + 任务 Tab 实时活跃徽标 + Crossfade 过渡;
+// - 统一单层 TopAppBar(品牌标识 / 剪辑台撤销与导出 / 活跃任务计数 / 顶栏轻量动作 / 全局设置入口);
+// - 底部 4 Tab(转码 / 剪辑 / 任务 / 历史)配定制电影感图标 + 任务 Tab 实时活跃徽标 + Crossfade 过渡;
 // - 全局设置底部抽屉收敛外观主题切换、运行日志预览与分享、开源许可与隐私声明。
 package com.proresforge.app.ui
 
@@ -105,6 +105,7 @@ fun AppNav(
     var showLicenses by remember { mutableStateOf(false) }
     var showCancelAllConfirm by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var showExportCubeDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -112,8 +113,11 @@ fun AppNav(
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
 
-    // Activity 级共享 HomeViewModel:历史页「复用参数/重试」可直接回填转码页配方并跳转
+    // Activity 级共享 HomeViewModel 与 StudioViewModel: 转码页/剪辑页/历史页无缝互通
     val homeVm: HomeViewModel = viewModel()
+    val studioVm: StudioViewModel = viewModel()
+    val homeState by homeVm.state.collectAsStateWithLifecycle()
+    val studioState by studioVm.state.collectAsStateWithLifecycle()
     val jobs by JobBus.jobs.collectAsStateWithLifecycle()
     val jobStore = remember(context) { JobStore.get(context) }
     val history by jobStore.history.collectAsStateWithLifecycle()
@@ -130,8 +134,9 @@ fun AppNav(
     val items = remember {
         listOf(
             NavItem(R.string.tab_transcode, R.drawable.ic_nav_studio, 0),
-            NavItem(R.string.tab_jobs, R.drawable.ic_nav_jobs, 1),
-            NavItem(R.string.tab_history, R.drawable.ic_nav_history, 2),
+            NavItem(R.string.tab_edit, R.drawable.ic_nav_edit, 1),
+            NavItem(R.string.tab_jobs, R.drawable.ic_nav_jobs, 2),
+            NavItem(R.string.tab_history, R.drawable.ic_nav_history, 3),
         )
     }
 
@@ -186,6 +191,18 @@ fun AppNav(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
+                                    text = stringResource(R.string.studio_title),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            2 -> Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
                                     text = stringResource(R.string.tab_jobs),
                                     style = MaterialTheme.typography.titleLarge,
                                     maxLines = 1,
@@ -221,7 +238,62 @@ fun AppNav(
                         }
                     },
                     actions = {
-                        if (tab == 1) {
+                        if (tab == 1 && studioState.activeUri != null) {
+                            IconButton(
+                                onClick = studioVm::undo,
+                                enabled = studioState.canUndo,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_undo),
+                                    contentDescription = stringResource(R.string.studio_undo),
+                                    tint = if (studioState.canUndo) cs.onSurface else ext.textMuted.copy(alpha = 0.4f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = studioVm::redo,
+                                enabled = studioState.canRedo,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_redo),
+                                    contentDescription = stringResource(R.string.studio_redo),
+                                    tint = if (studioState.canRedo) cs.onSurface else ext.textMuted.copy(alpha = 0.4f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            IconButton(onClick = { showExportCubeDialog = true }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_download),
+                                    contentDescription = stringResource(R.string.studio_export_cube),
+                                    tint = cs.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    val active = studioState.activeUri ?: return@TextButton
+                                    if (homeState.outputDirName == null) {
+                                        Toast.makeText(
+                                            context,
+                                            context.getString(R.string.studio_no_output_dir_hint),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        tab = 0
+                                    } else {
+                                        studioVm.pausePlayback()
+                                        homeVm.startTranscode(onlyUri = active)
+                                        tab = 2
+                                    }
+                                },
+                                enabled = !homeState.busy && studioState.facts != null,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.studio_export_video),
+                                    color = cs.primary,
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        } else if (tab == 2) {
                             if (activeJobCount > 0) {
                                 TextButton(onClick = { showCancelAllConfirm = true }) {
                                     Text(
@@ -240,7 +312,7 @@ fun AppNav(
                                     )
                                 }
                             }
-                        } else if (tab == 2 && history.isNotEmpty()) {
+                        } else if (tab == 3 && history.isNotEmpty()) {
                             TextButton(onClick = { showClearHistoryConfirm = true }) {
                                 Text(
                                     text = stringResource(R.string.btn_clear_history_short),
@@ -279,7 +351,7 @@ fun AppNav(
                             selected = selected,
                             onClick = { tab = item.index },
                             icon = {
-                                if (item.index == 1 && activeJobCount > 0) {
+                                if (item.index == 2 && activeJobCount > 0) {
                                     BadgedBox(
                                         badge = {
                                             Badge(
@@ -341,10 +413,19 @@ fun AppNav(
                 when (activeTab) {
                     0 -> HomeScreen(
                         vm = homeVm,
-                        onOpenJobs = { tab = 1 },
+                        onOpenJobs = { tab = 2 },
+                        onOpenStudio = { tab = 1 },
                     )
 
-                    1 -> JobsScreen(
+                    1 -> StudioScreen(
+                        homeVm = homeVm,
+                        studioVm = studioVm,
+                        showExportCubeDialog = showExportCubeDialog,
+                        onDismissExportCubeDialog = { showExportCubeDialog = false },
+                        onRequestExportCubeDialog = { showExportCubeDialog = true },
+                    )
+
+                    2 -> JobsScreen(
                         onOpenStudio = { tab = 0 },
                     )
 
