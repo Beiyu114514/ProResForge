@@ -285,10 +285,9 @@ class EditModelSpecTest {
         assertEquals("hable", edit.tonemapSpecValue())
         assertEquals("-0.500,0.250,0.400", edit.fxSpecValue())
 
-        val specText = SpecBuilder.build(
+        val specText = SpecBuilder.buildSpec(
             baseSpec(EditRecipe(clip = edit)),
             baseFacts(isMcraw = false),
-            dngThreadsOverride = 0,
         )
         assertTrue(specText.contains("tonemap=hable\n"))
         assertTrue(specText.contains("fx=-0.500,0.250,0.400\n"))
@@ -308,17 +307,15 @@ class EditModelSpecTest {
         assertEquals("pcm_s24le", parsed[1].codec)
         assertEquals("", parsed[2].language)
 
-        val multiSpec = SpecBuilder.build(
+        val multiSpec = SpecBuilder.buildSpec(
             baseSpec(EditRecipe(clip = ClipEdit(selectedAudioTracks = listOf(1, 3, 1)))),
             baseFacts(isMcraw = false),
-            dngThreadsOverride = 0,
         )
         assertTrue(multiSpec.contains("amap=1,3\n"))
 
-        val dropEmpty = SpecBuilder.build(
+        val dropEmpty = SpecBuilder.buildSpec(
             baseSpec(EditRecipe(clip = ClipEdit(selectedAudioTracks = emptyList()))),
             baseFacts(isMcraw = false),
-            dngThreadsOverride = 0,
         )
         assertTrue(dropEmpty.contains("audio=drop\n"))
         assertFalse(dropEmpty.contains("amap="))
