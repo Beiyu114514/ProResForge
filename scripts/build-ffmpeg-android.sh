@@ -359,10 +359,13 @@ build_abi() {
         git -C "${SRC}/x265" checkout -- source/CMakeLists.txt \
             || die "无法还原 ${x265_src}/CMakeLists.txt(${SRC}/x265 不是可用的 git 树?)"
         local prf_branch_re
+        # 正则用字符类 [(] / [)] 表达字面括号:gawk 对 -v 变量里的 `\(` 会发出
+        # 「escape sequence treated as plain」警告并去掉反斜杠,使裸括号变成 ERE 分组
+        # 而匹配不到源码行(GitHub runner 上 x265 补丁静默失效 → asm.S 编不过)。
         if [[ "${abi}" == "arm64-v8a" ]]; then
-            prf_branch_re='elseif\(ARM64 OR CROSS_COMPILE_ARM64\)'
+            prf_branch_re='elseif[(]ARM64 OR CROSS_COMPILE_ARM64[)]'
         else
-            prf_branch_re='elseif\(ARM OR CROSS_COMPILE_ARM\)'
+            prf_branch_re='elseif[(]ARM OR CROSS_COMPILE_ARM[)]'
         fi
         # BSD sed 的替换串里 \n 退化为字面 n(补丁静默失效),改用 awk 逐行插入
         awk -v prf_marker="${prf_patch_tag}" \
