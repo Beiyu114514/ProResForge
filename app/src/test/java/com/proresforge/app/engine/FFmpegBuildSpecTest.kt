@@ -265,6 +265,25 @@ class FFmpegBuildSpecTest {
     }
 
     @Test
+    fun lutPathRejectsControlCharsAndRelativePaths() {
+        val badPaths = listOf(
+            "/data/luts/a.cube\nvcodec=libx264",
+            "/data/luts/a.cube\r\naudio=drop",
+            "/data/luts/a.cube\u0000evil",
+            "relative/a.cube",
+        )
+        for (bad in badPaths) {
+            val threw = try {
+                SpecBuilder.buildSpec(spec(lutPath = bad), facts())
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            assertTrue("expected IllegalArgumentException for lutPath=$bad", threw)
+        }
+    }
+
+    @Test
     fun faststartFlagFollowsSpecExceptVp9() {
         assertEquals(0, parse(SpecBuilder.buildSpec(spec(faststart = false), facts())).geti("faststart"))
         assertEquals(1, parse(SpecBuilder.buildSpec(spec(faststart = true), facts())).geti("faststart"))

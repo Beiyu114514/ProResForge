@@ -132,6 +132,12 @@ object SpecBuilder {
         sb.append("faststart=").append(if (isVp9) 0 else if (spec.faststart) 1 else 0).append('\n')
         val lutPath = spec.lutPath
         if (!lutPath.isNullOrEmpty()) {
+            require(
+                lutPath.startsWith("/") &&
+                    lutPath.none { it == '\n' || it == '\r' || it == '\u0000' }
+            ) {
+                "Invalid lutPath: must be an absolute path without CR/LF/NUL characters"
+            }
             sb.append("lut=").append(lutPath).append('\n')
             sb.append("lutint=").append(formatLutIntensity(spec.lutIntensity)).append('\n')
         }
