@@ -20,6 +20,9 @@
 - **MotionCam RAW 线性显影与 ColorGrade v2**：曝光 EV / 色温 / 色调在未截断线性传感器空间（Apple Log / sRGB OETF 之前）生效；内置 **Lift / Gamma / Gain 三向色轮**与 **Fritsch-Carlson 单调三次 Hermite RGB/Luma 色调曲线**（`v1`/`v2` 跨 Rust、C++ 与 GLSL 三端数值一致），可叠加 3D LUT 并导出 33³/65³ 复合 `.cube`
 - **实时专业示波器与对比**：直方图、亮度波形、RGB Parade、**Rec.709 矢量示波器（含 123° I-line 肤色线与 75% 靶点）**、**False Color IRE 伪色曝光图**、过曝斑马纹、A/B 拖动分屏、按住看原片
 - **单片段剪辑、音频波形与配方边车**：Trim 入出点、**时间线音频波形条与可拖拽淡入/淡出包络手柄**（纯 Kotlin `MediaExtractor`）、裁切/比例/旋转/翻转/拉直、0.25x–4x 变速（RAW 支持 `CONFORM_FPS` 无损慢放）、音频增益/静音、预设持久化，以及 **Recipe Sidecar（`.cube` + `.recipe.json`）成对导出、导入与跨片段复制/粘贴属性**
+- **HDR→SDR Hable 色调映射与 FilmFx**：普通容器 PQ / HLG BT.2020 源可一键映射为 BT.709 SDR（203 nits 参考白 / 1000 nits 峰值，Hable filmic 曲线 + 高光去饱和）；**FilmFx 胶片质感**提供暗角（-100%..+100%）、随帧变化胶片颗粒（0–100%）与轻度锐化（0–100%），GLSL 预览与 C++ 导出逐式对齐并写入输出色彩标签
+- **预设 LUT 保护与恢复**：用户调色预设绑定基础 LUT 与强度；应用预设自动恢复暂存 LUT（本地缺失时显式提示且不清空当前 LUT），`pruneUnused` 保护活跃任务 / 当前 LUT / 用户预设引用的 LUT，预设胶囊以圆点区分可用/缺失
+- **多音轨映射**：`nativeInfo` 输出 `audio_tracks`（流索引 / 编码 / 声道 / 采样率 / 语言），Studio 音频面板多选胶囊（最多 16 轨）并生成 `amap`；额外轨按主策略独立 `copy`（含 `aac_adtstoasc` bsf）或 `swr→AAC`，裁剪 / 增益 / 变速 DSP 同步生效
 - 批量队列:一次选多个文件,后台前台服务逐个转码,通知栏进度,可取消
 - SAF + `detachFd` + `pread/pwrite` 自定义 AVIO:**不拷贝、不占双倍空间**,G 级文件也直接读
 - 全 FFmpeg 6.1 本地交叉编译,无任何远程依赖、无隐私上传
@@ -47,9 +50,10 @@
 | 输入 | **MotionCam `.mcraw` 原生直读 / DNG 序列 zip(Bayer CFA & LinearRaw)** → Rust NEON 条带融合解码;可选线性或 Apple Log / Rec.2020 |
 | 输出 | MP4·H.264 · MP4·H.265(可选 10bit) · WebM·VP9 · MOV·ProRes 422(HQ) 母版 |
 | 质量 | 三档预设(高/中/低)→ CRF/CQ;约 20 种分辨率/帧率选项(原始、1080p、720p、50%、25%、60/30/24fps) |
-| 剪辑/调色 | **Studio 工作台（第 4 Tab）**：Trim 裁剪 + **音频波形条与淡入/淡出拖拽手柄**、裁切/旋转/镜像/拉直、0.25x–4x 变速与 RAW `CONFORM_FPS` 慢放、音频增益/静音、RAW 线性 EV/WB + **ColorGrade v2（Lift/Gamma/Gain 三向色轮 + RGB/Luma 单调三次曲线）**、Undo/Redo、跨片段复制/粘贴属性（`RecipePasteMask`）与批量同步 Look |
+| 剪辑/调色 | **Studio 工作台（第 4 Tab）**：Trim 裁剪 + **音频波形条与淡入/淡出拖拽手柄**、裁切/旋转/镜像/拉直、0.25x–4x 变速与 RAW `CONFORM_FPS` 慢放、音频增益/静音、RAW 线性 EV/WB + **ColorGrade v2（Lift/Gamma/Gain 三向色轮 + RGB/Luma 单调三次曲线）**、**HDR→SDR Hable 色调映射**与 **FilmFx（暗角 / 胶片颗粒 / 锐化）**、Undo/Redo、跨片段复制/粘贴属性（`RecipePasteMask`）与批量同步 Look |
 | 示波器 | GLES 3.0 双缓冲 PBO 异步回读：**直方图 / 亮度波形 / RGB Parade / Rec.709 矢量示波器（123° 肤色线与 75% 靶点）**、**False Color IRE 伪色曝光图**、过曝斑马纹、高光/暗部裁切占比、A/B 分屏与按住对比原片 |
-| LUT / 配方 | `.cube`(3D,任意点数)、`.3dl` 导入与强度 0–100%；**自定义 `.cube`（33³/65³，Apple Log / Rec.709 / Working）**与 **`.recipe.json` 配方边车成对导出/导入**（含 SHA-256 指纹与去 PII 元数据）、调色预设保存 |
+| LUT / 配方 | `.cube`(3D,任意点数)、`.3dl` 导入与强度 0–100%；**自定义 `.cube`（33³/65³，Apple Log / Rec.709 / Working）**与 **`.recipe.json` 配方边车成对导出/导入**（含 SHA-256 指纹与去 PII 元数据）、调色预设保存与**关联 LUT 自动恢复 / 防误删保护** |
+| 音轨映射 | `nativeInfo` 枚举 `audio_tracks`；Studio 音频面板多选映射（最多 16 轨，`amap` 流索引列表）；额外轨按主策略独立 `copy`（含 `aac_adtstoasc` bsf）或 `swr→AAC`，裁剪 / 增益 / 变速 DSP 同步生效 |
 | 其它 | 输出 moov 前置(faststart)、队列可取消(整队取消/单个任务取消)、历史记录（含剪辑配方复用）、分享输出 |
 
 ## 2. 架构
@@ -58,13 +62,13 @@
 ┌─────────────────────────── 手机端 App(com.proresforge.app) ──────────────────────────┐
 │ Compose UI(转码 Home / 剪辑 Studio / 任务 Jobs / 历史 History)                          │
 │   ├── HomeViewModel:SAF 选文件 → MediaProbe → 配方与 per-clip EditRecipe → JobBus       │
-│   ├── StudioViewModel:GLES 3.0 实时调色(v2 色轮/曲线) + PBO 示波器 + 边车导出 + 波形缓存 │
+│   ├── StudioViewModel:GLES 3.0 实时调色(v2 色轮/曲线 + Hable/FilmFx) + 示波器 + 边车导出 + 波形缓存 │
 │   │     ├── HwVideoPlayer (MediaCodec → SurfaceTexture OES, 60fps 零拷贝)               │
 │   │     ├── NativeRawPlayer (常驻会话 → RGBA16F 3 帧环, 暂停自动高分精解)               │
 │   │     └── AudioWaveformExtractor (纯 Kotlin MediaExtractor/MediaCodec 128 桶峰值)     │
 │   └── TranscodeService(前台服务,foregroundServiceType=mediaProcessing)                 │
 │         ├── contentResolver.openFileDescriptor(...).detachFd()   ← 零拷贝 IO            │
-│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 33 个 spec 键)               │
+│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 36 个 spec 键)               │
 │         │     nativeRun / nativeInfo / nativePreview / nativeCancel / Studio* / BakeLut │
 │         └── JobStore(kotlinx.serialization, filesDir/jobs.json, 含 editRecipe)          │
 └───────────────────────────────────────────────────────────────────────────────────────┘
@@ -73,12 +77,12 @@
 ┌────────────────── Native Engine (C++17 + FFmpeg 6.1 + Rust NEON) ──────────────────┐
 │ 自定义 AVIOContext(pread/pwrite/seek) + AMediaCodec Surface 硬编桥(dlopen)          │
 │   普通视频: avformat → avcodec(4 线程解码) → avfilter(autorotate/scale/fps)        │
-│            + Rust NEON 原地 .cube 3D LUT (非 .cube 回落 FFmpeg lut3d)              │
+│            + HDR→SDR Hable tonemap / FilmFx(暗角/颗粒/锐化) / Rust NEON 3D LUT(非 .cube 回落 lut3d) │
 │   RAW 序列(.mcraw / DNG zip): crates/prf-dng-engine 纯 Rust ZIP64/DEFLATE/mcraw    │
 │            → NEON 条带融合解马赛克(Bayer/LinearRaw) + Apple Log + .cube 3D LUT     │
 │   编码输出: h264_mediacodec ─失败→ libx264 │ hevc_mediacodec ─失败→ libx265         │
 │            libvpx-vp9 │ Rust ProRes 422/4444 (SMPTE RDD 36) │ aac                  │
-│   音频 copy(bsf)/swr→AAC; 单遍 moov 预留 + faststart; 进度回调 + atomic 取消       │
+│   音频 copy(bsf)/swr→AAC(含 amap 多轨映射); 单遍 moov 预留 + faststart; 进度/取消   │
 └────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -131,13 +135,13 @@ bash scripts/check-contracts.sh
 
 代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(10 个)、
 CMake 源清单(4 个 `.cpp`,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
-ProRes profile「按名取」有无回潮、spec 键(33 个)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
 
 ## 4. 使用
 
 1. 安装后授予通知权限;点「选择文件」可多选 `.mcraw` / DNG ZIP / ProRes 或普通视频
 2. 在「转码」页选输出格式(MP4·H.264 / MP4·H.265 / WebM·VP9 / MOV·ProRes)、质量档、缩放与帧率
-3. 切到「剪辑」Tab（Studio 工作台）进行实时 60fps 预览、RAW 线性显影、一级调色、Lift/Gamma/Gain 色轮、RGB/Luma 色调曲线、3D LUT（`sample-luts/` 提供 3 个示例）、示波器监看（直方图 / 波形 / Parade / 矢量示波器 / 伪色曝光）、Trim 裁剪与音频波形淡入/淡出拖拽、构图裁切/拉直与变速；支持成对导出 `.cube` + `.recipe.json` 边车、导入配方（应用当前 / 全部 / 存预设）及跨片段复制/粘贴属性
+3. 切到「剪辑」Tab（Studio 工作台）进行实时 60fps 预览、RAW 线性显影、一级调色、Lift/Gamma/Gain 色轮、RGB/Luma 色调曲线、HDR→SDR Hable 色调映射（PQ/HLG 源）、FilmFx 胶片质感（暗角 / 颗粒 / 锐化）、3D LUT（`sample-luts/` 提供 3 个示例）、示波器监看（直方图 / 波形 / Parade / 矢量示波器 / 伪色曝光）、Trim 裁剪与音频波形淡入/淡出拖拽、构图裁切/拉直与变速、多音轨映射多选；支持成对导出 `.cube` + `.recipe.json` 边车、导入配方（应用当前 / 全部 / 存预设）、应用预设自动恢复关联 LUT 及跨片段复制/粘贴属性
 4. 输出目录默认 `Movies/ProResForge`(可改);点「开始转码」或从「剪辑」页一键「导出视频」
 5. 通知栏/任务页看进度,可取消;完成后在历史页打开、分享或复用完整配方（含剪辑与调色参数）
 
@@ -167,12 +171,12 @@ ProResForge/
       ├─ cpp/
       │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
       │  ├─ native-lib.cpp        # JNI 入口(10 个函数,契约 §2,含 Studio 会话句柄表)
-      │  ├─ transcode.cpp/.h      # 转码管线 + 裁剪/构图/变速/一级调色/音频 DSP
+      │  ├─ transcode.cpp/.h      # 转码管线 + 裁剪/构图/变速/调色/音频 DSP + Hable/FilmFx + 多轨 amap
       │  ├─ preview.cpp/.h        # JPEG 抽帧预览 + Studio 常驻 RGBA16F 解码会话
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
-      │  ├─ strspec.h             # spec k=v 解析 + 33 键清单(契约 §3)
+      │  ├─ strspec.h             # spec k=v 解析 + 36 键清单(契约 §3)
       │  ├─ pf_filtergraph.h      # 视频/音频滤镜图与剪辑参数解析(header-only)
-      │  ├─ pf_color_ref.h        # 色彩与 ColorGrade v1/v2 参考实现(与 Rust/GLSL 对齐)
+      │  ├─ pf_color_ref.h        # 色彩与 ColorGrade v1/v2 + Hable Tonemap/FilmFx 参考实现(与 Rust/GLSL 对齐)
       │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/Grade/ProRes C ABI
       │  ├─ dngframeq.h           # 跨线程帧队列
       │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
@@ -217,7 +221,12 @@ ProResForge/
 - **WebM(VP9)音频限制**:当前构建未内置 Opus/Vorbis 编码器,WebM 容器仅支持源为 Opus/Vorbis
   时的直通拷贝(`copy`)或丢弃音轨(`drop`);若对非 Opus/Vorbis 源强行保留/转 AAC 会显式报错,
   不会静默丢弃音轨
-- 计划:**TODO** 音轨多轨映射、Hable tonemap 一键加、文件夹批量监听
+- **HDR→SDR Hable 色调映射**固定 203 nits 参考白 / 1000 nits 峰值,仅对普通容器中的 PQ / HLG 源显示与生效
+  (RAW 源走线性 / Apple Log 管线);FilmFx 为 YUV 平面后处理,作用于 8/10bit YUV420/422 输出
+- **多音轨映射(`amap`)**当前仅用于普通容器(RAW 源忽略),最多 16 轨;额外音轨在需要 DSP
+  (裁剪 / 增益 / 变速)或容器不兼容时由 `copy` 切至 AAC,目标容器不支持 AAC 时显式失败;
+  WebM 仍受上述 Opus/Vorbis 直通限制
+- 计划:**TODO** 文件夹批量监听
 
 ### DNG 序列 zip / `.mcraw` 验收口径(`docs/INTERFACES.md` §10.8 / §12)
 
