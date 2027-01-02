@@ -575,6 +575,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 本 job 不 checkout 仓库,gh CLI 必须显式指定仓库上下文(否则报
+          # "failed to run git: fatal: not a git repository")
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.preflight.outputs.tag }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.preflight.outputs.is_draft }}
