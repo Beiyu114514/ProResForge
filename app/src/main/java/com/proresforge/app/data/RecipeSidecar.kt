@@ -132,6 +132,7 @@ data class RecipePasteMask(
             audioMute = if (audio) srcClip.audioMute else dstClip.audioMute,
             fadeInMs = if (audio) srcClip.fadeInMs else dstClip.fadeInMs,
             fadeOutMs = if (audio) srcClip.fadeOutMs else dstClip.fadeOutMs,
+            selectedAudioTracks = if (audio) srcClip.selectedAudioTracks else dstClip.selectedAudioTracks,
             tonemapHable = if (grade) srcClip.tonemapHable else dstClip.tonemapHable,
             fxVignette = if (grade) srcClip.fxVignette else dstClip.fxVignette,
             fxGrain = if (grade) srcClip.fxGrain else dstClip.fxGrain,

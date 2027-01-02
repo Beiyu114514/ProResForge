@@ -66,7 +66,15 @@ class OutputDir(context: Context) {
      * 但同一批入队同一输入时「查询→createDocument」之间没有新变化,光靠查询会撞名,
      * 所以再记一份进程内集合(persist 换目录时清空)。
      */
-    private val pendingNames = mutableSetOf<String>()
+    private val pendingNamesByTree = mutableMapOf<String, MutableSet<String>>()
+
+    private fun pendingSetFor(tree: Uri): MutableSet<String> =
+        pendingNamesByTree.getOrPut(tree.toString()) { mutableSetOf() }
+
+    private fun pendingSnapshotFor(tree: Uri): Set<String> =
+        synchronized(pendingNamesByTree) {
+            pendingNamesByTree[tree.toString()]?.toSet().orEmpty()
+        }
 
     /**
      * OpenDocumentTree 的初始目录。
@@ -129,11 +137,12 @@ class OutputDir(context: Context) {
         val previous = _treeUri.value
         prefs.edit().putString(KEY_TREE, uri.toString()).apply()
         _treeUri.value = uri
-        // 换了目录:「本进程已占用」的名字集合作废(换目录后同名文件是另一回事)
-        synchronized(pendingNames) { pendingNames.clear() }
+        // 换了目录:仅清理新目录以外的历史占位不影响当前树；按 tree URI 隔离
+        synchronized(pendingNamesByTree) { pendingNamesByTree.remove(uri.toString()) }
+        // 不再立刻 releasePersistableUriPermission(previous)：排队任务和历史记录
+        // 仍依赖旧目录的持久授权进行写入/打开/分享/失败清理。
         if (previous != null && previous != uri) {
-            runCatching { resolver.releasePersistableUriPermission(previous, flags) }
-                .onFailure { AppLog.w(TAG, "释放旧输出目录持久化授权失败: ${it.message}") }
+            AppLog.i(TAG, "输出目录已切换，保留旧目录持久授权以维持排队任务与历史记录访问")
         }
         true
     }
@@ -221,7 +230,9 @@ class OutputDir(context: Context) {
             } catch (e: Exception) {
                 AppLog.w(TAG, "回删输出文档失败: ${AppLog.redactName(doc.name)} err=${e.message}")
             }
-            synchronized(pendingNames) { pendingNames -= doc.name }
+            synchronized(pendingNamesByTree) {
+                pendingNamesByTree.values.forEach { it.remove(doc.name) }
+            }
         }
     }
 
@@ -245,7 +256,7 @@ class OutputDir(context: Context) {
             null
         } ?: return null
         // 记下本进程已占用的名字,挡住下一轮同名去重(见 KDoc 的 TOCTOU 说明)
-        synchronized(pendingNames) { pendingNames += finalName }
+        synchronized(pendingNamesByTree) { pendingSetFor(tree) += finalName }
         // 兜底:个别 provider 会自己改输出名(去重/非法字符),以实际建成的为准,
         // 否则 UI 上显示的文件名与磁盘上的对不上。
         val actual = displayName(created)
@@ -254,9 +265,10 @@ class OutputDir(context: Context) {
                 TAG,
                 "provider 改了输出名: 期望=${AppLog.redactName(finalName)} 实际=${AppLog.redactName(actual)}"
             )
-            synchronized(pendingNames) {
-                pendingNames -= finalName
-                pendingNames += actual
+            synchronized(pendingNamesByTree) {
+                val set = pendingSetFor(tree)
+                set -= finalName
+                set += actual
             }
         }
         return OutputDoc(uri = created, name = actual ?: finalName)
@@ -344,9 +356,8 @@ class OutputDir(context: Context) {
     private fun resolveName(tree: Uri, name: String, existingSnapshot: Set<String>?): String {
         val existing = existingSnapshot ?: existingNames(tree)
         // 已存在的 + 本进程已建的,都算「被占用」
-        val taken = synchronized(pendingNames) {
-            if (pendingNames.isEmpty()) existing else existing + pendingNames
-        }
+        val pending = pendingSnapshotFor(tree)
+        val taken = if (pending.isEmpty()) existing else existing + pending
         if (name !in taken) return name
         val dot = name.lastIndexOf('.')
         val base = if (dot > 0) name.substring(0, dot) else name
@@ -366,9 +377,8 @@ class OutputDir(context: Context) {
         if (extensions.isEmpty()) return emptyList()
         val cleanStem = sanitizeBaseStem(baseStem)
         val existing = existingNames(tree)
-        val taken = synchronized(pendingNames) {
-            if (pendingNames.isEmpty()) existing else existing + pendingNames
-        }
+        val pending = pendingSnapshotFor(tree)
+        val taken = if (pending.isEmpty()) existing else existing + pending
         val finalStem = resolvePairedStem(cleanStem, extensions, taken)
         val rootDoc = try {
             DocumentsContract.buildDocumentUriUsingTree(
@@ -400,7 +410,15 @@ class OutputDir(context: Context) {
                     return null
                 }
                 val actual = displayName(uri) ?: fileName
-                synchronized(pendingNames) { pendingNames += actual }
+                if (actual != fileName) {
+                    AppLog.w(
+                        TAG,
+                        "createPairedInTree: provider 改名 ($fileName -> $actual)，回滚避免配对基名失配",
+                    )
+                    withContext(NonCancellable) { deleteCreated(createdDocs + OutputDoc(uri = uri, name = actual)) }
+                    return null
+                }
+                synchronized(pendingNamesByTree) { pendingSetFor(tree) += actual }
                 createdDocs += OutputDoc(uri = uri, name = actual)
             }
         } catch (ce: CancellationException) {

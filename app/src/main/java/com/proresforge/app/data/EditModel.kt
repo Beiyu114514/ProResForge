@@ -593,6 +593,7 @@ data class EditRecipe(
             audioMute = source.clip.audioMute,
             fadeInMs = source.clip.fadeInMs,
             fadeOutMs = source.clip.fadeOutMs,
+            selectedAudioTracks = source.clip.selectedAudioTracks,
             tonemapHable = source.clip.tonemapHable,
             fxVignette = source.clip.fxVignette,
             fxGrain = source.clip.fxGrain,
@@ -745,19 +746,20 @@ class GradePresetStore internal constructor(private val file: File) {
         )
         mutex.withLock {
             loadLocked()
-            val userList = listOf(item) + _presets.value.filterNot { it.builtIn }
-            writeLocked(userList.take(MAX_USER_PRESETS))
-            _presets.value = userList.take(MAX_USER_PRESETS) + BUILT_IN_PRESETS
+            val userList = (listOf(item) + _presets.value.filterNot { it.builtIn }).take(MAX_USER_PRESETS)
+            check(writeLocked(userList)) { "Failed to persist grade_presets.json" }
+            _presets.value = userList + BUILT_IN_PRESETS
         }
         item
     }
 
-    suspend fun deleteUserPreset(id: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteUserPreset(id: String): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
             loadLocked()
             val userList = _presets.value.filterNot { it.builtIn || it.id == id }
-            writeLocked(userList)
+            if (!writeLocked(userList)) return@withLock false
             _presets.value = userList + BUILT_IN_PRESETS
+            true
         }
     }
 
@@ -773,24 +775,29 @@ class GradePresetStore internal constructor(private val file: File) {
                 .filterNot { it.builtIn }
                 .take(MAX_USER_PRESETS)
         } catch (e: Exception) {
-            AppLog.w(TAG, "grade_presets.json 解析失败，忽略坏档: ${e.message}")
+            // 坏档先备份，避免下次保存静默覆盖导致原预设永久丢失
+            val backup = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
+            runCatching { file.copyTo(backup, overwrite = true) }
+            AppLog.w(TAG, "grade_presets.json 解析失败，已备份至 ${backup.name}: ${e.message}")
             emptyList()
         }
         _presets.value = user + BUILT_IN_PRESETS
     }
 
-    private fun writeLocked(userPresets: List<GradePreset>) {
+    private fun writeLocked(userPresets: List<GradePreset>): Boolean {
         val tmp = File(file.parentFile, file.name + ".tmp")
-        try {
+        return try {
             file.parentFile?.let { if (!it.exists()) it.mkdirs() }
             tmp.writeText(json.encodeToString(listSerializer, userPresets))
             if (!tmp.renameTo(file)) {
                 if (file.exists()) file.delete()
-                tmp.renameTo(file)
+                check(tmp.renameTo(file)) { "renameTo failed for ${file.name}" }
             }
+            true
         } catch (e: Exception) {
             AppLog.e(TAG, "grade_presets.json 写入失败: ${e.message}", e)
             runCatching { if (tmp.exists()) tmp.delete() }
+            false
         }
     }
 
@@ -903,10 +910,13 @@ object CubeLutExporter {
         gridSize: Int,
         title: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        // 先计算 spec 再打开 fd，避免异常时 detached fd 泄漏
+        val spec = grade.toSpecValue(includeWhenIdentity = true) ?: ""
         val outFd = FFmpeg.createOutFd(outUri, resolver)
             ?: return@withContext Result.failure(IllegalStateException("Cannot open output document"))
-        val spec = grade.toSpecValue(includeWhenIdentity = true) ?: ""
+        var nativeTookOwnership = false
         try {
+            nativeTookOwnership = true
             val rc = FFmpeg.nativeBakeCubeLut(
                 grade = spec,
                 baseLutPath = baseLutPath,
@@ -919,12 +929,14 @@ object CubeLutExporter {
             if (rc == 0) {
                 Result.success(Unit)
             } else {
+                runCatching { android.provider.DocumentsContract.deleteDocument(resolver, outUri) }
                 Result.failure(IllegalStateException("nativeBakeCubeLut failed (rc=$rc)"))
             }
         } catch (t: Throwable) {
-            if (t is UnsatisfiedLinkError) {
+            if (!nativeTookOwnership || t is UnsatisfiedLinkError) {
                 runCatching { android.os.ParcelFileDescriptor.adoptFd(outFd).close() }
             }
+            runCatching { android.provider.DocumentsContract.deleteDocument(resolver, outUri) }
             Result.failure(t)
         }
     }

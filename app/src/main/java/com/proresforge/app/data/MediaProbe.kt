@@ -23,7 +23,12 @@ class MediaProbe(private val context: Context) {
 
     /** IO 线程探测输入;解析失败/无法打开/无视频流返回 null。 */
     suspend fun probe(uri: Uri): MediaFacts? = withContext(Dispatchers.IO) {
-        val opened = FFmpeg.writeFd(uri, resolver) ?: run {
+        val opened = try {
+            FFmpeg.writeFd(uri, resolver)
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "probe writeFd 异常", t)
+            return@withContext null
+        } ?: run {
             AppLog.w(TAG, "probe 打不开 fd: ${AppLog.redactUri(uri)}")
             return@withContext null
         }
@@ -71,7 +76,12 @@ class MediaProbe(private val context: Context) {
         dngColor: Int = 0,
         dngMap: Int = 0
     ): ByteArray? = withContext(Dispatchers.IO) {
-        val opened = FFmpeg.writeFd(uri, resolver) ?: return@withContext null
+        val opened = try {
+            FFmpeg.writeFd(uri, resolver)
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "previewJpeg writeFd 异常", t)
+            return@withContext null
+        } ?: return@withContext null
         try {
             FFmpeg.nativePreview(
                 opened.first, opened.second, atUs,

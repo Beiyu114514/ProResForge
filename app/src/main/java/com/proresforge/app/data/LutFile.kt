@@ -4,6 +4,10 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
@@ -34,6 +38,7 @@ class LutManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val settings = SettingsStore(appContext)
+    private val opMutex = Mutex()
 
     /** 持久化 filesDir/luts 目录(免于系统 cacheDir 自动回收)。 */
     private val lutDir: File
@@ -45,109 +50,134 @@ class LutManager(context: Context) {
 
     /** 暂存;非法(扩展名/1D 表/非法 LUT_3D_SIZE/无法读取/无 LUT 数据)返回 null。 */
     suspend fun stage(uri: Uri, keepPaths: Set<String> = emptySet()): StagedLut? = withContext(Dispatchers.IO) {
-        sweepStaleTempFiles()
-        val ext = extensionOf(uri) ?: return@withContext null
+        opMutex.withLock {
+            sweepStaleTempFiles()
+            val ext = extensionOf(uri) ?: return@withLock null
 
-        // 原子落盘:直接流式写入唯一临时文件(免除整文件 ByteArray + String 双份驻留内存),
-        // 校验通过后再 renameTo 原子替换(ext4 原子替换，无需先 delete dest)。
-        val dest = File(lutDir, digest(uri.toString()) + "." + ext)
-        // tmp 名带唯一后缀:固定名 "<dest>.tmp" 时,同一 uri 并发 stage 会写坏同一文件。
-        val tmp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.tmp")
-        val writtenBytes = try {
-            val ins = appContext.contentResolver.openInputStream(uri) ?: return@withContext null
-            ins.use { input ->
-                FileOutputStream(tmp).use { output ->
-                    input.copyCappedTo(output, MAX_BYTES)
+            // 原子落盘:直接流式写入唯一临时文件(免除整文件 ByteArray + String 双份驻留内存),
+            // 校验通过后再 renameTo 原子替换(ext4 原子替换，无需先 delete dest)。
+            val dest = File(lutDir, digest(uri.toString()) + "." + ext)
+            // tmp 名带唯一后缀:固定名 "<dest>.tmp" 时,同一 uri 并发 stage 会写坏同一文件。
+            val tmp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.tmp")
+            val writtenBytes = try {
+                val ins = appContext.contentResolver.openInputStream(uri) ?: return@withLock null
+                ins.use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyCappedTo(output, MAX_BYTES)
+                    }
                 }
+            } catch (e: IOException) {
+                tmp.delete()
+                null
+            } catch (e: SecurityException) {
+                tmp.delete()
+                null
+            } ?: run {
+                tmp.delete()
+                return@withLock null
             }
-        } catch (e: IOException) {
-            tmp.delete()
-            null
-        } catch (e: SecurityException) {
-            tmp.delete()
-            null
-        } ?: run {
-            tmp.delete()
-            return@withContext null
-        }
 
-        // 空文件判非法(超大文件 copyCappedTo 会直接返回 null)
-        if (writtenBytes <= 0L) {
-            tmp.delete()
-            return@withContext null
-        }
+            // 空文件判非法(超大文件 copyCappedTo 会直接返回 null)
+            if (writtenBytes <= 0L) {
+                tmp.delete()
+                return@withLock null
+            }
 
-        val header = try {
-            tmp.bufferedReader(Charsets.UTF_8).use { parseAndValidateLut(it, ext, writtenBytes) }
-        } catch (e: IOException) {
-            tmp.delete()
-            return@withContext null
-        }
-        if (!header.valid) {
-            tmp.delete()
-            return@withContext null
-        }
+            val header = try {
+                tmp.bufferedReader(Charsets.UTF_8).use { parseAndValidateLut(it, ext, writtenBytes) }
+            } catch (e: IOException) {
+                tmp.delete()
+                return@withLock null
+            }
+            if (!header.valid) {
+                tmp.delete()
+                return@withLock null
+            }
 
-        try {
-            if (!tmp.renameTo(dest)) {
-                if (!dest.exists() || !dest.delete() || !tmp.renameTo(dest)) {
-                    tmp.delete()
-                    return@withContext null
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                tmp.delete()
+                throw ce
+            }
+
+            try {
+                if (!tmp.renameTo(dest)) {
+                    if (!dest.exists() || !dest.delete() || !tmp.renameTo(dest)) {
+                        tmp.delete()
+                        return@withLock null
+                    }
                 }
+            } catch (e: IOException) {
+                tmp.delete()
+                return@withLock null
             }
-        } catch (e: IOException) {
-            tmp.delete()
-            return@withContext null
+
+            currentCoroutineContext().ensureActive()
+
+            // 契约 §8.2:记录最近使用的 LUT(不含强度)
+            settings.lastLutUri = uri.toString()
+            settings.lastLutPath = dest.absolutePath
+            settings.lastLutName = header.title ?: displayNameOf(uri)
+
+            pruneUnusedInternal(keepPaths + dest.absolutePath)
+
+            StagedLut(
+                path = dest.absolutePath,
+                title = header.title,
+                size = header.size,
+                ext = ext,
+                bytes = writtenBytes,
+            )
         }
-
-        // 契约 §8.2:记录最近使用的 LUT(不含强度)
-        settings.lastLutUri = uri.toString()
-        settings.lastLutPath = dest.absolutePath
-        settings.lastLutName = header.title ?: displayNameOf(uri)
-
-        pruneUnusedInternal(keepPaths + dest.absolutePath)
-
-        StagedLut(
-            path = dest.absolutePath,
-            title = header.title,
-            size = header.size,
-            ext = ext,
-            bytes = writtenBytes,
-        )
     }
 
     /**
      * 从持久化本地副本恢复最近一次暂存的 LUT（无需重新申请/持有 SAF 持久 URI 授权）。
-     * 本地副本不存在或校验不通过时返回 null。
+     * 本地副本不存在、不在受管 LUT 目录内或校验不通过时返回 null。
      */
-    suspend fun restoreStaged(path: String?): StagedLut? = withContext(Dispatchers.IO) {
-        sweepStaleTempFiles()
-        if (path.isNullOrBlank()) return@withContext null
-        val file = File(path)
-        if (!file.isFile) return@withContext null
-        val bytes = file.length()
-        if (bytes <= 0L || bytes > MAX_BYTES) return@withContext null
-        val ext = file.extension.lowercase()
-        if (ext !in EXT_ORDER) return@withContext null
-        val header = try {
-            file.bufferedReader(Charsets.UTF_8).use { parseAndValidateLut(it, ext, bytes) }
-        } catch (_: IOException) {
-            return@withContext null
+    suspend fun restoreStaged(path: String?, fallbackTitle: String? = null): StagedLut? = withContext(Dispatchers.IO) {
+        opMutex.withLock {
+            sweepStaleTempFiles()
+            if (path.isNullOrBlank()) return@withLock null
+            val file = File(path)
+            if (!file.isFile) return@withLock null
+            val canonDir = runCatching { lutDir.canonicalPath }.getOrNull() ?: return@withLock null
+            val canonFile = runCatching { file.canonicalPath }.getOrNull() ?: return@withLock null
+            if (!canonFile.startsWith(canonDir + File.separator)) return@withLock null
+            val bytes = file.length()
+            if (bytes <= 0L || bytes > MAX_BYTES) return@withLock null
+            val ext = file.extension.lowercase()
+            if (ext !in EXT_ORDER) return@withLock null
+            val header = try {
+                file.bufferedReader(Charsets.UTF_8).use { parseAndValidateLut(it, ext, bytes) }
+            } catch (_: IOException) {
+                return@withLock null
+            }
+            if (!header.valid) return@withLock null
+            val title = header.title
+                ?: fallbackTitle
+                ?: if (canonFile == runCatching { File(settings.lastLutPath ?: "").canonicalPath }.getOrNull()) {
+                    settings.lastLutName
+                } else {
+                    null
+                }
+            StagedLut(
+                path = file.absolutePath,
+                title = title,
+                size = header.size,
+                ext = ext,
+                bytes = bytes,
+            )
         }
-        if (!header.valid) return@withContext null
-        StagedLut(
-            path = file.absolutePath,
-            title = header.title ?: settings.lastLutName,
-            size = header.size,
-            ext = ext,
-            bytes = bytes,
-        )
     }
 
     /** 清理未被当前会话或活跃队列引用的旧 LUT 文件与陈旧 .tmp 残留。 */
     suspend fun pruneUnused(keepPaths: Set<String> = emptySet()) = withContext(Dispatchers.IO) {
-        sweepStaleTempFiles()
-        pruneUnusedInternal(keepPaths)
+        opMutex.withLock {
+            sweepStaleTempFiles()
+            pruneUnusedInternal(keepPaths)
+        }
     }
 
     private fun sweepStaleTempFiles() {
