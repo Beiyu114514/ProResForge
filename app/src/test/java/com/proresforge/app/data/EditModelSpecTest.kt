@@ -242,4 +242,34 @@ class EditModelSpecTest {
         val decoded = json.decodeFromString<HistoryItem>(encoded)
         assertEquals(item.editRecipe, decoded.editRecipe)
     }
+
+    @Test
+    fun gradePresetResolvesLutStatusAndReferencedPaths() {
+        val noLut = GradePreset(id = "p0", name = "Plain", grade = ColorGrade())
+        assertEquals(PresetLutStatus.NONE, noLut.resolveLutStatus { true })
+
+        val missingByPath = GradePreset(id = "p1", name = "Missing", grade = ColorGrade(), lutName = "Film", lutPath = "/tmp/gone.cube")
+        assertEquals(PresetLutStatus.MISSING, missingByPath.resolveLutStatus { false })
+        assertEquals(PresetLutStatus.AVAILABLE, missingByPath.resolveLutStatus { it == "/tmp/gone.cube" })
+
+        val missingNameOnly = GradePreset(id = "p2", name = "Imported", grade = ColorGrade(), lutName = "Film2383", lutPath = null)
+        assertEquals(PresetLutStatus.MISSING, missingNameOnly.resolveLutStatus { true })
+
+        val tmp = java.io.File.createTempFile("prf_presets_test", ".json")
+        try {
+            val json = Json { encodeDefaults = true }
+            tmp.writeText(
+                json.encodeToString(
+                    listOf(
+                        noLut,
+                        missingByPath,
+                        GradePreset(id = "b1", name = "BuiltIn", grade = ColorGrade(), lutPath = "/should/ignore.cube", builtIn = true),
+                    ),
+                ),
+            )
+            assertEquals(setOf("/tmp/gone.cube"), GradePresetStore.readReferencedLutPaths(tmp))
+        } finally {
+            tmp.delete()
+        }
+    }
 }

@@ -176,6 +176,60 @@ class HomeViewModel internal constructor(
             .mapNotNull { it.spec.lutPath }
             .toSet()
 
+    /** 返回所有受保护的本地 LUT 路径（活跃/排队任务 + 当前活跃 LUT + 用户调色预设引用）。 */
+    private fun protectedLutPaths(): Set<String> = buildSet {
+        addAll(activeJobLutPaths())
+        _state.value.lut?.path?.let(::add)
+        addAll(com.proresforge.app.data.GradePresetStore.readReferencedLutPaths(context))
+    }
+
+    /** 清理未被任务/当前会话/用户预设引用的孤儿 LUT 文件。 */
+    fun pruneUnusedLuts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            lutManager.pruneUnused(protectedLutPaths())
+        }
+    }
+
+    /**
+     * 从用户预设恢复关联的基础 LUT 与强度；若预设引用了 LUT 但本地文件已缺失，
+     * 返回 [com.proresforge.app.data.PresetLutStatus.MISSING] 且不清除当前活跃 LUT。
+     */
+    fun restoreLutForPreset(
+        lutPath: String?,
+        lutName: String?,
+        intensity: Float,
+        onResult: (com.proresforge.app.data.PresetLutStatus) -> Unit,
+    ) {
+        val hasRef = !lutName.isNullOrBlank() || !lutPath.isNullOrBlank()
+        if (!hasRef) {
+            onResult(com.proresforge.app.data.PresetLutStatus.NONE)
+            return
+        }
+        val gen = lutGeneration.incrementAndGet()
+        lutJob?.cancel()
+        lutJob = viewModelScope.launch(Dispatchers.IO) {
+            val staged = if (!lutPath.isNullOrBlank()) {
+                runCatching { lutManager.restoreStaged(lutPath) }.getOrNull()
+            } else {
+                null
+            }
+            if (!isCurrentLut(gen)) return@launch
+            if (staged != null) {
+                val clamped = intensity.coerceIn(0f, 1f)
+                settings.lastLutPath = staged.path
+                settings.lastLutName = staged.title ?: lutName
+                settings.lastLutUri = null
+                settings.lutIntensity = clamped
+                _state.update {
+                    if (isCurrentLut(gen)) it.copy(lut = staged, lutIntensity = clamped, isStagingLut = false) else it
+                }
+                withContext(Dispatchers.Main) { onResult(com.proresforge.app.data.PresetLutStatus.AVAILABLE) }
+            } else {
+                withContext(Dispatchers.Main) { onResult(com.proresforge.app.data.PresetLutStatus.MISSING) }
+            }
+        }
+    }
+
     private fun postMessage(text: String, queued: Boolean = false) {
         _state.update {
             it.copy(
@@ -203,7 +257,7 @@ class HomeViewModel internal constructor(
             lutJob = viewModelScope.launch(Dispatchers.IO) {
                 val staged = runCatching {
                     lutManager.restoreStaged(savedPath)
-                        ?: savedUri?.let { lutManager.stage(Uri.parse(it), activeJobLutPaths()) }
+                        ?: savedUri?.let { lutManager.stage(Uri.parse(it), protectedLutPaths()) }
                 }.getOrNull()
                 if (!isCurrentLut(gen)) return@launch
                 if (staged != null) {
@@ -433,7 +487,7 @@ class HomeViewModel internal constructor(
             settings.lastLutUri = null
             settings.lastLutName = null
             viewModelScope.launch(Dispatchers.IO) {
-                lutManager.pruneUnused(activeJobLutPaths())
+                lutManager.pruneUnused(protectedLutPaths())
             }
         }
         persistSettings(next)
@@ -515,7 +569,7 @@ class HomeViewModel internal constructor(
             try {
                 _state.update { if (isCurrentLut(gen)) it.copy(isStagingLut = true) else it }
                 // LUT 拷贝到 filesDir/luts 持久目录，无需为每次选择申请 SAF 持久 URI 授权（防触及系统上限）
-                val staged = runCatching { lutManager.stage(uri, activeJobLutPaths()) }.getOrNull()
+                val staged = runCatching { lutManager.stage(uri, protectedLutPaths()) }.getOrNull()
                 if (!isCurrentLut(gen)) return@launch
                 if (staged != null) {
                     AppLog.i(TAG, "LUT 暂存: ${AppLog.redactName(staged.title)} size=${staged.size}")

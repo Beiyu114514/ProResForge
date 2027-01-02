@@ -22,6 +22,7 @@ import com.proresforge.app.data.EditRecipe
 import com.proresforge.app.data.GradePreset
 import com.proresforge.app.data.GradePresetStore
 import com.proresforge.app.data.LutMatchStatus
+import com.proresforge.app.data.PresetLutStatus
 import com.proresforge.app.data.MediaFacts
 import com.proresforge.app.data.MediaProbe
 import com.proresforge.app.data.OutputDir
@@ -776,9 +777,32 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ 调色预设 & 导出 .cube
 
-    fun applyPreset(preset: GradePreset) {
+    fun applyPreset(
+        preset: GradePreset,
+        onRestoreLut: ((lutPath: String?, lutName: String?, intensity: Float, onResult: (PresetLutStatus) -> Unit) -> Unit)? = null,
+    ) {
         commitGrade { preset.grade }
-        postToast(context.getString(R.string.studio_preset_applied, preset.name))
+        val hasLutRef = !preset.lutName.isNullOrBlank() || !preset.lutPath.isNullOrBlank()
+        if (!hasLutRef || onRestoreLut == null) {
+            postToast(context.getString(R.string.studio_preset_applied, preset.name))
+            return
+        }
+        onRestoreLut(preset.lutPath, preset.lutName, preset.lutIntensity) { status ->
+            val msg = when (status) {
+                PresetLutStatus.AVAILABLE -> context.getString(
+                    R.string.studio_preset_applied_with_lut,
+                    preset.name,
+                    preset.lutName ?: "LUT",
+                )
+                PresetLutStatus.MISSING -> context.getString(
+                    R.string.studio_preset_applied_lut_missing,
+                    preset.name,
+                    preset.lutName ?: "LUT",
+                )
+                PresetLutStatus.NONE -> context.getString(R.string.studio_preset_applied, preset.name)
+            }
+            postToast(msg)
+        }
     }
 
     fun saveUserPreset(name: String, lutName: String?, lutPath: String?, lutIntensity: Float) {
@@ -789,10 +813,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun deleteUserPreset(preset: GradePreset) {
+    fun deleteUserPreset(preset: GradePreset, onDeleted: (() -> Unit)? = null) {
         if (preset.builtIn) return
         viewModelScope.launch {
             presetStore.deleteUserPreset(preset.id)
+            onDeleted?.invoke()
             postToast(context.getString(R.string.studio_preset_deleted, preset.name))
         }
     }

@@ -336,6 +336,8 @@
     <string name="studio_preset_saved">已保存预设：%1$s</string>
     <string name="studio_preset_deleted">已删除预设：%1$s</string>
     <string name="studio_preset_applied">已应用预设：%1$s</string>
+    <string name="studio_preset_applied_with_lut">已应用预设：%1$s（已恢复 LUT：%2$s）</string>
+    <string name="studio_preset_applied_lut_missing">已应用预设：%1$s（关联 LUT 缺失：%2$s，仅恢复调色）</string>
     <string name="studio_cube_dialog_title">导出自定义 .cube 3D LUT</string>
     <string name="studio_cube_title_label">LUT 标题</string>
     <string name="studio_cube_grid_label">网格精度</string>

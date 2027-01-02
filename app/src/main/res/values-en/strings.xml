@@ -325,6 +325,8 @@
     <string name="studio_preset_saved">Saved preset: %1$s</string>
     <string name="studio_preset_deleted">Deleted preset: %1$s</string>
     <string name="studio_preset_applied">Applied preset: %1$s</string>
+    <string name="studio_preset_applied_with_lut">Applied preset: %1$s (restored LUT: %2$s)</string>
+    <string name="studio_preset_applied_lut_missing">Applied preset: %1$s (LUT missing: %2$s, grade only)</string>
     <string name="studio_cube_dialog_title">Export Custom .cube 3D LUT</string>
     <string name="studio_cube_title_label">LUT Title</string>
     <string name="studio_cube_grid_label">Grid Size</string>

@@ -107,6 +107,7 @@ import com.proresforge.app.data.DngMap
 import com.proresforge.app.data.DngQuality
 import com.proresforge.app.data.GradePreset
 import com.proresforge.app.data.LutMatchStatus
+import com.proresforge.app.data.PresetLutStatus
 import com.proresforge.app.data.RecipePasteMask
 import com.proresforge.app.data.RecipeSidecar
 import com.proresforge.app.data.SpeedMode
@@ -374,8 +375,12 @@ fun StudioScreen(
                             onPickLut = launchLutPicker,
                             onClearLut = homeVm::clearLut,
                             onLutIntensityChange = homeVm::setLutIntensity,
-                            onApplyPreset = studioVm::applyPreset,
-                            onDeletePreset = studioVm::deleteUserPreset,
+                            onApplyPreset = { preset ->
+                                studioVm.applyPreset(preset, homeVm::restoreLutForPreset)
+                            },
+                            onDeletePreset = { preset ->
+                                studioVm.deleteUserPreset(preset, homeVm::pruneUnusedLuts)
+                            },
                             onRequestSavePreset = { showSavePresetDialog = true },
                             onRequestExportCube = {
                                 pendingCubeSpaceOrd = if (state.isRawSource && homeState.dngMap == DngMap.APPLE_LOG) {
@@ -2810,6 +2815,15 @@ private fun LutAndPresetsPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val lutStatus = remember(preset.lutPath, preset.lutName) { preset.resolveLutStatus() }
+                if (lutStatus != PresetLutStatus.NONE) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (lutStatus == PresetLutStatus.AVAILABLE) cs.primary else cs.tertiary),
+                    )
+                }
                 Text(
                     text = preset.name,
                     style = MaterialTheme.typography.labelLarge,

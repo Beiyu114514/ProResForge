@@ -631,6 +631,16 @@ class EditHistoryStack(
     }
 }
 
+/** 调色预设关联基础 LUT 的本地可用状态。 */
+enum class PresetLutStatus {
+    /** 预设未绑定 LUT。 */
+    NONE,
+    /** 本地暂存副本存在且可恢复。 */
+    AVAILABLE,
+    /** 预设记录了 LUT 名/路径，但本地副本缺失（如导入自边车或旧档被清理）。 */
+    MISSING,
+}
+
 /** 用户保存或内置的调色预设。 */
 @Serializable
 data class GradePreset(
@@ -642,7 +652,19 @@ data class GradePreset(
     val lutIntensity: Float = 1f,
     val builtIn: Boolean = false,
     val createdAt: Long = 0L,
-)
+) {
+    /** 判断当前预设是否引用了基础 LUT 及其本地文件可用性。 */
+    fun resolveLutStatus(fileExists: (String) -> Boolean = { File(it).isFile }): PresetLutStatus {
+        val hasRef = !lutName.isNullOrBlank() || !lutPath.isNullOrBlank()
+        if (!hasRef) return PresetLutStatus.NONE
+        val path = lutPath
+        return if (!path.isNullOrBlank() && fileExists(path)) {
+            PresetLutStatus.AVAILABLE
+        } else {
+            PresetLutStatus.MISSING
+        }
+    }
+}
 
 /**
  * 调色预设持久化仓库（filesDir/grade_presets.json），含内置电影预设与原子落盘。
@@ -741,6 +763,24 @@ class GradePresetStore internal constructor(private val file: File) {
     companion object {
         private const val TAG = "GradePresetStore"
         private const val MAX_USER_PRESETS = 64
+        private const val FILE_NAME = "grade_presets.json"
+
+        /** 供 LutManager.pruneUnused() 在 IO 线程查询所有用户预设引用的本地 LUT 路径，防误删。 */
+        fun readReferencedLutPaths(context: Context): Set<String> =
+            readReferencedLutPaths(File(context.applicationContext.filesDir, FILE_NAME))
+
+        internal fun readReferencedLutPaths(presetFile: File): Set<String> {
+            if (!presetFile.isFile) return emptySet()
+            return try {
+                val parser = Json { ignoreUnknownKeys = true }
+                parser.decodeFromString(ListSerializer(GradePreset.serializer()), presetFile.readText())
+                    .filterNot { it.builtIn }
+                    .mapNotNull { it.lutPath?.takeIf(String::isNotBlank) }
+                    .toSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+        }
 
         val BUILT_IN_PRESETS: List<GradePreset> = listOf(
             GradePreset(
