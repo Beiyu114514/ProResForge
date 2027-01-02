@@ -26,6 +26,7 @@ import com.proresforge.app.data.MediaProbe
 import com.proresforge.app.data.SpeedMode
 import com.proresforge.app.data.StagedLut
 import com.proresforge.app.engine.AppLog
+import com.proresforge.app.studio.AudioWaveformExtractor
 import com.proresforge.app.studio.HwVideoPlayer
 import com.proresforge.app.studio.NativeRawPlayer
 import com.proresforge.app.studio.ScopeCalculator
@@ -80,6 +81,7 @@ data class StudioUiState(
     val bypassGrade: Boolean = false,
     val previewCrop: Boolean = false,
     val filmstrip: List<Bitmap?> = emptyList(),
+    val audioWaveform: FloatArray? = null,
     val isOpening: Boolean = false,
     val isExportingCube: Boolean = false,
     val toastMessage: String? = null,
@@ -136,8 +138,15 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private var openJob: Job? = null
     private var lutLoadJob: Job? = null
     private var filmstripJob: Job? = null
+    private var waveformJob: Job? = null
     private val openGen = AtomicLong(0L)
     private val toastCounter = AtomicLong(0L)
+
+    private val waveformCache = object : LinkedHashMap<Uri, FloatArray?>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uri, FloatArray?>?): Boolean {
+            return size > MAX_FILMSTRIP_CACHE && eldest?.key != _state.value.activeUri
+        }
+    }
 
     // LRU 胶片缩略图缓存（最多保留 4 个片段，淘汰时回收 Bitmap）
     private val filmstripCache = object : LinkedHashMap<Uri, List<Bitmap?>>(4, 0.75f, true) {
@@ -223,6 +232,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 pendingOpenUri = null
                 pendingOpenFacts = null
                 filmstripJob?.cancel()
+                waveformJob?.cancel()
                 _state.update {
                     it.copy(
                         activeUri = null,
@@ -236,6 +246,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                         durationUs = 0L,
                         backendLabel = "",
                         filmstrip = emptyList(),
+                        audioWaveform = null,
                         isOpening = false,
                     )
                 }
@@ -278,6 +289,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     activeTab = nextTab,
                     previewCrop = false,
                     filmstrip = filmstripCache[uri] ?: List(FILMSTRIP_COUNT) { null },
+                    audioWaveform = waveformCache[uri],
                 )
             }
             pendingOpenUri = uri
@@ -285,6 +297,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             pushRenderParams()
             openActiveClip(uri, facts, dngKey, dngMap, seekToUs = stack.current.clip.trimStartUs)
             ensureFilmstrip(uri, facts, dngColor, dngMap, lensShading)
+            ensureWaveform(uri, facts)
         } else {
             // 同步外部可能被「批量同步」或「复用历史」改写的配方
             val stack = historyByUri.getOrPut(uri) { EditHistoryStack(externalRecipe) }
@@ -446,6 +459,25 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 throw ce
             } catch (t: Throwable) {
                 AppLog.w(TAG, "胶片缩略图生成中止: ${t.message}")
+            }
+        }
+    }
+
+    private fun ensureWaveform(uri: Uri, facts: MediaFacts) {
+        waveformJob?.cancel()
+        if (facts.audioCodec.isNullOrBlank() || facts.isDngZip) {
+            _state.update { if (it.activeUri == uri) it.copy(audioWaveform = null) else it }
+            return
+        }
+        if (waveformCache.containsKey(uri)) {
+            _state.update { if (it.activeUri == uri) it.copy(audioWaveform = waveformCache[uri]) else it }
+            return
+        }
+        waveformJob = viewModelScope.launch {
+            val peaks = AudioWaveformExtractor.extractPeaks(context, uri)
+            waveformCache[uri] = peaks
+            if (_state.value.activeUri == uri) {
+                _state.update { it.copy(audioWaveform = peaks) }
             }
         }
     }
@@ -835,12 +867,14 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         openJob?.cancel()
         lutLoadJob?.cancel()
         filmstripJob?.cancel()
+        waveformJob?.cancel()
         releasePlayers()
         renderer.release()
         filmstripCache.values.forEach { list ->
             list.forEach { bmp -> if (bmp != null && !bmp.isRecycled) bmp.recycle() }
         }
         filmstripCache.clear()
+        waveformCache.clear()
         super.onCleared()
     }
 

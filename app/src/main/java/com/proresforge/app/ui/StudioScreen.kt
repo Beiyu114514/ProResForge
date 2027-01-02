@@ -110,6 +110,7 @@ import com.proresforge.app.data.SpeedMode
 import com.proresforge.app.data.ToneCurve
 import com.proresforge.app.data.ToneCurves
 import com.proresforge.app.data.WheelValue
+import com.proresforge.app.studio.AudioWaveformExtractor
 import com.proresforge.app.studio.ScopeCalculator
 import com.proresforge.app.studio.ScopeData
 import com.proresforge.app.studio.ScopeMode
@@ -266,6 +267,11 @@ fun StudioScreen(
                         studioVm.previewClip { it.copy(trimStartUs = startUs, trimEndUs = endUs) }
                     },
                     onTrimCommit = studioVm::commitSliderDrag,
+                    onFadeChange = { fiMs, foMs ->
+                        studioVm.beginSliderDrag()
+                        studioVm.previewClip { it.copy(fadeInMs = fiMs, fadeOutMs = foMs) }
+                    },
+                    onFadeCommit = studioVm::commitSliderDrag,
                 )
 
                 HorizontalDivider(thickness = 1.dp, color = ext.hairline)
@@ -1250,6 +1256,8 @@ private fun FilmstripTrimTimeline(
     onScrubFinished: (Long) -> Unit,
     onTrimChange: (Long, Long) -> Unit,
     onTrimCommit: () -> Unit,
+    onFadeChange: (Int, Int) -> Unit,
+    onFadeCommit: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
@@ -1466,6 +1474,213 @@ private fun FilmstripTrimTimeline(
 
                 // White playhead needle
                 drawLine(Color.White, Offset(playX, 0f), Offset(playX, h), 2.5.dp.toPx())
+            }
+        }
+
+        // Audio Waveform & Visual Fade-In / Fade-Out Envelope Bar
+        if (state.hasAudio && (state.audioWaveform != null || state.recipe.clip.hasAudioAdjust)) {
+            AudioWaveformFadeBar(
+                peaks = state.audioWaveform,
+                durationUs = durUs,
+                trimStartUs = startUs,
+                trimEndUs = endUs,
+                playFrac = playFrac,
+                gainDb = state.recipe.clip.audioGainDb,
+                muted = state.recipe.clip.audioMute,
+                fadeInMs = state.recipe.clip.fadeInMs,
+                fadeOutMs = state.recipe.clip.fadeOutMs,
+                onFadeChange = onFadeChange,
+                onFadeCommit = onFadeCommit,
+            )
+        }
+    }
+}
+
+private enum class FadeDragHandle { NONE, FADE_IN, FADE_OUT }
+
+@Composable
+private fun AudioWaveformFadeBar(
+    peaks: FloatArray?,
+    durationUs: Long,
+    trimStartUs: Long,
+    trimEndUs: Long,
+    playFrac: Float,
+    gainDb: Float,
+    muted: Boolean,
+    fadeInMs: Int,
+    fadeOutMs: Int,
+    onFadeChange: (Int, Int) -> Unit,
+    onFadeCommit: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    val haptic = LocalHapticFeedback.current
+    var barW by remember { mutableIntStateOf(1) }
+    var dragHandle by remember { mutableStateOf(FadeDragHandle.NONE) }
+
+    val durUs = durationUs.coerceAtLeast(1L)
+    val startFrac = (trimStartUs.toFloat() / durUs.toFloat()).coerceIn(0f, 1f)
+    val endFrac = (trimEndUs.toFloat() / durUs.toFloat()).coerceIn(startFrac, 1f)
+    val trimmedMs = ((trimEndUs - trimStartUs).coerceAtLeast(0L) / 1000L).coerceAtLeast(1L)
+    val maxFadeMs = minOf(5000L, trimmedMs / 2L).toInt().coerceAtLeast(0)
+    val fiMs = fadeInMs.coerceIn(0, maxFadeMs)
+    val foMs = fadeOutMs.coerceIn(0, maxFadeMs)
+    val fiFrac = startFrac + (fiMs * 1000f / durUs.toFloat())
+    val foFrac = endFrac - (foMs * 1000f / durUs.toFloat())
+    val gainLin = AudioWaveformExtractor.gainMultiplier(gainDb, muted)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(24.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF0E1117))
+            .border(1.dp, ext.hairline, RoundedCornerShape(6.dp))
+            .onSizeChanged { barW = it.width.coerceAtLeast(1) }
+            .pointerInput(durUs, startFrac, endFrac, fiFrac, foFrac, maxFadeMs, barW) {
+                detectHorizontalDragGestures(
+                    onDragStart = { start ->
+                        val fiPx = fiFrac * barW
+                        val foPx = foFrac * barW
+                        val hitR = 36f
+                        dragHandle = when {
+                            abs(start.x - fiPx) <= hitR && abs(start.x - fiPx) <= abs(start.x - foPx) -> FadeDragHandle.FADE_IN
+                            abs(start.x - foPx) <= hitR -> FadeDragHandle.FADE_OUT
+                            else -> FadeDragHandle.NONE
+                        }
+                        if (dragHandle != FadeDragHandle.NONE) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    },
+                    onDragEnd = {
+                        if (dragHandle != FadeDragHandle.NONE) onFadeCommit()
+                        dragHandle = FadeDragHandle.NONE
+                    },
+                    onDragCancel = {
+                        if (dragHandle != FadeDragHandle.NONE) onFadeCommit()
+                        dragHandle = FadeDragHandle.NONE
+                    },
+                ) { change, _ ->
+                    if (dragHandle == FadeDragHandle.NONE) return@detectHorizontalDragGestures
+                    change.consume()
+                    val posMs = ((change.position.x / barW.toFloat()).coerceIn(0f, 1f) * (durUs / 1000f))
+                    val inMs = trimStartUs / 1000f
+                    val outMs = trimEndUs / 1000f
+                    when (dragHandle) {
+                        FadeDragHandle.FADE_IN -> {
+                            val nextFi = (((posMs - inMs).roundToInt() / 50) * 50).coerceIn(0, maxFadeMs)
+                            onFadeChange(nextFi, foMs)
+                        }
+
+                        FadeDragHandle.FADE_OUT -> {
+                            val nextFo = (((outMs - posMs).roundToInt() / 50) * 50).coerceIn(0, maxFadeMs)
+                            onFadeChange(fiMs, nextFo)
+                        }
+
+                        FadeDragHandle.NONE -> Unit
+                    }
+                }
+            },
+    ) {
+        val waveColor = if (muted) Color(0x556B7385) else Color(0xFF34D399)
+        val fadeColor = cs.primary
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val midY = h * 0.5f
+            val inX = startFrac * w
+            val outX = endFrac * w
+            val fiX = fiFrac * w
+            val foX = foFrac * w
+            val playX = playFrac * w
+
+            // Symmetric waveform bars
+            val arr = peaks
+            if (arr != null && arr.isNotEmpty()) {
+                val barStep = w / arr.size.toFloat()
+                val barWidth = (barStep * 0.65f).coerceAtLeast(1f)
+                for (i in arr.indices) {
+                    val x = i * barStep + barStep * 0.5f
+                    val tUs = ((i + 0.5f) / arr.size.toFloat()) * durUs.toFloat()
+                    val relMs = ((tUs - trimStartUs).coerceAtLeast(0f) / 1000f).roundToLong()
+                    val inside = x in inX..outX
+                    val env = if (inside) {
+                        AudioWaveformExtractor.fadeEnvelope(relMs, trimmedMs, fiMs, foMs)
+                    } else {
+                        1f
+                    }
+                    val amp = (arr[i] * gainLin * env).coerceIn(0f, 1f)
+                    val halfH = (amp * midY * 0.88f).coerceAtLeast(if (muted) 0.7f else 1.1f)
+                    drawLine(
+                        color = if (inside) waveColor else waveColor.copy(alpha = 0.25f),
+                        start = Offset(x, midY - halfH),
+                        end = Offset(x, midY + halfH),
+                        strokeWidth = barWidth,
+                    )
+                }
+            } else {
+                // Flat centerline while decoding / muted
+                drawLine(waveColor.copy(alpha = 0.45f), Offset(0f, midY), Offset(w, midY), 1.2f)
+            }
+
+            // Fade-In triangular shade & ramp line
+            if (fiX > inX + 1f) {
+                val pIn = Path().apply {
+                    moveTo(inX, 0f)
+                    lineTo(fiX, 0f)
+                    lineTo(inX, h)
+                    close()
+                }
+                drawPath(pIn, Color(0x88000000))
+                drawLine(fadeColor, Offset(inX, h), Offset(fiX, 0f), 1.6f)
+            }
+            // Fade-Out triangular shade & ramp line
+            if (outX > foX + 1f) {
+                val pOut = Path().apply {
+                    moveTo(foX, 0f)
+                    lineTo(outX, 0f)
+                    lineTo(outX, h)
+                    close()
+                }
+                drawPath(pOut, Color(0x88000000))
+                drawLine(fadeColor, Offset(foX, 0f), Offset(outX, h), 1.6f)
+            }
+
+            // Draggable diamond handles at top edge of Fade-In / Fade-Out
+            val ds = 4.5.dp.toPx()
+            for (hx in floatArrayOf(fiX, foX)) {
+                val diamond = Path().apply {
+                    moveTo(hx, 0f)
+                    lineTo(hx + ds, ds)
+                    lineTo(hx, ds * 2f)
+                    lineTo(hx - ds, ds)
+                    close()
+                }
+                drawPath(diamond, fadeColor)
+            }
+
+            // Playhead needle continuation
+            drawLine(Color.White.copy(alpha = 0.85f), Offset(playX, 0f), Offset(playX, h), 1.8.dp.toPx())
+        }
+
+        // Live FI / FO badge while dragging or active
+        if (dragHandle != FadeDragHandle.NONE || fiMs > 0 || foMs > 0) {
+            val label = buildString {
+                if (fiMs > 0) append("FI ${fiMs}ms")
+                if (fiMs > 0 && foMs > 0) append(" · ")
+                if (foMs > 0) append("FO ${foMs}ms")
+            }
+            if (label.isNotEmpty()) {
+                Text(
+                    text = label,
+                    style = MonoSpecStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize * 0.78f),
+                    color = cs.primary,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xC80A0B0E))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                )
             }
         }
     }
