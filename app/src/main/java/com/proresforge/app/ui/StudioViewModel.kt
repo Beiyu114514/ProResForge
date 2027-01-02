@@ -46,11 +46,14 @@ import com.proresforge.app.studio.StudioRenderParams
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -142,18 +145,21 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val lensShading: Boolean,
     )
 
-    private var lastDngKey: DngKey? = null
-    private var lastDngMap: DngMap = DngMap.NONE
+    @Volatile private var lastDngKey: DngKey? = null
+    @Volatile private var lastDngMap: DngMap = DngMap.NONE
+    @Volatile private var lastDngFallbackFps: Double = 25.0
     private var lastLutPath: String? = null
     private var lastLutIntensity: Float = 1f
-    private var pendingOpenUri: Uri? = null
-    private var pendingOpenFacts: MediaFacts? = null
+    @Volatile private var pendingOpenUri: Uri? = null
+    @Volatile private var pendingOpenFacts: MediaFacts? = null
 
     private var openJob: Job? = null
     private var lutLoadJob: Job? = null
+    private val lutLoadGen = AtomicLong(0L)
     private var filmstripJob: Job? = null
     private var waveformJob: Job? = null
     private val openGen = AtomicLong(0L)
+    private val playerMutex = Mutex()
     private val toastCounter = AtomicLong(0L)
 
     private val waveformCache = object : LinkedHashMap<Uri, FloatArray?>(4, 0.75f, true) {
@@ -182,16 +188,21 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             },
             onOesSurfaceReady = { surface ->
                 oesSurface = surface
-                val uri = pendingOpenUri
-                val facts = pendingOpenFacts
-                if (uri != null && facts != null && !usingHwBackend && !facts.isDngZip && !isProRes(facts)) {
-                    openActiveClip(
-                        uri = uri,
-                        facts = facts,
-                        dngKey = lastDngKey ?: DngKey(DngQuality.BALANCED, DngColorMode.CAMERA, true),
-                        dngMap = lastDngMap,
-                        seekToUs = _state.value.positionUs,
-                    )
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    val uri = pendingOpenUri
+                    val facts = pendingOpenFacts
+                    if (uri != null && facts != null &&
+                        _state.value.activeUri == uri &&
+                        !usingHwBackend && !facts.isDngZip && !isProRes(facts)
+                    ) {
+                        openActiveClip(
+                            uri = uri,
+                            facts = facts,
+                            dngKey = lastDngKey ?: DngKey(DngQuality.BALANCED, DngColorMode.CAMERA, true),
+                            dngMap = lastDngMap,
+                            seekToUs = _state.value.positionUs,
+                        )
+                    }
                 }
             },
         )
@@ -225,10 +236,15 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         lensShading: Boolean,
         lut: StagedLut?,
         lutIntensity: Float,
+        dngFallbackFps: Double = 25.0,
     ) {
         val dngKey = DngKey(dngQuality, dngColor, lensShading)
         val dngMapChanged = lastDngMap != dngMap
         lastDngMap = dngMap
+        val cleanFallbackFps = dngFallbackFps.coerceIn(1.0, 120.0)
+        val fallbackFpsChanged = kotlin.math.abs(lastDngFallbackFps - cleanFallbackFps) > 1e-4
+        lastDngFallbackFps = cleanFallbackFps
+        rawPlayer.setFallbackFps(cleanFallbackFps)
         val lutIntChanged = kotlin.math.abs(lastLutIntensity - lutIntensity) > 1e-4f
         lastLutIntensity = lutIntensity
 
@@ -281,7 +297,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             if (stack.current != externalRecipe) {
                 stack.reset(externalRecipe)
             }
-            val fps = resolveFps(facts)
+            val fps = resolveFps(facts, cleanFallbackFps)
             val durUs = resolveDurationUs(facts, fps)
             val nextTab = when {
                 facts.isDngZip -> StudioToolTab.RAW
@@ -327,6 +343,17 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 syncPlayerPlaybackParams(stack.current)
             }
+            if (fallbackFpsChanged && facts.isDngZip && !facts.isMcraw) {
+                val fps = resolveFps(facts, cleanFallbackFps)
+                val durUs = resolveDurationUs(facts, fps)
+                _state.update {
+                    it.copy(
+                        fps = fps,
+                        durationUs = durUs,
+                        positionUs = it.positionUs.coerceIn(0L, durUs),
+                    )
+                }
+            }
             if (dngDecodeChanged) {
                 openActiveClip(uri, facts, dngKey, dngMap, seekToUs = _state.value.positionUs)
             }
@@ -346,78 +373,94 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val gen = openGen.incrementAndGet()
         openJob?.cancel()
         openJob = viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(isOpening = true) }
-            releasePlayers()
-            if (openGen.get() != gen) return@launch
+            playerMutex.withLock {
+                if (openGen.get() != gen) return@withLock
+                _state.update { it.copy(isOpening = true) }
+                releasePlayers()
+                if (openGen.get() != gen) return@withLock
 
-            val recipe = _state.value.recipe
-            val preferNative = facts.isDngZip || isProRes(facts)
-            var openedHw = false
-            val surf = oesSurface
-            if (!preferNative && surf != null) {
-                openedHw = hwPlayer.open(uri, surf)
-                if (openedHw) {
-                    val (vw, vh) = hwPlayer.videoDimensions()
-                    renderer.setOesVideoDimensions(
-                        if (vw > 0) vw else facts.width,
-                        if (vh > 0) vh else facts.height,
-                    )
-                    hwPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
-                    hwPlayer.setSpeed(recipe.clip.speed)
-                    hwPlayer.setAudioAdjust(recipe.clip.audioGainDb, recipe.clip.audioMute)
-                    if (seekToUs > 0L) hwPlayer.seekToUs(seekToUs)
+                val recipe = _state.value.recipe
+                val preferNative = facts.isDngZip || isProRes(facts)
+                var openedHw = false
+                val surf = oesSurface
+                if (!preferNative && surf != null) {
+                    openedHw = hwPlayer.open(uri, surf)
+                    if (openGen.get() != gen) {
+                        if (openedHw) hwPlayer.release()
+                        return@withLock
+                    }
+                    if (openedHw) {
+                        val (vw, vh) = hwPlayer.videoDimensions()
+                        renderer.setOesVideoDimensions(
+                            if (vw > 0) vw else facts.width,
+                            if (vh > 0) vh else facts.height,
+                        )
+                        hwPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
+                        hwPlayer.setSpeed(recipe.clip.speed)
+                        hwPlayer.setAudioAdjust(
+                            recipe.clip.audioGainDb,
+                            recipe.clip.audioMute,
+                            recipe.clip.fadeInMs,
+                            recipe.clip.fadeOutMs,
+                            recipe.clip.selectedAudioTracks.firstOrNull() ?: -1,
+                        )
+                        if (seekToUs > 0L) hwPlayer.seekToUs(seekToUs)
+                        usingHwBackend = true
+                        _state.update { it.copy(backendLabel = "HW 60fps", isOpening = false) }
+                        pushRenderParams()
+                        return@withLock
+                    }
                 }
-            }
-            if (openGen.get() != gen) {
-                if (openedHw) hwPlayer.release()
-                return@launch
-            }
-            if (openedHw) {
-                usingHwBackend = true
-                _state.update { it.copy(backendLabel = "HW 60fps", isOpening = false) }
-                pushRenderParams()
-                return@launch
-            }
 
-            // 回退 / 专属路径：常驻 NativeRawPlayer（.mcraw / DNG ZIP / Apple ProRes / 非标准视频）
-            usingHwBackend = false
-            rawPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
-            rawPlayer.setSpeed(recipe.clip.speed)
-            val openedNative = rawPlayer.open(
-                uri = uri,
-                facts = facts,
-                dngQuality = dngKey.quality,
-                dngColor = dngKey.color,
-                dngMap = dngMap,
-                lensShading = dngKey.lensShading,
-            )
-            if (openGen.get() != gen) {
-                if (openedNative) rawPlayer.release()
-                return@launch
+                // 回退 / 专属路径：常驻 NativeRawPlayer（.mcraw / DNG ZIP / Apple ProRes / 非标准视频）
+                usingHwBackend = false
+                rawPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
+                rawPlayer.setSpeed(recipe.clip.speed)
+                val openedNative = rawPlayer.open(
+                    uri = uri,
+                    facts = facts,
+                    dngQuality = dngKey.quality,
+                    dngColor = dngKey.color,
+                    dngMap = dngMap,
+                    lensShading = dngKey.lensShading,
+                )
+                if (openGen.get() != gen) {
+                    if (openedNative) rawPlayer.release()
+                    return@withLock
+                }
+                if (openedNative && seekToUs > 0L) {
+                    rawPlayer.seekToUs(seekToUs, upgradeHiRes = true)
+                }
+                val label = when {
+                    !openedNative -> ""
+                    facts.isMcraw -> "MCRAW 16F"
+                    facts.isDngZip -> "DNG 16F"
+                    isProRes(facts) -> "ProRes 16F"
+                    else -> "CPU 16F"
+                }
+                _state.update { it.copy(backendLabel = label, isOpening = false) }
+                pushRenderParams()
             }
-            if (openedNative && seekToUs > 0L) {
-                rawPlayer.seekToUs(seekToUs, upgradeHiRes = true)
-            }
-            val label = when {
-                !openedNative -> ""
-                facts.isMcraw -> "MCRAW 16F"
-                facts.isDngZip -> "DNG 16F"
-                isProRes(facts) -> "ProRes 16F"
-                else -> "CPU 16F"
-            }
-            _state.update { it.copy(backendLabel = label, isOpening = false) }
-            pushRenderParams()
         }
     }
 
     private fun loadLutToGl(path: String?) {
+        val gen = lutLoadGen.incrementAndGet()
         lutLoadJob?.cancel()
         if (path.isNullOrBlank()) {
             renderer.setCubeLut(null)
             return
         }
         lutLoadJob = viewModelScope.launch(Dispatchers.IO) {
-            val parsed = runCatching { ScopeCalculator.parseCubeLutForGl(path) }.getOrNull()
+            val parsed = try {
+                ScopeCalculator.parseCubeLutForGl(path)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppLog.w(TAG, "LUT 解析异常: ${t.message}")
+                null
+            }
+            if (lutLoadGen.get() != gen) return@launch
             renderer.setCubeLut(parsed)
         }
     }
@@ -436,11 +479,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         filmstripJob?.cancel()
         filmstripJob = viewModelScope.launch(Dispatchers.IO) {
             val slots = MutableList<Bitmap?>(FILMSTRIP_COUNT) { null }
-            val fps = resolveFps(facts)
+            val fps = resolveFps(facts, lastDngFallbackFps)
             val durUs = resolveDurationUs(facts, fps)
             val previewDngMap = dngMap.ordinal or (if (facts.isMcraw && !lensShading) 0x100 else 0)
             try {
                 for (i in 0 until FILMSTRIP_COUNT) {
+                    coroutineContext.ensureActive()
                     val frac = (i + 0.5) / FILMSTRIP_COUNT.toDouble()
                     val atArg = if (facts.isDngZip && !facts.isMcraw) {
                         val totalF = if (facts.frames > 0) facts.frames else facts.nbFrames.coerceAtLeast(1L)
@@ -448,7 +492,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         (durUs * frac).roundToLong()
                     }
-                    val bytes = runCatching {
+                    val bytes = try {
                         mediaProbe.previewJpeg(
                             uri = uri,
                             atUs = atArg,
@@ -460,7 +504,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                             dngColor = dngColor.ordinal,
                             dngMap = previewDngMap,
                         )
-                    }.getOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    coroutineContext.ensureActive()
                     if (bytes != null) {
                         slots[i] = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (_state.value.activeUri == uri) {
@@ -470,8 +519,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 filmstripCache[uri] = slots.toList()
             } catch (ce: CancellationException) {
+                slots.forEach { bmp -> if (bmp != null && !bmp.isRecycled) bmp.recycle() }
                 throw ce
             } catch (t: Throwable) {
+                slots.forEach { bmp -> if (bmp != null && !bmp.isRecycled) bmp.recycle() }
                 AppLog.w(TAG, "胶片缩略图生成中止: ${t.message}")
             }
         }
@@ -808,17 +859,22 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun saveUserPreset(name: String, lutName: String?, lutPath: String?, lutIntensity: Float) {
         val grade = _state.value.recipe.grade
         viewModelScope.launch {
-            val saved = presetStore.saveUserPreset(name, grade, lutName, lutPath, lutIntensity)
-            postToast(context.getString(R.string.studio_preset_saved, saved.name))
+            runCatching { presetStore.saveUserPreset(name, grade, lutName, lutPath, lutIntensity) }
+                .onSuccess { saved -> postToast(context.getString(R.string.studio_preset_saved, saved.name)) }
+                .onFailure { AppLog.w(TAG, "保存预设失败: ${it.message}") }
         }
     }
 
     fun deleteUserPreset(preset: GradePreset, onDeleted: (() -> Unit)? = null) {
         if (preset.builtIn) return
         viewModelScope.launch {
-            presetStore.deleteUserPreset(preset.id)
-            onDeleted?.invoke()
-            postToast(context.getString(R.string.studio_preset_deleted, preset.name))
+            val ok = presetStore.deleteUserPreset(preset.id)
+            if (ok) {
+                onDeleted?.invoke()
+                postToast(context.getString(R.string.studio_preset_deleted, preset.name))
+            } else {
+                AppLog.w(TAG, "删除预设写盘失败: ${preset.id}")
+            }
         }
     }
 
@@ -976,18 +1032,30 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveImportedSidecarAsPreset(name: String) {
-        val sidecar = _state.value.pendingImportedSidecar ?: return
+        val st = _state.value
+        val sidecar = st.pendingImportedSidecar ?: return
         val cleanName = name.trim().ifEmpty { sidecar.name }.ifEmpty { "Imported Preset" }
+        val matchedLutPath = if (st.pendingImportedLutMatch == LutMatchStatus.MATCHED) {
+            lastLutPath?.takeIf(String::isNotBlank)
+        } else {
+            null
+        }
+        val effectiveLutName = if (matchedLutPath != null) sidecar.lut?.title else null
         viewModelScope.launch {
-            val saved = presetStore.saveUserPreset(
-                name = cleanName,
-                grade = sidecar.recipe.grade,
-                lutName = sidecar.lut?.title,
-                lutPath = null,
-                lutIntensity = sidecar.lut?.intensity ?: 1f,
-            )
-            dismissImportedSidecar()
-            postToast(context.getString(R.string.studio_preset_saved, saved.name))
+            runCatching {
+                presetStore.saveUserPreset(
+                    name = cleanName,
+                    grade = sidecar.recipe.grade,
+                    lutName = effectiveLutName,
+                    lutPath = matchedLutPath,
+                    lutIntensity = sidecar.lut?.intensity ?: 1f,
+                )
+            }.onSuccess { saved ->
+                dismissImportedSidecar()
+                postToast(context.getString(R.string.studio_preset_saved, saved.name))
+            }.onFailure {
+                AppLog.w(TAG, "导入边车另存预设失败: ${it.message}")
+            }
         }
     }
 
@@ -1065,7 +1133,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun syncPlayerPlaybackParams(recipe: EditRecipe) {
         hwPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
         hwPlayer.setSpeed(recipe.clip.speed)
-        hwPlayer.setAudioAdjust(recipe.clip.audioGainDb, recipe.clip.audioMute)
+        hwPlayer.setAudioAdjust(
+            recipe.clip.audioGainDb,
+            recipe.clip.audioMute,
+            recipe.clip.fadeInMs,
+            recipe.clip.fadeOutMs,
+            recipe.clip.selectedAudioTracks.firstOrNull() ?: -1,
+        )
         rawPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
         rawPlayer.setSpeed(recipe.clip.speed)
     }
@@ -1107,11 +1181,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         private fun isProRes(facts: MediaFacts): Boolean =
             facts.codec.contains("prores", ignoreCase = true)
 
-        fun resolveFps(facts: MediaFacts): Double =
+        fun resolveFps(facts: MediaFacts, fallbackFps: Double = 25.0): Double =
             if (facts.fpsNum > 0 && facts.fpsDen > 0) {
                 (facts.fpsNum.toDouble() / facts.fpsDen.toDouble()).coerceIn(1.0, 120.0)
             } else {
-                25.0
+                fallbackFps.coerceIn(1.0, 120.0)
             }
 
         fun resolveDurationUs(facts: MediaFacts, fps: Double): Long {

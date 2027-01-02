@@ -255,10 +255,14 @@ class HomeViewModel internal constructor(
         if (!savedPath.isNullOrBlank() || !savedUri.isNullOrBlank()) {
             val gen = lutGeneration.incrementAndGet()
             lutJob = viewModelScope.launch(Dispatchers.IO) {
-                val staged = runCatching {
+                val staged = try {
                     lutManager.restoreStaged(savedPath)
                         ?: savedUri?.let { lutManager.stage(Uri.parse(it), protectedLutPaths()) }
-                }.getOrNull()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 if (!isCurrentLut(gen)) return@launch
                 if (staged != null) {
                     _state.update { if (isCurrentLut(gen)) it.copy(lut = staged) else it }
@@ -385,101 +389,114 @@ class HomeViewModel internal constructor(
     // ---------- 快捷配方与历史复用 ----------
 
     fun applyPreset(preset: TranscodePreset) {
-        // 仅无内嵌帧率的 DNG zip 需要把 ORIG 换成显式 25/30fps;.mcraw 自带精确时间戳帧率,可保留 ORIG。
-        val hasFpslessZip = _state.value.files.any {
-            it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+        // 使用 _state.update 基于最新状态派生，避免覆盖并发文件探测/LUT 更新
+        var persisted: HomeUiState? = null
+        _state.update { current ->
+            val hasFpslessZip = current.files.any {
+                it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+            }
+            val next = when (preset) {
+                TranscodePreset.ARCHIVE -> current.copy(
+                    format = OutFormat.H265,
+                    tier = QualityTier.HIGH,
+                    tenBit = true,
+                    scale = ScaleMode.ORIG,
+                    fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
+                    audio = AudioMode.COPY,
+                )
+
+                TranscodePreset.SOCIAL -> current.copy(
+                    format = OutFormat.H264,
+                    tier = QualityTier.MEDIUM,
+                    tenBit = false,
+                    scale = ScaleMode.P1080,
+                    fps = if (hasFpslessZip) FpsMode.F30 else FpsMode.ORIG,
+                    audio = AudioMode.AAC,
+                )
+
+                TranscodePreset.MASTER -> current.copy(
+                    format = OutFormat.PRORES,
+                    tier = QualityTier.HIGH,
+                    tenBit = false,
+                    scale = ScaleMode.ORIG,
+                    fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
+                    audio = AudioMode.COPY,
+                )
+
+                TranscodePreset.PROXY -> current.copy(
+                    format = OutFormat.VP9,
+                    tier = QualityTier.LOW,
+                    tenBit = false,
+                    scale = ScaleMode.P720,
+                    fps = FpsMode.F30,
+                    audio = AudioMode.DROP,
+                )
+
+                TranscodePreset.DNG_APPLE_LOG -> current.copy(
+                    format = OutFormat.PRORES,
+                    tier = QualityTier.HIGH,
+                    tenBit = false,
+                    scale = ScaleMode.ORIG,
+                    fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
+                    audio = AudioMode.COPY,
+                    dngQuality = DngQuality.BALANCED,
+                    dngColor = DngColorMode.CAMERA,
+                    dngMap = DngMap.APPLE_LOG,
+                )
+            }
+            persisted = next
+            next
         }
-        val next = when (preset) {
-            TranscodePreset.ARCHIVE -> _state.value.copy(
-                format = OutFormat.H265,
-                tier = QualityTier.HIGH,
-                tenBit = true,
-                scale = ScaleMode.ORIG,
-                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
-                audio = AudioMode.COPY,
-            )
-
-            TranscodePreset.SOCIAL -> _state.value.copy(
-                format = OutFormat.H264,
-                tier = QualityTier.MEDIUM,
-                tenBit = false,
-                scale = ScaleMode.P1080,
-                fps = if (hasFpslessZip) FpsMode.F30 else FpsMode.ORIG,
-                audio = AudioMode.AAC,
-            )
-
-            TranscodePreset.MASTER -> _state.value.copy(
-                format = OutFormat.PRORES,
-                tier = QualityTier.HIGH,
-                tenBit = false,
-                scale = ScaleMode.ORIG,
-                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
-                audio = AudioMode.COPY,
-            )
-
-            TranscodePreset.PROXY -> _state.value.copy(
-                format = OutFormat.VP9,
-                tier = QualityTier.LOW,
-                tenBit = false,
-                scale = ScaleMode.P720,
-                fps = FpsMode.F30,
-                audio = AudioMode.DROP,
-            )
-
-            TranscodePreset.DNG_APPLE_LOG -> _state.value.copy(
-                format = OutFormat.PRORES,
-                tier = QualityTier.HIGH,
-                tenBit = false,
-                scale = ScaleMode.ORIG,
-                fps = if (hasFpslessZip) FpsMode.F25 else FpsMode.ORIG,
-                audio = AudioMode.COPY,
-                dngQuality = DngQuality.BALANCED,
-                dngColor = DngColorMode.CAMERA,
-                dngMap = DngMap.APPLE_LOG,
-            )
-        }
-        _state.value = next
-        persistSettings(next)
+        persisted?.let(::persistSettings)
     }
 
     /** 从历史记录一键复用输出配方(格式/画质/10bit/缩放/帧率/音频/DNG 参数/LUT 强度)。 */
     fun applyHistoryRecipe(item: HistoryItem) {
-        val current = _state.value
         val supports10Bit = FormatCatalog.spec(item.format).supports10Bit
         val matchedFps = FpsMode.entries.firstOrNull { it.fps == item.fps } ?: FpsMode.ORIG
-        val hasFpslessZip = current.files.any {
-            it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+        var clearLutNow = false
+        var needsLutRepick = false
+        var persisted: HomeUiState? = null
+        _state.update { current ->
+            val hasFpslessZip = current.files.any {
+                it.facts?.let { f -> f.isDngZip && !f.isMcraw } == true
+            }
+            val resolvedFps = when {
+                hasFpslessZip && matchedFps == FpsMode.ORIG -> FpsMode.F25
+                !hasFpslessZip && matchedFps !in FpsMode.standard -> FpsMode.ORIG
+                else -> matchedFps
+            }
+            needsLutRepick = !item.lutName.isNullOrEmpty() && current.lut?.title != item.lutName
+            val nextLut = if (item.lutName.isNullOrEmpty()) null else current.lut
+            clearLutNow = nextLut == null && item.lutName.isNullOrEmpty()
+            val inspected = current.inspectedFile?.uri
+            val nextRecipes = if (inspected != null) {
+                if (item.editRecipe.isIdentity) {
+                    current.editRecipes - inspected
+                } else {
+                    current.editRecipes + (inspected to item.editRecipe)
+                }
+            } else {
+                current.editRecipes
+            }
+            val next = current.copy(
+                format = item.format,
+                tier = item.tier,
+                tenBit = item.tenBit && supports10Bit,
+                scale = item.scale,
+                fps = resolvedFps,
+                audio = resolveAudioForFormat(item.format, item.audio),
+                dngQuality = item.dngQuality,
+                dngColor = item.dngColor,
+                dngMap = item.dngMap,
+                lut = nextLut,
+                isStagingLut = if (clearLutNow) false else current.isStagingLut,
+                lutIntensity = item.lutIntensity.coerceIn(0f, 1f),
+                editRecipes = nextRecipes,
+            )
+            persisted = next
+            next
         }
-        val resolvedFps = when {
-            hasFpslessZip && matchedFps == FpsMode.ORIG -> FpsMode.F25
-            !hasFpslessZip && matchedFps !in FpsMode.standard -> FpsMode.ORIG
-            else -> matchedFps
-        }
-        val needsLutRepick = !item.lutName.isNullOrEmpty() && current.lut?.title != item.lutName
-        val nextLut = if (item.lutName.isNullOrEmpty()) null else current.lut
-        val clearLutNow = nextLut == null && item.lutName.isNullOrEmpty()
-        val inspected = current.inspectedFile?.uri
-        val nextRecipes = if (inspected != null && !item.editRecipe.isIdentity) {
-            current.editRecipes + (inspected to item.editRecipe)
-        } else {
-            current.editRecipes
-        }
-        val next = current.copy(
-            format = item.format,
-            tier = item.tier,
-            tenBit = item.tenBit && supports10Bit,
-            scale = item.scale,
-            fps = resolvedFps,
-            audio = resolveAudioForFormat(item.format, item.audio),
-            dngQuality = item.dngQuality,
-            dngColor = item.dngColor,
-            dngMap = item.dngMap,
-            lut = nextLut,
-            isStagingLut = if (clearLutNow) false else current.isStagingLut,
-            lutIntensity = item.lutIntensity.coerceIn(0f, 1f),
-            editRecipes = nextRecipes,
-        )
-        _state.value = next
         if (clearLutNow) {
             lutGeneration.incrementAndGet()
             lutJob?.cancel()
@@ -490,7 +507,7 @@ class HomeViewModel internal constructor(
                 lutManager.pruneUnused(protectedLutPaths())
             }
         }
-        persistSettings(next)
+        persisted?.let(::persistSettings)
         if (needsLutRepick) {
             postMessage(context.getString(R.string.msg_recipe_reused_lut_hint, item.lutName.orEmpty()))
         } else {
@@ -595,7 +612,7 @@ class HomeViewModel internal constructor(
         settings.lastLutUri = null
         settings.lastLutName = null
         viewModelScope.launch(Dispatchers.IO) {
-            lutManager.pruneUnused(activeJobLutPaths())
+            lutManager.pruneUnused(protectedLutPaths())
         }
     }
 

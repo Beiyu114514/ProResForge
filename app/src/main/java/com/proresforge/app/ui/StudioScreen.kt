@@ -71,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -186,6 +187,7 @@ fun StudioScreen(
         homeState.mcrawLensShading,
         homeState.lut?.path,
         homeState.lutIntensity,
+        homeState.fps,
     ) {
         studioVm.syncExternalState(
             picked = inspected,
@@ -196,6 +198,7 @@ fun StudioScreen(
             lensShading = homeState.mcrawLensShading,
             lut = homeState.lut,
             lutIntensity = homeState.lutIntensity,
+            dngFallbackFps = homeState.fps.fps?.toDouble() ?: 25.0,
         )
     }
 
@@ -728,8 +731,10 @@ private fun StudioGlMonitorViewport(
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            studioVm.renderer.detachSurface()
-                            return true
+                            studioVm.renderer.detachSurface {
+                                runCatching { st.release() }
+                            }
+                            return false
                         }
 
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
@@ -1258,21 +1263,44 @@ private fun InteractiveCropOverlay(
         }
     }
 
+    val latestCrop by rememberUpdatedState(crop)
+    val latestAspectRatioLock by rememberUpdatedState(aspectRatioLock)
+    val latestBoxW by rememberUpdatedState(boxW)
+    val latestBoxH by rememberUpdatedState(boxH)
+    val latestVideoAspect by rememberUpdatedState(videoAspect)
+    val latestOnCropChange by rememberUpdatedState(onCropChange)
+    val latestOnCropDragStart by rememberUpdatedState(onCropDragStart)
+    val latestOnCropDragEnd by rememberUpdatedState(onCropDragEnd)
+
+    fun computeVideoRectLatest(): Triple<Float, Float, Pair<Float, Float>> {
+        val bw = latestBoxW.toFloat()
+        val bh = latestBoxH.toFloat()
+        val va = latestVideoAspect
+        return if (bw / bh > va) {
+            val vw = bh * va
+            Triple((bw - vw) * 0.5f, 0f, vw to bh)
+        } else {
+            val vh = bw / va
+            Triple(0f, (bh - vh) * 0.5f, bw to vh)
+        }
+    }
+
     Box(
         modifier = modifier
             .onSizeChanged {
                 boxW = it.width.coerceAtLeast(1)
                 boxH = it.height.coerceAtLeast(1)
             }
-            .pointerInput(crop, aspectRatioLock, boxW, boxH, videoAspect) {
+            .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { start ->
-                        val (vx, vy, dims) = computeVideoRect()
+                        val c = latestCrop
+                        val (vx, vy, dims) = computeVideoRectLatest()
                         val (vw, vh) = dims
-                        val cx0 = vx + crop.x * vw
-                        val cy0 = vy + crop.y * vh
-                        val cx1 = vx + (crop.x + crop.w) * vw
-                        val cy1 = vy + (crop.y + crop.h) * vh
+                        val cx0 = vx + c.x * vw
+                        val cy0 = vy + c.y * vh
+                        val cx1 = vx + (c.x + c.w) * vw
+                        val cy1 = vy + (c.y + c.h) * vh
                         val hitR = 44f
                         activeHandle = when {
                             abs(start.x - cx0) <= hitR && abs(start.y - cy0) <= hitR -> CropDragHandle.TL
@@ -1282,34 +1310,35 @@ private fun InteractiveCropOverlay(
                             start.x in cx0..cx1 && start.y in cy0..cy1 -> CropDragHandle.MOVE
                             else -> CropDragHandle.NONE
                         }
-                        if (activeHandle != CropDragHandle.NONE) onCropDragStart()
+                        if (activeHandle != CropDragHandle.NONE) latestOnCropDragStart()
                     },
                     onDragEnd = {
-                        if (activeHandle != CropDragHandle.NONE) onCropDragEnd()
+                        if (activeHandle != CropDragHandle.NONE) latestOnCropDragEnd()
                         activeHandle = CropDragHandle.NONE
                     },
                     onDragCancel = {
-                        if (activeHandle != CropDragHandle.NONE) onCropDragEnd()
+                        if (activeHandle != CropDragHandle.NONE) latestOnCropDragEnd()
                         activeHandle = CropDragHandle.NONE
                     },
                 ) { change, dragAmount ->
                     if (activeHandle == CropDragHandle.NONE) return@detectDragGestures
                     change.consume()
-                    val (_, _, dims) = computeVideoRect()
+                    val c = latestCrop
+                    val (_, _, dims) = computeVideoRectLatest()
                     val dx = dragAmount.x / dims.first.coerceAtLeast(1f)
                     val dy = dragAmount.y / dims.second.coerceAtLeast(1f)
                     val minSize = 0.12f
 
-                    var x0 = crop.x
-                    var y0 = crop.y
-                    var x1 = crop.x + crop.w
-                    var y1 = crop.y + crop.h
+                    var x0 = c.x
+                    var y0 = c.y
+                    var x1 = c.x + c.w
+                    var y1 = c.y + c.h
 
                     when (activeHandle) {
                         CropDragHandle.MOVE -> {
-                            val nx = (crop.x + dx).coerceIn(0f, 1f - crop.w)
-                            val ny = (crop.y + dy).coerceIn(0f, 1f - crop.h)
-                            onCropChange(CropRect(nx, ny, crop.w, crop.h))
+                            val nx = (c.x + dx).coerceIn(0f, 1f - c.w)
+                            val ny = (c.y + dy).coerceIn(0f, 1f - c.h)
+                            latestOnCropChange(CropRect(nx, ny, c.w, c.h))
                             return@detectDragGestures
                         }
 
@@ -1338,24 +1367,26 @@ private fun InteractiveCropOverlay(
 
                     var nw = x1 - x0
                     var nh = y1 - y0
-                    if (aspectRatioLock != null && aspectRatioLock > 0f) {
+                    val lock = latestAspectRatioLock
+                    val va = latestVideoAspect
+                    if (lock != null && lock > 0f) {
                         // normH = normW * (videoAspect / aspectRatioLock)
-                        val targetH = (nw * (videoAspect / aspectRatioLock)).coerceIn(minSize, 1f)
+                        val targetH = (nw * (va / lock)).coerceIn(minSize, 1f)
                         if (activeHandle == CropDragHandle.TL || activeHandle == CropDragHandle.TR) {
                             y0 = (y1 - targetH).coerceAtLeast(0f)
                             nh = y1 - y0
-                            nw = (nh * (aspectRatioLock / videoAspect)).coerceIn(minSize, 1f)
+                            nw = (nh * (lock / va)).coerceIn(minSize, 1f)
                             if (activeHandle == CropDragHandle.TL) x0 = (x1 - nw).coerceAtLeast(0f)
                             else x1 = (x0 + nw).coerceAtMost(1f)
                         } else {
                             y1 = (y0 + targetH).coerceAtMost(1f)
                             nh = y1 - y0
-                            nw = (nh * (aspectRatioLock / videoAspect)).coerceIn(minSize, 1f)
+                            nw = (nh * (lock / va)).coerceIn(minSize, 1f)
                             if (activeHandle == CropDragHandle.BL) x0 = (x1 - nw).coerceAtLeast(0f)
                             else x1 = (x0 + nw).coerceAtMost(1f)
                         }
                     }
-                    onCropChange(CropRect(x0, y0, (x1 - x0).coerceAtLeast(minSize), (y1 - y0).coerceAtLeast(minSize)).normalized())
+                    latestOnCropChange(CropRect(x0, y0, (x1 - x0).coerceAtLeast(minSize), (y1 - y0).coerceAtLeast(minSize)).normalized())
                 }
             },
     ) {
@@ -1522,6 +1553,18 @@ private fun FilmstripTrimTimeline(
         val endFrac = (endUs.toFloat() / durUs.toFloat()).coerceIn(startFrac, 1f)
         val playFrac = (state.positionUs.toFloat() / durUs.toFloat()).coerceIn(0f, 1f)
 
+        val latestDurUs by rememberUpdatedState(durUs)
+        val latestStartFrac by rememberUpdatedState(startFrac)
+        val latestEndFrac by rememberUpdatedState(endFrac)
+        val latestStartUs by rememberUpdatedState(startUs)
+        val latestEndUs by rememberUpdatedState(endUs)
+        val latestPosUs by rememberUpdatedState(state.positionUs)
+        val latestTrackW by rememberUpdatedState(trackWidthPx)
+        val latestOnScrubTo by rememberUpdatedState(onScrubTo)
+        val latestOnScrubFinished by rememberUpdatedState(onScrubFinished)
+        val latestOnTrimChange by rememberUpdatedState(onTrimChange)
+        val latestOnTrimCommit by rememberUpdatedState(onTrimCommit)
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1530,17 +1573,17 @@ private fun FilmstripTrimTimeline(
                 .background(cs.background)
                 .border(1.dp, ext.hairline, RoundedCornerShape(8.dp))
                 .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
-                .pointerInput(durUs, startFrac, endFrac, trackWidthPx) {
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
-                        val frac = (offset.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onScrubFinished((frac * durUs).roundToLong())
+                        val frac = (offset.x / latestTrackW.toFloat()).coerceIn(0f, 1f)
+                        latestOnScrubFinished((frac * latestDurUs).roundToLong())
                     }
                 }
-                .pointerInput(durUs, startFrac, endFrac, trackWidthPx) {
+                .pointerInput(Unit) {
                     detectHorizontalDragGestures(
                         onDragStart = { start ->
-                            val inPx = startFrac * trackWidthPx
-                            val outPx = endFrac * trackWidthPx
+                            val inPx = latestStartFrac * latestTrackW
+                            val outPx = latestEndFrac * latestTrackW
                             val hitPx = 40f
                             dragTarget = when {
                                 abs(start.x - inPx) <= hitPx -> TimelineDragTarget.TRIM_IN
@@ -1553,31 +1596,34 @@ private fun FilmstripTrimTimeline(
                         },
                         onDragEnd = {
                             if (dragTarget != TimelineDragTarget.PLAYHEAD) {
-                                onTrimCommit()
-                            } else {
-                                onScrubFinished(state.positionUs)
+                                latestOnTrimCommit()
                             }
+                            latestOnScrubFinished(latestPosUs)
                         },
                         onDragCancel = {
-                            if (dragTarget != TimelineDragTarget.PLAYHEAD) onTrimCommit()
+                            if (dragTarget != TimelineDragTarget.PLAYHEAD) {
+                                latestOnTrimCommit()
+                            }
+                            latestOnScrubFinished(latestPosUs)
                         },
                     ) { change, _ ->
                         change.consume()
-                        val frac = (change.position.x / trackWidthPx.toFloat()).coerceIn(0f, 1f)
-                        val targetUs = (frac * durUs).roundToLong()
-                        val minGapUs = 200_000L.coerceAtMost(durUs / 4L)
+                        val dUs = latestDurUs
+                        val frac = (change.position.x / latestTrackW.toFloat()).coerceIn(0f, 1f)
+                        val targetUs = (frac * dUs).roundToLong()
+                        val minGapUs = 200_000L.coerceAtMost(dUs / 4L)
                         when (dragTarget) {
-                            TimelineDragTarget.PLAYHEAD -> onScrubTo(targetUs)
+                            TimelineDragTarget.PLAYHEAD -> latestOnScrubTo(targetUs)
                             TimelineDragTarget.TRIM_IN -> {
-                                val nextStart = targetUs.coerceIn(0L, (endUs - minGapUs).coerceAtLeast(0L))
-                                val storedEnd = if (endUs >= durUs - 20_000L) -1L else endUs
-                                onTrimChange(nextStart, storedEnd)
-                                onScrubTo(nextStart)
+                                val nextStart = targetUs.coerceIn(0L, (latestEndUs - minGapUs).coerceAtLeast(0L))
+                                val storedEnd = if (latestEndUs >= dUs - 20_000L) -1L else latestEndUs
+                                latestOnTrimChange(nextStart, storedEnd)
+                                latestOnScrubTo(nextStart)
                             }
 
                             TimelineDragTarget.TRIM_OUT -> {
-                                val nextEnd = targetUs.coerceIn((startUs + minGapUs).coerceAtMost(durUs), durUs)
-                                val storedEnd = if (nextEnd >= durUs - 20_000L) -1L else nextEnd
+                                val nextEnd = targetUs.coerceIn((latestStartUs + minGapUs).coerceAtMost(dUs), dUs)
+                                val storedEnd = if (nextEnd >= dUs - 20_000L) -1L else nextEnd
                                 onTrimChange(startUs, storedEnd)
                                 onScrubTo(nextEnd)
                             }
@@ -1700,6 +1746,18 @@ private fun AudioWaveformFadeBar(
     val foFrac = endFrac - (foMs * 1000f / durUs.toFloat())
     val gainLin = AudioWaveformExtractor.gainMultiplier(gainDb, muted)
 
+    val latestFadeDurUs by rememberUpdatedState(durUs)
+    val latestFadeStartUs by rememberUpdatedState(trimStartUs)
+    val latestFadeEndUs by rememberUpdatedState(trimEndUs)
+    val latestFiFrac by rememberUpdatedState(fiFrac)
+    val latestFoFrac by rememberUpdatedState(foFrac)
+    val latestFiMs by rememberUpdatedState(fiMs)
+    val latestFoMs by rememberUpdatedState(foMs)
+    val latestMaxFadeMs by rememberUpdatedState(maxFadeMs)
+    val latestBarW by rememberUpdatedState(barW)
+    val latestOnFadeChange by rememberUpdatedState(onFadeChange)
+    val latestOnFadeCommit by rememberUpdatedState(onFadeCommit)
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1708,11 +1766,11 @@ private fun AudioWaveformFadeBar(
             .background(Color(0xFF0E1117))
             .border(1.dp, ext.hairline, RoundedCornerShape(6.dp))
             .onSizeChanged { barW = it.width.coerceAtLeast(1) }
-            .pointerInput(durUs, startFrac, endFrac, fiFrac, foFrac, maxFadeMs, barW) {
+            .pointerInput(Unit) {
                 detectHorizontalDragGestures(
                     onDragStart = { start ->
-                        val fiPx = fiFrac * barW
-                        val foPx = foFrac * barW
+                        val fiPx = latestFiFrac * latestBarW
+                        val foPx = latestFoFrac * latestBarW
                         val hitR = 36f
                         dragHandle = when {
                             abs(start.x - fiPx) <= hitR && abs(start.x - fiPx) <= abs(start.x - foPx) -> FadeDragHandle.FADE_IN
@@ -1724,28 +1782,29 @@ private fun AudioWaveformFadeBar(
                         }
                     },
                     onDragEnd = {
-                        if (dragHandle != FadeDragHandle.NONE) onFadeCommit()
+                        if (dragHandle != FadeDragHandle.NONE) latestOnFadeCommit()
                         dragHandle = FadeDragHandle.NONE
                     },
                     onDragCancel = {
-                        if (dragHandle != FadeDragHandle.NONE) onFadeCommit()
+                        if (dragHandle != FadeDragHandle.NONE) latestOnFadeCommit()
                         dragHandle = FadeDragHandle.NONE
                     },
                 ) { change, _ ->
                     if (dragHandle == FadeDragHandle.NONE) return@detectHorizontalDragGestures
                     change.consume()
-                    val posMs = ((change.position.x / barW.toFloat()).coerceIn(0f, 1f) * (durUs / 1000f))
-                    val inMs = trimStartUs / 1000f
-                    val outMs = trimEndUs / 1000f
+                    val posMs = ((change.position.x / latestBarW.toFloat()).coerceIn(0f, 1f) * (latestFadeDurUs / 1000f))
+                    val inMs = latestFadeStartUs / 1000f
+                    val outMs = latestFadeEndUs / 1000f
+                    val maxF = latestMaxFadeMs
                     when (dragHandle) {
                         FadeDragHandle.FADE_IN -> {
-                            val nextFi = (((posMs - inMs).roundToInt() / 50) * 50).coerceIn(0, maxFadeMs)
-                            onFadeChange(nextFi, foMs)
+                            val nextFi = (((posMs - inMs).roundToInt() / 50) * 50).coerceIn(0, maxF)
+                            latestOnFadeChange(nextFi, latestFoMs)
                         }
 
                         FadeDragHandle.FADE_OUT -> {
-                            val nextFo = (((outMs - posMs).roundToInt() / 50) * 50).coerceIn(0, maxFadeMs)
-                            onFadeChange(fiMs, nextFo)
+                            val nextFo = (((outMs - posMs).roundToInt() / 50) * 50).coerceIn(0, maxF)
+                            latestOnFadeChange(latestFiMs, nextFo)
                         }
 
                         FadeDragHandle.NONE -> Unit
@@ -2529,6 +2588,12 @@ private fun CurvesPanel(
     var dragIdx by remember { mutableIntStateOf(-1) }
     val hist = state.scopeData.histLuma
     val histMax = state.scopeData.histMax.coerceAtLeast(1).toFloat()
+    val latestActiveCurve by rememberUpdatedState(activeCurve)
+    val latestCurveW by rememberUpdatedState(boxW)
+    val latestCurveH by rememberUpdatedState(boxH)
+    val latestApplyCurve by rememberUpdatedState<(Boolean, ToneCurve) -> Unit> { preview, curve ->
+        applyCurve(previewOnly = preview, curve)
+    }
 
     Box(
         modifier = Modifier
@@ -2541,40 +2606,46 @@ private fun CurvesPanel(
                 boxW = it.width.coerceAtLeast(1)
                 boxH = it.height.coerceAtLeast(1)
             }
-            .pointerInput(channel, activeCurve, boxW, boxH) {
+            .pointerInput(channel) {
                 detectTapGestures(
                     onDoubleTap = { pos ->
-                        val pts = activeCurve.points
+                        val pts = latestActiveCurve.points
+                        val bw = latestCurveW
+                        val bh = latestCurveH
                         val hitIdx = pts.indexOfFirst { p ->
-                            hypot(pos.x - p.x * boxW, pos.y - (1f - p.y) * boxH) <= 36f
+                            hypot(pos.x - p.x * bw, pos.y - (1f - p.y) * bh) <= 36f
                         }
                         if (hitIdx in 1 until pts.lastIndex) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            applyCurve(previewOnly = false, ToneCurve(pts.filterIndexed { i, _ -> i != hitIdx }))
+                            latestApplyCurve(false, ToneCurve(pts.filterIndexed { i, _ -> i != hitIdx }))
                         }
                     },
                     onTap = { pos ->
-                        val pts = activeCurve.points
+                        val pts = latestActiveCurve.points
                         if (pts.size >= 8) return@detectTapGestures
+                        val bw = latestCurveW
+                        val bh = latestCurveH
                         val hit = pts.any { p ->
-                            hypot(pos.x - p.x * boxW, pos.y - (1f - p.y) * boxH) <= 34f
+                            hypot(pos.x - p.x * bw, pos.y - (1f - p.y) * bh) <= 34f
                         }
                         if (!hit) {
-                            val nx = (pos.x / boxW).coerceIn(0.02f, 0.98f)
-                            val ny = (1f - pos.y / boxH).coerceIn(0f, 1f)
+                            val nx = (pos.x / bw).coerceIn(0.02f, 0.98f)
+                            val ny = (1f - pos.y / bh).coerceIn(0f, 1f)
                             if (pts.none { abs(it.x - nx) < 0.03f }) {
-                                applyCurve(previewOnly = false, ToneCurve(pts + CurvePoint(nx, ny)))
+                                latestApplyCurve(false, ToneCurve(pts + CurvePoint(nx, ny)))
                             }
                         }
                     },
                 )
             }
-            .pointerInput(channel, activeCurve, boxW, boxH) {
+            .pointerInput(channel) {
                 detectDragGestures(
                     onDragStart = { start ->
-                        val pts = activeCurve.points
+                        val pts = latestActiveCurve.points
+                        val bw = latestCurveW
+                        val bh = latestCurveH
                         dragIdx = pts.indexOfFirst { p ->
-                            hypot(start.x - p.x * boxW, start.y - (1f - p.y) * boxH) <= 42f
+                            hypot(start.x - p.x * bw, start.y - (1f - p.y) * bh) <= 42f
                         }
                         if (dragIdx >= 0) studioVm.beginSliderDrag()
                     },
@@ -2589,19 +2660,20 @@ private fun CurvesPanel(
                 ) { change, _ ->
                     if (dragIdx < 0) return@detectDragGestures
                     change.consume()
-                    val pts = activeCurve.points.toMutableList()
+                    val pts = latestActiveCurve.points.toMutableList()
+                    if (dragIdx >= pts.size) return@detectDragGestures
                     val cur = pts[dragIdx]
-                    val ny = (1f - change.position.y / boxH).coerceIn(0f, 1f)
+                    val ny = (1f - change.position.y / latestCurveH).coerceIn(0f, 1f)
                     val nx = when (dragIdx) {
                         0 -> cur.x
                         pts.lastIndex -> cur.x
-                        else -> (change.position.x / boxW).coerceIn(
+                        else -> (change.position.x / latestCurveW).coerceIn(
                             pts[dragIdx - 1].x + 0.03f,
                             pts[dragIdx + 1].x - 0.03f,
                         )
                     }
                     pts[dragIdx] = CurvePoint(nx, ny)
-                    applyCurve(previewOnly = true, ToneCurve(pts))
+                    latestApplyCurve(true, ToneCurve(pts))
                 }
             },
     ) {
@@ -2611,18 +2683,20 @@ private fun CurvesPanel(
             val w = size.width
             val h = size.height
 
-            // Subtle background luma histogram
-            val histPath = Path().apply {
-                moveTo(0f, h)
-                for (i in 0 until 256 step 2) {
-                    val x = (i / 255f) * w
-                    val y = h - (hist[i] / histMax).coerceIn(0f, 1f) * h * 0.85f
-                    lineTo(x, y)
+            // Subtle background luma histogram (skip when scope readback has no data yet)
+            if (state.scopeData.histMax > 0) {
+                val histPath = Path().apply {
+                    moveTo(0f, h)
+                    for (i in 0 until 256 step 2) {
+                        val x = (i / 255f) * w
+                        val y = h - (hist[i] / histMax).coerceIn(0f, 1f) * h * 0.85f
+                        lineTo(x, y)
+                    }
+                    lineTo(w, h)
+                    close()
                 }
-                lineTo(w, h)
-                close()
+                drawPath(histPath, color = Color(0x1CFFFFFF))
             }
-            drawPath(histPath, color = Color(0x1CFFFFFF))
 
             // 4x4 grid + identity diagonal
             for (i in 1..3) {

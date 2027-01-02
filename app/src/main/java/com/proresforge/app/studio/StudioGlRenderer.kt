@@ -142,10 +142,17 @@ class StudioGlRenderer(
         }
     }
 
-    fun detachSurface() {
-        if (released) return
+    fun detachSurface(onDetached: (() -> Unit)? = null) {
+        if (released) {
+            onDetached?.invoke()
+            return
+        }
         glHandler.post {
-            releaseGlSurfaceOnly()
+            try {
+                releaseGlSurfaceOnly()
+            } finally {
+                onDetached?.invoke()
+            }
         }
     }
 
@@ -272,19 +279,44 @@ class StudioGlRenderer(
             destroyAllGl()
             glThread.quitSafely()
         }
+        if (Thread.currentThread() !== glThread) {
+            runCatching { glThread.join(1000) }
+        }
     }
 
     // ------------------------------------------------------------------ EGL / GL 初始化
+
+    private fun resetEglDisplayOnFailure() {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                eglSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(eglDisplay, eglContext)
+                eglContext = EGL14.EGL_NO_CONTEXT
+            }
+            EGL14.eglTerminate(eglDisplay)
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+        }
+        eglConfig = null
+    }
 
     private fun initEglAndGl(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
         viewportW = width.coerceAtLeast(1)
         viewportH = height.coerceAtLeast(1)
 
         if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            val disp = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (disp == EGL14.EGL_NO_DISPLAY) {
+                AppLog.e(TAG, "eglGetDisplay failed")
+                return
+            }
+            eglDisplay = disp
             val version = IntArray(2)
             if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
                 AppLog.e(TAG, "eglInitialize failed")
+                eglDisplay = EGL14.EGL_NO_DISPLAY
                 return
             }
             val cfgAttribs = intArrayOf(
@@ -301,6 +333,7 @@ class StudioGlRenderer(
                 numCfg[0] <= 0
             ) {
                 AppLog.e(TAG, "eglChooseConfig ES3 failed")
+                resetEglDisplayOnFailure()
                 return
             }
             eglConfig = configs[0]
@@ -308,6 +341,7 @@ class StudioGlRenderer(
             eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
             if (eglContext == EGL14.EGL_NO_CONTEXT) {
                 AppLog.e(TAG, "eglCreateContext ES3 failed")
+                resetEglDisplayOnFailure()
                 return
             }
         }

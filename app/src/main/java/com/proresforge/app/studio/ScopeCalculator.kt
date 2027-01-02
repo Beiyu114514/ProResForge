@@ -240,15 +240,71 @@ object ScopeCalculator {
     )
 
     /**
-     * 解析磁盘 `.cube` 3D LUT 并打包为 GLES 3.0 `GL_RGBA16F` direct ByteBuffer（R 最快序）。
-     * 非 `.cube` / 1D LUT / 格式非法返回 null。
+     * 解析磁盘 `.cube` 或 `.3dl` 3D LUT 并打包为 GLES 3.0 `GL_RGBA16F` direct ByteBuffer（R 最快序）。
+     * 尺寸上限与 [com.proresforge.app.data.LutManager] 对齐（2..256）。
      */
     fun parseCubeLutForGl(path: String): GlCubeLutData? {
-        if (!path.lowercase().endsWith(".cube")) return null
+        val lower = path.lowercase()
         val file = File(path)
         if (!file.isFile || file.length() <= 0L || file.length() > 16L * 1024L * 1024L) return null
         val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
-        return parseCubeLutTextForGl(text)
+        return when {
+            lower.endsWith(".cube") -> parseCubeLutTextForGl(text)
+            lower.endsWith(".3dl") -> parse3dlLutTextForGl(text)
+            else -> null
+        }
+    }
+
+    internal fun parse3dlLutTextForGl(text: String): GlCubeLutData? {
+        val lines = text.lineSequence()
+            .map { it.trimStart('\uFEFF').trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .toList()
+        if (lines.size < 2) return null
+        val ws = Regex("\\s+")
+        val shaper = lines[0].split(ws).mapNotNull { it.toIntOrNull() }
+        if (shaper.size < 2) return null
+        val n = shaper.size
+        if (n !in 2..256) return null
+        val expected = n * n * n
+        val rows = ArrayList<FloatArray>(expected)
+        var maxVal = 1f
+        for (i in 1 until lines.size) {
+            val parts = lines[i].split(ws)
+            if (parts.size != 3) return null
+            val r = parts[0].toFloatOrNull() ?: return null
+            val g = parts[1].toFloatOrNull() ?: return null
+            val b = parts[2].toFloatOrNull() ?: return null
+            if (!r.isFinite() || !g.isFinite() || !b.isFinite()) return null
+            if (r > maxVal) maxVal = r
+            if (g > maxVal) maxVal = g
+            if (b > maxVal) maxVal = b
+            rows.add(floatArrayOf(r, g, b))
+            if (rows.size > expected) return null
+        }
+        if (rows.size != expected) return null
+        val norm = when {
+            maxVal <= 1.001f -> 1f
+            maxVal <= 1023f -> 1023f
+            maxVal <= 4095f -> 4095f
+            else -> maxVal
+        }
+        val oneF16 = f32ToF16(1f)
+        val buf = ByteBuffer.allocateDirect(expected * 8).order(ByteOrder.LITTLE_ENDIAN)
+        // .3dl is B-fastest; convert to R-fastest for GL 3D texture upload
+        for (bi in 0 until n) {
+            for (gi in 0 until n) {
+                for (ri in 0 until n) {
+                    val v = rows[(ri * n + gi) * n + bi]
+                    buf.putShort(f32ToF16((v[0] / norm).coerceIn(0f, 1f)))
+                    buf.putShort(f32ToF16((v[1] / norm).coerceIn(0f, 1f)))
+                    buf.putShort(f32ToF16((v[2] / norm).coerceIn(0f, 1f)))
+                    buf.putShort(oneF16)
+                }
+            }
+        }
+        buf.flip()
+        return GlCubeLutData(n, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f), buf)
     }
 
     internal fun parseCubeLutTextForGl(text: String): GlCubeLutData? {
@@ -271,9 +327,10 @@ object ScopeCalculator {
                 "LUT_3D_SIZE" -> {
                     if (size != 0 || parts.size != 2) return null
                     val n = parts[1].toIntOrNull() ?: return null
-                    if (n !in 2..128) return null
+                    if (n !in 2..256) return null
                     size = n
                     expected = n * n * n
+                    if (expected > 256 * 256 * 256) return null
                     buf = ByteBuffer.allocateDirect(expected * 8).order(ByteOrder.LITTLE_ENDIAN)
                 }
 

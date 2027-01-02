@@ -39,26 +39,34 @@ class NativeRawPlayer(
         var ptsUs = 0L
     }
 
+    /** Per-open isolated session state so a slow exiting worker never touches a newer session. */
+    private class SessionState(
+        val gen: Long,
+        val handle: Long,
+        val facts: MediaFacts,
+        val slotCapacity: Int,
+    ) {
+        val closed = AtomicBoolean(false)
+        val slots = Array(3) { FrameSlot(slotCapacity) }
+        val freeQueue = ArrayBlockingQueue<FrameSlot>(3).apply {
+            slots.forEach { offer(it) }
+        }
+        var worker: Thread? = null
+    }
+
     private val released = AtomicBoolean(false)
     private val playing = AtomicBoolean(false)
     private val playGen = AtomicLong(0L)
+    private val sessionGen = AtomicLong(0L)
 
-    @Volatile private var sessionHandle = 0L
-    @Volatile private var currentFacts: MediaFacts? = null
+    @Volatile private var activeSession: SessionState? = null
     @Volatile private var trimStartUs = 0L
     @Volatile private var trimEndUs = -1L
     @Volatile private var speedFactor = 1f
     @Volatile private var currentPosUs = 0L
+    @Volatile private var fallbackFps = 25.0
 
     private val sessionLock = Any()
-    private var workerThread: Thread? = null
-
-    // 3-frame prefetch ring (1440x1440 * 8 bytes covers any aspect ratio including portrait/1:1)
-    private val slotCapacity = HIRES_MAX_W * HIRES_MAX_W * 8
-    private val slots = Array(3) { FrameSlot(slotCapacity) }
-    private val freeQueue = ArrayBlockingQueue<FrameSlot>(3).apply {
-        slots.forEach { offer(it) }
-    }
 
     @Volatile private var pendingScrubUs = -1L
     @Volatile private var pendingHiResUpgrade = false
@@ -73,6 +81,7 @@ class NativeRawPlayer(
         lensShading: Boolean,
     ): Boolean {
         release()
+        val gen = sessionGen.incrementAndGet()
         released.set(false)
         val fdPair = FFmpeg.writeFd(uri, resolver) ?: return false
         val handle = try {
@@ -92,14 +101,21 @@ class NativeRawPlayer(
             0L
         }
         if (handle == 0L) return false
+        if (sessionGen.get() != gen || released.get()) {
+            runCatching { FFmpeg.nativeCloseStudioSession(handle) }
+            return false
+        }
 
-        sessionHandle = handle
-        currentFacts = facts
+        // Lazy-allocate direct buffers only when a session actually opens; sized to source aspect.
+        val maxDim = maxOf(facts.width, facts.height).coerceIn(2, HIRES_MAX_W)
+        val slotCapacity = maxDim * maxDim * 8
+        val session = SessionState(gen = gen, handle = handle, facts = facts, slotCapacity = slotCapacity)
+        activeSession = session
         currentPosUs = trimStartUs
-        freeQueue.clear()
-        slots.forEach { freeQueue.offer(it) }
 
-        workerThread = Thread(::runLoop, "StudioNativeRaw").apply { start() }
+        val t = Thread({ runLoop(session) }, "StudioNativeRaw-$gen")
+        session.worker = t
+        t.start()
         seekToUs(trimStartUs, upgradeHiRes = true)
         return true
     }
@@ -113,8 +129,13 @@ class NativeRawPlayer(
         speedFactor = factor.coerceIn(0.25f, 4f)
     }
 
+    fun setFallbackFps(fps: Double) {
+        fallbackFps = fps.coerceIn(1.0, 120.0)
+    }
+
     fun play() {
-        if (released.get() || sessionHandle == 0L) return
+        val s = activeSession ?: return
+        if (released.get() || s.closed.get() || s.handle == 0L) return
         if (playing.compareAndSet(false, true)) {
             pendingHiResUpgrade = false
             playGen.incrementAndGet()
@@ -135,8 +156,9 @@ class NativeRawPlayer(
     }
 
     fun seekToUs(us: Long, upgradeHiRes: Boolean = true) {
-        if (released.get() || sessionHandle == 0L) return
-        val clamped = clampToDuration(us)
+        val s = activeSession ?: return
+        if (released.get() || s.closed.get() || s.handle == 0L) return
+        val clamped = clampToDuration(us, s.facts)
         currentPosUs = clamped
         pendingScrubUs = clamped
         pendingHiResUpgrade = upgradeHiRes && !playing.get()
@@ -148,92 +170,107 @@ class NativeRawPlayer(
         released.set(true)
         playing.set(false)
         playGen.incrementAndGet()
+        sessionGen.incrementAndGet()
+        val prev = activeSession
+        activeSession = null
+        prev?.closed?.set(true)
         synchronized(sessionLock) { (sessionLock as Object).notifyAll() }
-        workerThread?.let { runCatching { it.join(1000) } }
-        workerThread = null
-        val h = sessionHandle
-        sessionHandle = 0L
-        if (h != 0L) {
-            runCatching { FFmpeg.nativeCloseStudioSession(h) }
+        prev?.worker?.let { worker ->
+            if (worker !== Thread.currentThread()) {
+                runCatching { worker.join(1000) }
+            }
         }
+        // Native handle is closed by the worker thread in its finally block once it exits,
+        // preventing use-after-free if nativeReadStudioFrame runs longer than the join timeout.
     }
 
     // ------------------------------------------------------------------ 后台解码 + 3 帧预读环
 
-    private fun runLoop() {
+    private fun runLoop(session: SessionState) {
         val meta = IntArray(4)
         var lastFrameWallNs = 0L
 
-        while (!released.get()) {
-            val h = sessionHandle
-            if (h == 0L) break
-
-            // 1. 优先响应实时拖动（fastPreview=true 极速跟手）
-            val scrub = pendingScrubUs
-            if (scrub >= 0L) {
-                pendingScrubUs = -1L
-                decodeAndPresent(h, scrub, maxW = PLAY_MAX_W, fastPreview = true, meta = meta)
-                continue
-            }
-
-            // 2. 暂停且拖动稳定 180ms 后自动升级高分辨率帧
-            if (!playing.get()) {
-                if (pendingHiResUpgrade &&
-                    SystemClock.elapsedRealtime() - lastScrubAtMs >= HIRES_DEBOUNCE_MS
-                ) {
-                    pendingHiResUpgrade = false
-                    decodeAndPresent(h, currentPosUs, maxW = HIRES_MAX_W, fastPreview = false, meta = meta)
+        try {
+            while (!released.get() && !session.closed.get() && sessionGen.get() == session.gen) {
+                // 1. 优先响应实时拖动（fastPreview=true 极速跟手）
+                val scrub = pendingScrubUs
+                if (scrub >= 0L) {
+                    pendingScrubUs = -1L
+                    decodeAndPresent(session, scrub, maxW = PLAY_MAX_W, fastPreview = true, meta = meta)
                     continue
                 }
-                synchronized(sessionLock) {
-                    if (!released.get() && !playing.get() && pendingScrubUs < 0L) {
-                        runCatching { (sessionLock as Object).wait(60) }
+
+                // 2. 暂停且拖动稳定 180ms 后自动升级高分辨率帧
+                if (!playing.get()) {
+                    if (pendingHiResUpgrade &&
+                        SystemClock.elapsedRealtime() - lastScrubAtMs >= HIRES_DEBOUNCE_MS
+                    ) {
+                        pendingHiResUpgrade = false
+                        decodeAndPresent(session, currentPosUs, maxW = HIRES_MAX_W, fastPreview = false, meta = meta)
+                        continue
                     }
+                    synchronized(sessionLock) {
+                        if (!released.get() && !session.closed.get() &&
+                            sessionGen.get() == session.gen &&
+                            !playing.get() && pendingScrubUs < 0L
+                        ) {
+                            runCatching { (sessionLock as Object).wait(60) }
+                        }
+                    }
+                    continue
                 }
-                continue
-            }
 
-            // 3. 连续播放：按帧步长推进并按 speedFactor 节拍呈现
-            val fps = effectiveFps()
-            val frameStepUs = (1_000_000.0 / fps).roundToLong().coerceAtLeast(8_000L)
-            val endLimit = effectiveEndUs()
-            var nextUs = currentPosUs + frameStepUs
-            if (nextUs >= endLimit) {
-                nextUs = trimStartUs
-            }
+                // 3. 连续播放：按帧步长推进并按 speedFactor 节拍呈现
+                val fps = effectiveFps(session.facts)
+                val frameStepUs = (1_000_000.0 / fps).roundToLong().coerceAtLeast(8_000L)
+                val endLimit = effectiveEndUs(session.facts)
+                var nextUs = currentPosUs + frameStepUs
+                if (nextUs >= endLimit) {
+                    nextUs = trimStartUs
+                }
 
-            val t0 = SystemClock.elapsedRealtimeNanos()
-            val ok = decodeAndPresent(h, nextUs, maxW = PLAY_MAX_W, fastPreview = true, meta = meta)
-            if (!ok) {
-                pause()
-                continue
-            }
-            currentPosUs = nextUs
+                val t0 = SystemClock.elapsedRealtimeNanos()
+                val ok = decodeAndPresent(session, nextUs, maxW = PLAY_MAX_W, fastPreview = true, meta = meta)
+                if (!ok) {
+                    if (sessionGen.get() == session.gen && !session.closed.get()) pause()
+                    continue
+                }
+                if (sessionGen.get() != session.gen || session.closed.get()) break
+                currentPosUs = nextUs
 
-            val targetIntervalNs = ((frameStepUs * 1000L) / speedFactor.toDouble()).roundToLong()
-            val elapsedNs = SystemClock.elapsedRealtimeNanos() - if (lastFrameWallNs == 0L) t0 else lastFrameWallNs
-            val sleepMs = (targetIntervalNs - elapsedNs) / 1_000_000L
-            if (sleepMs in 1..250) {
-                runCatching { Thread.sleep(sleepMs) }
+                val targetIntervalNs = ((frameStepUs * 1000L) / speedFactor.toDouble()).roundToLong()
+                val elapsedNs = SystemClock.elapsedRealtimeNanos() - if (lastFrameWallNs == 0L) t0 else lastFrameWallNs
+                val sleepMs = (targetIntervalNs - elapsedNs) / 1_000_000L
+                if (sleepMs in 1..250) {
+                    runCatching { Thread.sleep(sleepMs) }
+                }
+                lastFrameWallNs = SystemClock.elapsedRealtimeNanos()
             }
-            lastFrameWallNs = SystemClock.elapsedRealtimeNanos()
+        } finally {
+            session.closed.set(true)
+            runCatching { FFmpeg.nativeCloseStudioSession(session.handle) }
         }
     }
 
     private fun decodeAndPresent(
-        handle: Long,
+        session: SessionState,
         atUs: Long,
         maxW: Int,
         fastPreview: Boolean,
         meta: IntArray,
     ): Boolean {
+        if (session.closed.get() || sessionGen.get() != session.gen) return false
         val waitMs = if (playing.get()) 40L else 200L
-        val slot = freeQueue.poll(waitMs, TimeUnit.MILLISECONDS) ?: return playing.get()
-        val nativeArg = toNativePositionArg(atUs)
+        val slot = session.freeQueue.poll(waitMs, TimeUnit.MILLISECONDS) ?: return playing.get()
+        if (session.closed.get() || sessionGen.get() != session.gen) {
+            session.freeQueue.offer(slot)
+            return false
+        }
+        val nativeArg = toNativePositionArg(atUs, session.facts)
         slot.buf.clear()
         val rc = try {
             FFmpeg.nativeReadStudioFrame(
-                session = handle,
+                session = session.handle,
                 atUs = nativeArg,
                 maxW = maxW,
                 fastPreview = fastPreview,
@@ -244,8 +281,10 @@ class NativeRawPlayer(
             AppLog.w(TAG, "nativeReadStudioFrame threw: ${t.message}")
             -1
         }
-        if (rc != 0 || meta[0] <= 0 || meta[1] <= 0) {
-            freeQueue.offer(slot)
+        if (session.closed.get() || sessionGen.get() != session.gen ||
+            rc != 0 || meta[0] <= 0 || meta[1] <= 0
+        ) {
+            session.freeQueue.offer(slot)
             return false
         }
         slot.width = meta[0]
@@ -258,30 +297,29 @@ class NativeRawPlayer(
             width = slot.width,
             height = slot.height,
             isRawLinear = slot.isRawLinear,
-            onUploaded = { freeQueue.offer(slot) },
+            onUploaded = { session.freeQueue.offer(slot) },
         )
-        onPositionUs(atUs)
+        if (!session.closed.get() && sessionGen.get() == session.gen) {
+            onPositionUs(atUs)
+        }
         return true
     }
 
-    private fun effectiveFps(): Double {
-        val f = currentFacts ?: return 25.0
-        return if (f.fpsNum > 0 && f.fpsDen > 0) {
+    private fun effectiveFps(f: MediaFacts): Double =
+        if (f.fpsNum > 0 && f.fpsDen > 0) {
             (f.fpsNum.toDouble() / f.fpsDen.toDouble()).coerceIn(1.0, 120.0)
         } else {
-            25.0
+            fallbackFps
         }
-    }
 
-    private fun effectiveDurationUs(): Long {
-        val f = currentFacts ?: return 0L
+    private fun effectiveDurationUs(f: MediaFacts): Long {
         if (f.durationUs > 0L) return f.durationUs
-        if (f.frames > 0L) return ((f.frames.toDouble() / effectiveFps()) * 1_000_000.0).roundToLong()
+        if (f.frames > 0L) return ((f.frames.toDouble() / effectiveFps(f)) * 1_000_000.0).roundToLong()
         return 0L
     }
 
-    private fun effectiveEndUs(): Long {
-        val total = effectiveDurationUs()
+    private fun effectiveEndUs(f: MediaFacts): Long {
+        val total = effectiveDurationUs(f)
         val end = trimEndUs
         return when {
             end > trimStartUs && total > 0L -> end.coerceAtMost(total)
@@ -291,16 +329,15 @@ class NativeRawPlayer(
         }
     }
 
-    private fun clampToDuration(us: Long): Long {
-        val total = effectiveDurationUs()
+    private fun clampToDuration(us: Long, f: MediaFacts): Long {
+        val total = effectiveDurationUs(f)
         return if (total > 0L) us.coerceIn(0L, total) else us.coerceAtLeast(0L)
     }
 
     /** DNG ZIP 传 0 基帧号（与 nativePreview §10.5 一致）；.mcraw 与普通视频传微秒。 */
-    private fun toNativePositionArg(atUs: Long): Long {
-        val f = currentFacts ?: return atUs
+    private fun toNativePositionArg(atUs: Long, f: MediaFacts): Long {
         if (f.isDngZip && !f.isMcraw) {
-            val idx = ((atUs.toDouble() / 1_000_000.0) * effectiveFps()).roundToLong()
+            val idx = ((atUs.toDouble() / 1_000_000.0) * effectiveFps(f)).roundToLong()
             val maxIdx = (f.frames - 1L).coerceAtLeast(0L)
             return idx.coerceIn(0L, maxIdx)
         }
