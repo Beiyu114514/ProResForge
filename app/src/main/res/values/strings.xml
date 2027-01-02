@@ -310,6 +310,8 @@
     <string name="studio_tab_raw">RAW</string>
     <string name="studio_tab_tone">光影</string>
     <string name="studio_tab_color">色彩</string>
+    <string name="studio_tab_wheels">色轮</string>
+    <string name="studio_tab_curves">曲线</string>
     <string name="studio_tab_lut">LUT</string>
     <string name="studio_tab_trim">剪辑</string>
     <string name="studio_tab_crop">构图</string>
@@ -375,5 +377,21 @@
     <string name="studio_step_prev">上一帧</string>
     <string name="studio_step_next">下一帧</string>
     <string name="studio_confirm">确定</string>
+    <string name="studio_wheel_lift">阴影 Lift</string>
+    <string name="studio_wheel_gamma">中间调 Gamma</string>
+    <string name="studio_wheel_gain">高光 Gain</string>
+    <string name="studio_wheel_master_y">亮度主偏移</string>
+    <string name="studio_wheel_reset">归零色轮</string>
+    <string name="studio_wheels_reset_all">重置全部色轮</string>
+    <string name="studio_curve_master">主 Luma</string>
+    <string name="studio_curve_red">红 R</string>
+    <string name="studio_curve_green">绿 G</string>
+    <string name="studio_curve_blue">蓝 B</string>
+    <string name="studio_curve_hint">点空白加点（最多 8 个），拖动调色，双击中间点删除</string>
+    <string name="studio_curve_preset_linear">线性</string>
+    <string name="studio_curve_preset_film_s">胶片 S</string>
+    <string name="studio_curve_preset_fade">暗部抬升</string>
+    <string name="studio_curve_preset_soft_hi">柔和高光</string>
+    <string name="studio_curves_reset_all">重置全部曲线</string>
 
 </resources>

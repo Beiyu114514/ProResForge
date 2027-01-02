@@ -299,6 +299,8 @@
     <string name="studio_tab_raw">RAW</string>
     <string name="studio_tab_tone">Tone</string>
     <string name="studio_tab_color">Color</string>
+    <string name="studio_tab_wheels">Wheels</string>
+    <string name="studio_tab_curves">Curves</string>
     <string name="studio_tab_lut">LUT</string>
     <string name="studio_tab_trim">Trim</string>
     <string name="studio_tab_crop">Framing</string>
@@ -364,5 +366,21 @@
     <string name="studio_step_prev">Previous frame</string>
     <string name="studio_step_next">Next frame</string>
     <string name="studio_confirm">Save</string>
+    <string name="studio_wheel_lift">Lift</string>
+    <string name="studio_wheel_gamma">Gamma</string>
+    <string name="studio_wheel_gain">Gain</string>
+    <string name="studio_wheel_master_y">Master Y</string>
+    <string name="studio_wheel_reset">Reset wheel</string>
+    <string name="studio_wheels_reset_all">Reset all wheels</string>
+    <string name="studio_curve_master">Luma</string>
+    <string name="studio_curve_red">R</string>
+    <string name="studio_curve_green">G</string>
+    <string name="studio_curve_blue">B</string>
+    <string name="studio_curve_hint">Tap to add (max 8), drag to shape, double-tap interior point to delete</string>
+    <string name="studio_curve_preset_linear">Linear</string>
+    <string name="studio_curve_preset_fade">Fade Lift</string>
+    <string name="studio_curve_preset_film_s">Film S</string>
+    <string name="studio_curve_preset_soft_hi">Soft High</string>
+    <string name="studio_curves_reset_all">Reset all curves</string>
 
 </resources>

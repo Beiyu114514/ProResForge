@@ -78,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
@@ -100,11 +101,15 @@ import com.proresforge.app.R
 import com.proresforge.app.data.AspectPreset
 import com.proresforge.app.data.CropRect
 import com.proresforge.app.data.CubeExportSpace
+import com.proresforge.app.data.CurvePoint
 import com.proresforge.app.data.DngColorMode
 import com.proresforge.app.data.DngMap
 import com.proresforge.app.data.DngQuality
 import com.proresforge.app.data.GradePreset
 import com.proresforge.app.data.SpeedMode
+import com.proresforge.app.data.ToneCurve
+import com.proresforge.app.data.ToneCurves
+import com.proresforge.app.data.WheelValue
 import com.proresforge.app.studio.ScopeCalculator
 import com.proresforge.app.studio.ScopeData
 import com.proresforge.app.studio.ScopeMode
@@ -112,6 +117,7 @@ import com.proresforge.app.ui.theme.DarkroomTheme
 import com.proresforge.app.ui.theme.MonoSpecStyle
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -296,6 +302,16 @@ fun StudioScreen(
                         )
 
                         StudioToolTab.COLOR -> ColorPanel(
+                            state = state,
+                            studioVm = studioVm,
+                        )
+
+                        StudioToolTab.WHEELS -> WheelsPanel(
+                            state = state,
+                            studioVm = studioVm,
+                        )
+
+                        StudioToolTab.CURVES -> CurvesPanel(
                             state = state,
                             studioVm = studioVm,
                         )
@@ -1471,6 +1487,8 @@ private fun StudioToolTabStrip(
             if (isRawSource) add(StudioToolTab.RAW)
             add(StudioToolTab.TONE)
             add(StudioToolTab.COLOR)
+            add(StudioToolTab.WHEELS)
+            add(StudioToolTab.CURVES)
             add(StudioToolTab.LUT)
             add(StudioToolTab.TRIM)
             add(StudioToolTab.CROP)
@@ -1491,6 +1509,8 @@ private fun StudioToolTabStrip(
                 StudioToolTab.RAW -> R.string.studio_tab_raw
                 StudioToolTab.TONE -> R.string.studio_tab_tone
                 StudioToolTab.COLOR -> R.string.studio_tab_color
+                StudioToolTab.WHEELS -> R.string.studio_tab_wheels
+                StudioToolTab.CURVES -> R.string.studio_tab_curves
                 StudioToolTab.LUT -> R.string.studio_tab_lut
                 StudioToolTab.TRIM -> R.string.studio_tab_trim
                 StudioToolTab.CROP -> R.string.studio_tab_crop
@@ -1770,6 +1790,462 @@ private fun ColorPanel(
         onDragFinish = studioVm::commitSliderDrag,
         onReset = { studioVm.commitGrade { it.copy(vibrance = 0f) } },
     )
+}
+
+// =========================================================================
+// ColorGrade v2: Single Large Precision Color Wheel (Lift / Gamma / Gain)
+// =========================================================================
+private enum class ActiveWheel { LIFT, GAMMA, GAIN }
+
+@Composable
+private fun WheelsPanel(
+    state: StudioUiState,
+    studioVm: StudioViewModel,
+) {
+    val g = state.recipe.grade
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    var active by rememberSaveable { mutableStateOf(ActiveWheel.GAMMA) }
+    val haptic = LocalHapticFeedback.current
+
+    val wheel = when (active) {
+        ActiveWheel.LIFT -> g.lift
+        ActiveWheel.GAMMA -> g.gamma
+        ActiveWheel.GAIN -> g.gain
+    }
+
+    fun updateWheel(previewOnly: Boolean, next: WheelValue) {
+        val transform: (com.proresforge.app.data.ColorGrade) -> com.proresforge.app.data.ColorGrade = { cg ->
+            when (active) {
+                ActiveWheel.LIFT -> cg.copy(lift = next)
+                ActiveWheel.GAMMA -> cg.copy(gamma = next)
+                ActiveWheel.GAIN -> cg.copy(gain = next)
+            }
+        }
+        if (previewOnly) studioVm.previewGrade(transform) else studioVm.commitGrade(transform)
+    }
+
+    // Segmented wheel switcher with modified dots
+    val wheelEntries = listOf(
+        Triple(ActiveWheel.LIFT, R.string.studio_wheel_lift, !g.lift.isIdentity),
+        Triple(ActiveWheel.GAMMA, R.string.studio_wheel_gamma, !g.gamma.isIdentity),
+        Triple(ActiveWheel.GAIN, R.string.studio_wheel_gain, !g.gain.isIdentity),
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(cs.background)
+            .border(1.dp, ext.hairline, RoundedCornerShape(10.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        wheelEntries.forEach { (id, labelRes, modified) ->
+            val selected = id == active
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (selected) cs.surfaceContainerHighest else Color.Transparent)
+                    .clickable { active = id }
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(labelRes),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selected) cs.onSurface else cs.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                if (modified) {
+                    Spacer(Modifier.width(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(cs.primary),
+                    )
+                }
+            }
+        }
+    }
+
+    // Single large chromaticity disc (196dp) + live RGB readout
+    val (puckDx, puckDy) = WheelValue.toWheelOffset(wheel)
+    var wheelSizePx by remember { mutableIntStateOf(1) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(196.dp)
+                .onSizeChanged { wheelSizePx = min(it.width, it.height).coerceAtLeast(1) }
+                .pointerInput(active, wheel.y, wheelSizePx) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            updateWheel(previewOnly = false, WheelValue(0f, 0f, 0f, wheel.y))
+                        },
+                    )
+                }
+                .pointerInput(active, wheel.y, wheelSizePx) {
+                    detectDragGestures(
+                        onDragStart = { studioVm.beginSliderDrag() },
+                        onDragEnd = { studioVm.commitSliderDrag() },
+                        onDragCancel = { studioVm.commitSliderDrag() },
+                    ) { change, _ ->
+                        change.consume()
+                        val r = wheelSizePx * 0.5f
+                        val dx = (change.position.x - r) / r
+                        val dy = (change.position.y - r) / r
+                        val next = WheelValue.fromWheelOffset(dx, dy, wheel.y)
+                        updateWheel(previewOnly = true, next)
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val accent = cs.primary
+            Canvas(Modifier.fillMaxSize()) {
+                val radius = min(size.width, size.height) * 0.48f
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                // Sweep gradient aligned to Rec.709 Cb/Cr orientation (Cb right -> Blue, -Cr top -> Red)
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            Color(0xFF4F8DFF), // 0° (+Cb, Blue)
+                            Color(0xFF39D0B8), // 60° (Cyan/Green)
+                            Color(0xFF43D166), // 120° (Green)
+                            Color(0xFFF3D849), // 180° (-Cb, Yellow)
+                            Color(0xFFFF5C5C), // 240° (+Cr, Red)
+                            Color(0xFFD95BFF), // 300° (Magenta)
+                            Color(0xFF4F8DFF), // 360°
+                        ),
+                        center = center,
+                    ),
+                    radius = radius,
+                    center = center,
+                )
+                // Soft neutral center fade so fine shifts near white stay legible
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFFECEFF4), Color(0x55ECEFF4), Color.Transparent),
+                        center = center,
+                        radius = radius,
+                    ),
+                    radius = radius,
+                    center = center,
+                )
+                // Outer ring & subtle crosshairs
+                drawCircle(Color(0x55FFFFFF), radius = radius, center = center, style = Stroke(width = 1.4f))
+                drawCircle(Color(0x28000000), radius = radius * 0.5f, center = center, style = Stroke(width = 1f))
+                drawLine(Color(0x38000000), Offset(center.x - radius, center.y), Offset(center.x + radius, center.y), 1f)
+                drawLine(Color(0x38000000), Offset(center.x, center.y - radius), Offset(center.x, center.y + radius), 1f)
+
+                // Draggable puck
+                val px = center.x + puckDx * radius
+                val py = center.y + puckDy * radius
+                drawCircle(Color(0xD80A0B0E), radius = 10.dp.toPx(), center = Offset(px, py))
+                drawCircle(
+                    color = if (wheel.isIdentity) Color.White else accent,
+                    radius = 10.dp.toPx(),
+                    center = Offset(px, py),
+                    style = Stroke(width = 2.4.dp.toPx()),
+                )
+                drawCircle(Color.White, radius = 2.2.dp.toPx(), center = Offset(px, py))
+            }
+        }
+
+        // Compact numeric readout & reset row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = String.format(Locale.US, "R%+.2f  G%+.2f  B%+.2f", wheel.r, wheel.g, wheel.b),
+                style = MonoSpecStyle,
+                color = cs.onSurfaceVariant,
+            )
+            if (!wheel.isIdentity) {
+                TextButton(
+                    onClick = { updateWheel(previewOnly = false, WheelValue()) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(stringResource(R.string.studio_wheel_reset), color = cs.primary, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+
+        StudioGradeSlider(
+            label = stringResource(R.string.studio_wheel_master_y),
+            value = wheel.y,
+            defaultValue = 0f,
+            valueRange = -1f..1f,
+            valueText = String.format(Locale.US, "%+.2f", wheel.y),
+            onDragStart = studioVm::beginSliderDrag,
+            onValueChange = { y -> updateWheel(previewOnly = true, wheel.copy(y = y)) },
+            onDragFinish = studioVm::commitSliderDrag,
+            onReset = { updateWheel(previewOnly = false, wheel.copy(y = 0f)) },
+        )
+
+        if (g.hasWheels) {
+            TextButton(
+                onClick = {
+                    studioVm.commitGrade {
+                        it.copy(lift = WheelValue(), gamma = WheelValue(), gain = WheelValue())
+                    }
+                },
+            ) {
+                Text(stringResource(R.string.studio_wheels_reset_all), color = cs.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// ColorGrade v2: Interactive RGB / Luma Monotone Cubic Hermite Curve Editor
+// =========================================================================
+private enum class ActiveCurveChannel(val color: Color) {
+    MASTER(Color(0xFFF2F4F8)),
+    RED(Color(0xFFF87171)),
+    GREEN(Color(0xFF34D399)),
+    BLUE(Color(0xFF60A5FA)),
+}
+
+@Composable
+private fun CurvesPanel(
+    state: StudioUiState,
+    studioVm: StudioViewModel,
+) {
+    val curves = state.recipe.grade.curves
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    val haptic = LocalHapticFeedback.current
+    var channel by rememberSaveable { mutableStateOf(ActiveCurveChannel.MASTER) }
+
+    val activeCurve = when (channel) {
+        ActiveCurveChannel.MASTER -> curves.master
+        ActiveCurveChannel.RED -> curves.red
+        ActiveCurveChannel.GREEN -> curves.green
+        ActiveCurveChannel.BLUE -> curves.blue
+    }
+
+    fun applyCurve(previewOnly: Boolean, next: ToneCurve) {
+        val transform: (com.proresforge.app.data.ColorGrade) -> com.proresforge.app.data.ColorGrade = { cg ->
+            val updated = when (channel) {
+                ActiveCurveChannel.MASTER -> cg.curves.copy(master = next.normalized())
+                ActiveCurveChannel.RED -> cg.curves.copy(red = next.normalized())
+                ActiveCurveChannel.GREEN -> cg.curves.copy(green = next.normalized())
+                ActiveCurveChannel.BLUE -> cg.curves.copy(blue = next.normalized())
+            }
+            cg.copy(curves = updated)
+        }
+        if (previewOnly) studioVm.previewGrade(transform) else studioVm.commitGrade(transform)
+    }
+
+    // Channel tabs
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val entries = listOf(
+            Triple(ActiveCurveChannel.MASTER, R.string.studio_curve_master, !curves.master.isIdentity),
+            Triple(ActiveCurveChannel.RED, R.string.studio_curve_red, !curves.red.isIdentity),
+            Triple(ActiveCurveChannel.GREEN, R.string.studio_curve_green, !curves.green.isIdentity),
+            Triple(ActiveCurveChannel.BLUE, R.string.studio_curve_blue, !curves.blue.isIdentity),
+        )
+        entries.forEach { (ch, labelRes, modified) ->
+            val selected = ch == channel
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (selected) cs.surfaceVariant else cs.surface)
+                    .border(
+                        width = 1.dp,
+                        color = if (selected) ch.color.copy(alpha = 0.85f) else ext.hairline,
+                        shape = RoundedCornerShape(9.dp),
+                    )
+                    .clickable { channel = ch }
+                    .padding(vertical = 7.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(ch.color),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = stringResource(labelRes),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected || modified) cs.onSurface else cs.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+
+    // Interactive curve editor canvas with live background luma histogram
+    var boxW by remember { mutableIntStateOf(1) }
+    var boxH by remember { mutableIntStateOf(1) }
+    var dragIdx by remember { mutableIntStateOf(-1) }
+    val hist = state.scopeData.histLuma
+    val histMax = state.scopeData.histMax.coerceAtLeast(1).toFloat()
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(212.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0D0F14))
+            .border(1.dp, ext.borderStrong, RoundedCornerShape(12.dp))
+            .onSizeChanged {
+                boxW = it.width.coerceAtLeast(1)
+                boxH = it.height.coerceAtLeast(1)
+            }
+            .pointerInput(channel, activeCurve, boxW, boxH) {
+                detectTapGestures(
+                    onDoubleTap = { pos ->
+                        val pts = activeCurve.points
+                        val hitIdx = pts.indexOfFirst { p ->
+                            hypot(pos.x - p.x * boxW, pos.y - (1f - p.y) * boxH) <= 36f
+                        }
+                        if (hitIdx in 1 until pts.lastIndex) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            applyCurve(previewOnly = false, ToneCurve(pts.filterIndexed { i, _ -> i != hitIdx }))
+                        }
+                    },
+                    onTap = { pos ->
+                        val pts = activeCurve.points
+                        if (pts.size >= 8) return@detectTapGestures
+                        val hit = pts.any { p ->
+                            hypot(pos.x - p.x * boxW, pos.y - (1f - p.y) * boxH) <= 34f
+                        }
+                        if (!hit) {
+                            val nx = (pos.x / boxW).coerceIn(0.02f, 0.98f)
+                            val ny = (1f - pos.y / boxH).coerceIn(0f, 1f)
+                            if (pts.none { abs(it.x - nx) < 0.03f }) {
+                                applyCurve(previewOnly = false, ToneCurve(pts + CurvePoint(nx, ny)))
+                            }
+                        }
+                    },
+                )
+            }
+            .pointerInput(channel, activeCurve, boxW, boxH) {
+                detectDragGestures(
+                    onDragStart = { start ->
+                        val pts = activeCurve.points
+                        dragIdx = pts.indexOfFirst { p ->
+                            hypot(start.x - p.x * boxW, start.y - (1f - p.y) * boxH) <= 42f
+                        }
+                        if (dragIdx >= 0) studioVm.beginSliderDrag()
+                    },
+                    onDragEnd = {
+                        if (dragIdx >= 0) studioVm.commitSliderDrag()
+                        dragIdx = -1
+                    },
+                    onDragCancel = {
+                        if (dragIdx >= 0) studioVm.commitSliderDrag()
+                        dragIdx = -1
+                    },
+                ) { change, _ ->
+                    if (dragIdx < 0) return@detectDragGestures
+                    change.consume()
+                    val pts = activeCurve.points.toMutableList()
+                    val cur = pts[dragIdx]
+                    val ny = (1f - change.position.y / boxH).coerceIn(0f, 1f)
+                    val nx = when (dragIdx) {
+                        0 -> cur.x
+                        pts.lastIndex -> cur.x
+                        else -> (change.position.x / boxW).coerceIn(
+                            pts[dragIdx - 1].x + 0.03f,
+                            pts[dragIdx + 1].x - 0.03f,
+                        )
+                    }
+                    pts[dragIdx] = CurvePoint(nx, ny)
+                    applyCurve(previewOnly = true, ToneCurve(pts))
+                }
+            },
+    ) {
+        val curveColor = channel.color
+        val table = remember(activeCurve) { activeCurve.sampleTable256() }
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            // Subtle background luma histogram
+            val histPath = Path().apply {
+                moveTo(0f, h)
+                for (i in 0 until 256 step 2) {
+                    val x = (i / 255f) * w
+                    val y = h - (hist[i] / histMax).coerceIn(0f, 1f) * h * 0.85f
+                    lineTo(x, y)
+                }
+                lineTo(w, h)
+                close()
+            }
+            drawPath(histPath, color = Color(0x1CFFFFFF))
+
+            // 4x4 grid + identity diagonal
+            for (i in 1..3) {
+                val f = i / 4f
+                drawLine(Color(0x1EFFFFFF), Offset(w * f, 0f), Offset(w * f, h), 1f)
+                drawLine(Color(0x1EFFFFFF), Offset(0f, h * f), Offset(w, h * f), 1f)
+            }
+            drawLine(Color(0x32FFFFFF), Offset(0f, h), Offset(w, 0f), 1.2f)
+
+            // Monotone Hermite curve stroke
+            val path = Path()
+            for (i in 0..255 step 2) {
+                val x = (i / 255f) * w
+                val y = (1f - table[i]) * h
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(path, color = curveColor, style = Stroke(width = 2.4.dp.toPx()))
+
+            // Control points
+            activeCurve.points.forEach { p ->
+                val cx = p.x * w
+                val cy = (1f - p.y) * h
+                drawCircle(Color(0xFF0D0F14), radius = 6.dp.toPx(), center = Offset(cx, cy))
+                drawCircle(curveColor, radius = 6.dp.toPx(), center = Offset(cx, cy), style = Stroke(width = 2.dp.toPx()))
+            }
+        }
+    }
+
+    Text(
+        text = stringResource(R.string.studio_curve_hint),
+        style = MaterialTheme.typography.labelSmall,
+        color = ext.textMuted,
+    )
+
+    // Quick curve presets
+    val presets = listOf(
+        R.string.studio_curve_preset_linear to ToneCurve(),
+        R.string.studio_curve_preset_film_s to ToneCurve.FILM_S,
+        R.string.studio_curve_preset_fade to ToneCurve.FADED_LIFT,
+        R.string.studio_curve_preset_soft_hi to ToneCurve.SOFT_HIGH,
+    )
+    DarkroomChipFlow(
+        options = presets.map { stringResource(it.first) },
+        selectedIndex = presets.indexOfFirst { it.second == activeCurve },
+        onSelect = { applyCurve(previewOnly = false, presets[it].second) },
+    )
+
+    if (!curves.isIdentity) {
+        TextButton(
+            onClick = { studioVm.commitGrade { it.copy(curves = ToneCurves()) } },
+        ) {
+            Text(stringResource(R.string.studio_curves_reset_all), color = cs.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

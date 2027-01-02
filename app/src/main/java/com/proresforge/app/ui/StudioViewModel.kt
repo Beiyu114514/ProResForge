@@ -50,6 +50,8 @@ enum class StudioToolTab {
     RAW,
     TONE,
     COLOR,
+    WHEELS,
+    CURVES,
     LUT,
     TRIM,
     CROP,
