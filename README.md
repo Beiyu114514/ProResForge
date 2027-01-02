@@ -142,6 +142,7 @@ ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键
 - **纯 JVM 单测**：`./gradlew :app:testDebugUnitTest`（`app/src/test`，覆盖 data/engine/studio 逻辑）
 - **宿主 C++/着色器门禁**：`scripts/test-host-cpp.sh`、`test-gpu-parity.sh`、`test-hw-encoder.sh`、`test-m34-bridge.sh`（ASan/UBSan）
 - **Rust 引擎**：`cd crates/prf-dng-engine && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --release`
+- **跨语言色彩 golden 向量**：`testdata/golden/color_vectors.json` 由 `bash scripts/gen-golden-vectors.sh` 从唯一参考实现 `pf_color_ref.h`（与 GLSL 预览逐式一致）生成；C++ 宿主门禁 `test-gpu-parity.sh` 与 Rust 测试 `tests/golden_vectors.rs` 消费同一份文件，CI 用 `--check` 阻止向量过期
 - **设备端端到端冒烟**：`app/src/androidTest/java/com/proresforge/app/NativeTranscodeSmokeTest.kt`
   —— 用 1 秒样例 `smoke_1s.mp4` 在设备/模拟器上真实跑通 `nativeInfo` → `SpecBuilder.buildSpec` → `FFmpeg.nativeRun` → 输出 ISO BMFF/`nativeInfo` 复探 → 暂存文件清理；
   在 x86_64 模拟器上执行：`./gradlew :app:connectedDebugAndroidTest -PprfEmulatorX8664=true`
@@ -172,6 +173,7 @@ ProResForge/
 │  ├─ build-ffmpeg-android.sh     # NDK 交叉编译 FFmpeg 6.1 + x264/x265/vpx
 │  ├─ build-rust-android.sh       # NDK 交叉编译 Rust 引擎 (libprf_dng_engine.a)
 │  ├─ check-contracts.sh          # 契约自检:JNI 数/源清单/runtime 库/spec 键 vs INTERFACES
+│  ├─ gen-golden-vectors.sh       # 生成/校验 testdata/golden/color_vectors.json(--check 门禁)
 │  ├─ gen_sample_luts.py          # 重新生成示例 LUT
 │  ├─ applelog-curve-check.sh     # Apple Log 曲线核对
 │  ├─ transcode_harness.cpp · probe_harness.cpp   # native 侧本地测试桩(已入库)

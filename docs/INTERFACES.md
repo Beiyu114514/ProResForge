@@ -945,6 +945,12 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - `pf_color_ref.h` 提供与 shader 逐项对齐的 C++17 参考实现;宿主门禁
   `scripts/test-gpu-parity.sh` 验证 Apple Log(f32 vs f64 `apple_log_lut16()` max_diff <= 1 LSB)、
   旋转逆 UV、全部 6 个四面体分支与仓库 `sample-luts/*.cube`。
+- **跨语言 golden 向量**:`testdata/golden/color_vectors.json` 由 `scripts/gen-golden-vectors.sh`
+  编译运行 `scripts/golden_vectors_gen.cpp`(唯一真源 = `pf_color_ref.h`)生成,覆盖 Apple Log OETF、
+  ColorGrade v1/v2(3 输入空间)± 基础 LUT 强度混合、四面体 LUT、Hable tonemap、FilmFx
+  (vignette/grain/sharpen);C++ 宿主门禁 `test-gpu-parity.sh` 逐条回放,Rust 引擎
+  `crates/prf-dng-engine/tests/golden_vectors.rs` 消费同一文件(容差 1e-5),CI 用 `--check`
+  防止向量文件过期。GLSL 预览通过 `pf_color_ref.h` 与 `StudioGlRenderer.kt` 的逐式对齐间接约束。
 
 ### 11.3 `HwSurfaceEncoder` 与 `EglWindowBridge`(M3.3)
 - 源文件:`hw_encoder_abi.h`(纯 C++17 常量/校验/Annex-B 扫描/`HwOutputAssembler` 状态机)、

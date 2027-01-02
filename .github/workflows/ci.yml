@@ -17,6 +17,9 @@ jobs:
       - name: Check interface contracts
         run: bash scripts/check-contracts.sh
 
+      - name: Verify golden color vectors freshness (testdata/golden/color_vectors.json)
+        run: bash scripts/gen-golden-vectors.sh --check
+
       - name: Check strings.xml parity (zh vs en)
         run: |
           python3 - <<'PY'
