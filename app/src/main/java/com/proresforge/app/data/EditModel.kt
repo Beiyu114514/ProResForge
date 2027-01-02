@@ -123,10 +123,13 @@ data class WheelValue(
             )
         }
 
-        /** 反解回色轮归一化坐标 (dx, dy) 用于绘制控制圆点。 */
+        /** 反解回色轮归一化坐标 (dx, dy) 用于绘制控制圆点（消除 luma 偏置的精确 2x2 逆变换）。 */
         fun toWheelOffset(w: WheelValue): Pair<Float, Float> {
-            val cb = (w.b - (0.2126f * w.r + 0.7152f * w.g + 0.0722f * w.b)) / 1.15f
-            val cr = (w.r - (0.2126f * w.r + 0.7152f * w.g + 0.0722f * w.b)) / 1.15f
+            val drg = w.r - w.g
+            val dbg = w.b - w.g
+            val det = 1.67f * 1.40f - 0.25f * 0.52f // 2.208f
+            val cr = (1.40f * drg - 0.25f * dbg) / det
+            val cb = (1.67f * dbg - 0.52f * drg) / det
             val dx = cb
             val dy = -cr
             val len = sqrt(dx * dx + dy * dy)
