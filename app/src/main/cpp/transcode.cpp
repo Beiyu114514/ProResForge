@@ -458,9 +458,11 @@ int64_t mem_io_seek(void *opaque, int64_t offset, int whence)
         case SEEK_END: base = c->size; break;
         default: return AVERROR(EINVAL);
     }
+    if (base < 0) return AVERROR(EINVAL);
     if (offset > 0 && base > std::numeric_limits<int64_t>::max() - offset)
         return AVERROR(EINVAL);
-    if (offset < 0 && base < -offset) return AVERROR(EINVAL);
+    if (offset < 0 && (offset == std::numeric_limits<int64_t>::min() || base < -offset))
+        return AVERROR(EINVAL);
     const int64_t next = base + offset;
     if (next < 0 || next > c->size) return AVERROR(EINVAL);
     c->pos = next;
@@ -817,24 +819,31 @@ bool pwrite_exact(int fd, const void *buf, size_t n, int64_t off)
 static int scan_top_level(int fd, int64_t size, std::vector<TopBox> &boxes)
 {
     boxes.clear();
+    if (size < 0) return 2;
     int64_t i = 0;
-    while (i + 8 <= size) {
+    while (size - i >= 8) {
         uint8_t h[16];
         if (!pread_exact(fd, h, 8, i)) return 1;
         const uint32_t s32 = be32(h);
-        int64_t sz;
+        uint64_t sz_u64 = 0;
         int64_t hdr = 8;
         if (s32 == 1) {
-            if (i + 16 > size) return 2;
+            if (size - i < 16) return 2;
             if (!pread_exact(fd, h, 16, i)) return 1;
-            sz = (int64_t)be64(h + 8);
+            sz_u64 = be64(h + 8);
             hdr = 16;
         } else if (s32 == 0) {
-            sz = size - i; // 直到文件尾
+            sz_u64 = (uint64_t)(size - i); // 直到文件尾
         } else {
-            sz = (int64_t)s32;
+            sz_u64 = (uint64_t)s32;
         }
-        if (sz < hdr || i + sz > size) return 2; // 截断/损坏
+        const uint64_t rem = (uint64_t)(size - i);
+        if (sz_u64 < (uint64_t)hdr ||
+            sz_u64 > rem ||
+            sz_u64 > (uint64_t)std::numeric_limits<int64_t>::max()) {
+            return 2; // 截断/损坏/溢出
+        }
+        const int64_t sz = (int64_t)sz_u64;
         TopBox b;
         b.off = i;
         b.size = sz;
@@ -4195,7 +4204,8 @@ loop_error:
 
 done:
     // ---------------- 统一清理 ----------------
-    // 先释放依赖借用 fd_in 的 Rust 句柄,再 close(fd_in)。
+    // 先释放依赖借用 fd_in 的 Rust 句柄(含 DngZip),再 close(fd_in)。
+    dngzip.close();
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
     rs_guard.reset();
     raw_gbrp_guard.reset();

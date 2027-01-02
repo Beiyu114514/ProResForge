@@ -243,7 +243,7 @@ static void test_sample_luts(const std::string &root) {
         std::printf("[ok] %s: exact nodes & intensity mix\n", name);
     }
 
-    // 3) DOMAIN_MIN/MAX + 拒绝 LUT_1D_SIZE
+    // 3) DOMAIN_MIN/MAX + 拒绝 LUT_1D_SIZE / SIZE 别名 / 小写 / 重复 / NaN / Inf / 尾随垃圾
     {
         CubeLut3D lut;
         std::string err;
@@ -256,7 +256,17 @@ static void test_sample_luts(const std::string &root) {
         assert(parse_cube_lut_text(custom, lut, err));
         const Rgb3f mid = ref_lut3d_tetrahedral({0.4f, 0.4f, 0.4f}, lut);
         assert(std::fabs(mid.r - 0.5f) < 1e-5f && std::fabs(mid.g - 0.5f) < 1e-5f);
-        std::printf("[ok] custom DOMAIN_MIN/MAX & 1D rejection\n");
+        const std::string base2 =
+            "LUT_3D_SIZE 2\n"
+            "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert(!parse_cube_lut_text("SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        assert(!parse_cube_lut_text("lut_3d_size 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        assert(!parse_cube_lut_text("LUT_3D_SIZE 2\n" + base2, lut, err));
+        assert(!parse_cube_lut_text("LUT_3D_SIZE 2\nNaN 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        assert(!parse_cube_lut_text("LUT_3D_SIZE 2\ninf 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        assert(!parse_cube_lut_text("DOMAIN_MIN NaN 0 0\n" + base2, lut, err));
+        assert(!parse_cube_lut_text("LUT_3D_SIZE 2\n0 0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        std::printf("[ok] custom DOMAIN_MIN/MAX, 1D/NaN/Inf & strict .cube grammar rejection\n");
     }
 
     // 4) PSNR helper sanity

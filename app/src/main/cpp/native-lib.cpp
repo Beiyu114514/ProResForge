@@ -78,7 +78,7 @@ std::mutex g_log_mu;      // 与 JNI 传入路径的写入互斥
 // kLogCheckEvery 行才核对一次 inode 和大小,不是每行。
 FILE *g_log_fp = nullptr;
 long  g_log_budget = 0;          // 距离下次核对还剩多少行
-const long kLogCheckEvery = 256; // 核对节流:256 行 ≈ 转码期每秒一次量级
+const long kLogCheckEvery = 64;  // 核对节流(配合 Kotlin 轮转后立即调 initNativeLogging 重开)
 
 // 重开到当前 g_log_path(持 g_log_mu 调用)。路径暂时不可写就丢下这条日志,
 // 下一行会再试 —— 不为了写日志去阻塞转码线程。
@@ -202,11 +202,17 @@ void jni_progress(int pct, const char *stage, int64_t frame, int64_t total_frame
     JNIEnv *env = nullptr;
     if (!g_vm || g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) { cb_done(); return; }
 
-    env->PushLocalFrame(1);
+    if (env->PushLocalFrame(1) != JNI_OK) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        cb_done();
+        return;
+    }
     jstring js = env->NewStringUTF(stage ? stage : "");
     if (js) {
         env->CallVoidMethod(cb, mid, (jint)pct, js, (jlong)frame, (jlong)total_frames);
         if (env->ExceptionCheck()) env->ExceptionClear();   // 不让 Kotlin 异常污染后续 JNI
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
     }
     env->PopLocalFrame(nullptr);
 
@@ -414,6 +420,8 @@ std::string collect_media_info(int fd, int64_t length)
             kv.set("cspace", "bt709");
             kv.set("cprim", "bt709");
             kv.set("ctrc", "bt709");
+            // 先释放依赖借用 fd 的 Rust DngZip 句柄,再 close(fd_owned)(满足 Rust ABI 契约)
+            zip.close();
             // nativeInfo 也拥有输入 fd(契约 §2);fd_guard 兜底,正常关一次
             if (fd_owned >= 0) { close(fd_owned); fd_owned = -1; }
             return join_kv(kv);
@@ -622,82 +630,101 @@ Java_com_proresforge_app_engine_FFmpeg_nativeRun(JNIEnv *env, jobject thiz,
         return AVERROR(EBUSY);
     }
 
-    // spec 原文(UTF-8)
-    std::string spec_text;
-    if (spec) {
-        const char *chars = env->GetStringUTFChars(spec, nullptr);
-        if (!chars) {
-            // GetStringUTFChars OOM 可能挂起 Java 异常;既然已自行 close fd 并返回
-            // AVERROR(ENOMEM),必须先清异常,防止 Kotlin 侧再进 catch 重复 close fd。
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            if (owns_lifecycle) proresforge::end_transcode();
-            if (fd >= 0) close(fd);
-            if (outFd >= 0 && outFd != fd) close(outFd);
-            return AVERROR(ENOMEM);
-        }
-        spec_text = chars;
-        env->ReleaseStringUTFChars(spec, chars);
-    }
+    // RAII 守卫覆盖整个 nativeRun:任何 C++ 异常(含 spec 拷贝 / 参数构造的 bad_alloc)
+    // 都绝不会穿透 extern "C" JNI 边界,且必定释放生命周期、进度全局引用与尚未移交的 fd。
+    struct LifecycleGuard {
+        bool active = true;
+        ~LifecycleGuard() { if (active) proresforge::end_transcode(); }
+    } lifecycle_guard;
 
-    // 进度回调:全局引用 + method ID(失败则本次不报进度)
-    bool have_progress = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        drop_progress_locked(env);
-        if (progress) {
-            jclass cls = env->GetObjectClass(progress);
-            if (cls) {
-                jmethodID m = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;JJ)V");
-                if (m) {
-                    jclass gref = (jclass)env->NewGlobalRef(cls);
-                    jobject pref = env->NewGlobalRef(progress);
-                    if (gref && pref) {
-                        g_progress_cls = gref;
-                        g_progress = pref;
-                        g_progress_method = m;
-                        have_progress = true;
-                    } else {
-                        if (gref) env->DeleteGlobalRef(gref);
-                        if (pref) env->DeleteGlobalRef(pref);
-                    }
-                }
-                if (env->ExceptionCheck()) env->ExceptionClear();
+    int fd_in_owned = (int)fd;
+    int fd_out_owned = (outFd != fd) ? (int)outFd : -1;
+    proresforge::FdGuard fd_in_guard{ &fd_in_owned };
+    proresforge::FdGuard fd_out_guard{ &fd_out_owned };
+
+    struct ProgressGuard {
+        JNIEnv *env = nullptr;
+        ~ProgressGuard() {
+            if (env) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                drop_progress_locked(env);
             }
         }
-    }
+    } progress_guard{ env };
 
-    TranscodeParams p;
-    p.fd_in = (int)fd;
-    p.length = (int64_t)length;
-    p.fd_out = (int)outFd;
-    p.spec_text = spec_text;
-    p.on_progress = have_progress ? jni_progress : nullptr;
-    p.user = nullptr;
+    struct UtfCharsGuard {
+        JNIEnv *env = nullptr;
+        jstring str = nullptr;
+        const char *chars = nullptr;
+        ~UtfCharsGuard() {
+            if (env && str && chars) env->ReleaseStringUTFChars(str, chars);
+        }
+    };
 
-    // R10-8:run_transcode 内部会按条目声明分配(单帧上限 512MB,dngzip.cpp:91-94),
-    // bad_alloc 若穿过 JNI 边界,Android 上直接 abort 进程(不是「下次调用 EBUSY」)。
-    // 捕获后:进度引用照常释放(见下面公共块),生命周期由 owns_lifecycle 收尾,
-    // 返回一个非 0 负码让 Kotlin 的 else 分支当失败(err_ffmpeg) —— 绝不能返回 0
-    // 冒充成功。worker 路径(run_transcode 的调用方)本来就有 catch,主线程这条没有。
-    jint result = -1;
-    bool threw = false;
     try {
-        result = (jint)run_transcode(p);
-    } catch (const std::exception &e) {
-        av_log(nullptr, AV_LOG_ERROR, "nativeRun: run_transcode 异常 \"%s\"\n", e.what());
-        threw = true;
-    } catch (...) {
-        av_log(nullptr, AV_LOG_ERROR, "nativeRun: run_transcode 未知异常\n");
-        threw = true;
-    }
+        // spec 原文(UTF-8)
+        std::string spec_text;
+        if (spec) {
+            const char *chars = env->GetStringUTFChars(spec, nullptr);
+            if (!chars) {
+                // GetStringUTFChars OOM 可能挂起 Java 异常;既然已由 RAII 关闭 fd 并返回
+                // AVERROR(ENOMEM),必须先清异常,防止 Kotlin 侧再进 catch 重复处理。
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return AVERROR(ENOMEM);
+            }
+            UtfCharsGuard spec_guard{ env, spec, chars };
+            spec_text = chars;
+        }
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        drop_progress_locked(env);
+        // 进度回调:全局引用 + method ID(失败则本次不报进度)
+        bool have_progress = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            drop_progress_locked(env);
+            if (progress) {
+                jclass cls = env->GetObjectClass(progress);
+                if (cls) {
+                    jmethodID m = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;JJ)V");
+                    if (m) {
+                        jclass gref = (jclass)env->NewGlobalRef(cls);
+                        jobject pref = env->NewGlobalRef(progress);
+                        if (gref && pref) {
+                            g_progress_cls = gref;
+                            g_progress = pref;
+                            g_progress_method = m;
+                            have_progress = true;
+                        } else {
+                            if (gref) env->DeleteGlobalRef(gref);
+                            if (pref) env->DeleteGlobalRef(pref);
+                        }
+                    }
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            }
+        }
+
+        TranscodeParams p;
+        p.fd_in = (int)fd;
+        p.length = (int64_t)length;
+        p.fd_out = (int)outFd;
+        p.spec_text = std::move(spec_text);
+        p.on_progress = have_progress ? jni_progress : nullptr;
+        p.user = nullptr;
+
+        // 即将把 fd 所有权移交给 run_transcode(入口立即建立自己的 FdGuard);
+        // 解除本地 FdGuard 防止双重关闭。
+        fd_in_owned = -1;
+        fd_out_owned = -1;
+        return (jint)run_transcode(p);
+    } catch (const std::exception &e) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeRun: 异常 \"%s\"\n", e.what());
+        return -12;   // ENOMEM:稳定非 0 值供 UI 显示
+    } catch (...) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeRun: 未知异常\n");
+        return -12;
     }
-    if (owns_lifecycle) proresforge::end_transcode();
-    if (threw) return -12;   // ENOMEM:HIDL 无关,取一个稳定非 0 值供 UI 显示
-    return result;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -725,17 +752,28 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_proresforge_app_engine_FFmpeg_initNativeLogging(JNIEnv *env, jobject thiz, jstring path)
 {
     (void)thiz;
-    std::lock_guard<std::mutex> lk(g_log_mu);
-    if (!path) {
-        g_log_path.clear();
-        pf_log_reopen();   // 关掉常驻句柄,别继续往旧文件里写
-        return;
-    }
-    const char *p = env->GetStringUTFChars(path, nullptr);
-    if (p) {
+    try {
+        std::lock_guard<std::mutex> lk(g_log_mu);
+        if (!path) {
+            g_log_path.clear();
+            pf_log_reopen();   // 关掉常驻句柄,别继续往旧文件里写
+            return;
+        }
+        const char *p = env->GetStringUTFChars(path, nullptr);
+        if (!p) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        struct UtfRelease {
+            JNIEnv *env;
+            jstring s;
+            const char *p;
+            ~UtfRelease() { env->ReleaseStringUTFChars(s, p); }
+        } guard{ env, path, p };
         g_log_path = p;
-        env->ReleaseStringUTFChars(path, p);
-        pf_log_reopen();   // 路径可能变了(AppLog 重指向):跟到新路径
+        pf_log_reopen();   // 路径可能变了或刚轮转:立刻跟到新路径
+    } catch (...) {
+        // 日志初始化失败不穿透 JNI 边界
     }
 }
 
@@ -754,8 +792,9 @@ Java_com_proresforge_app_engine_FFmpeg_nativeInfo(JNIEnv *env, jobject thiz, jin
     } catch (...) {
         av_log(nullptr, AV_LOG_ERROR, "nativeInfo: 未知异常\n");
     }
-    if (text.empty()) return env->NewStringUTF("");
-    return env->NewStringUTF(text.c_str());
+    jstring out = env->NewStringUTF(text.empty() ? "" : text.c_str());
+    if (!out && env->ExceptionCheck()) env->ExceptionClear();
+    return out;
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
@@ -771,6 +810,7 @@ Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv *env, jobject thiz, 
         // 会按「无 LUT」出图 —— 用户以为调色生效了。明确失败返回 null(无预览)。
         lut = env->GetStringUTFChars(lutPath, nullptr);
         if (!lut) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
             // R12-14:fd 所有权在 Kotlin detachFd 时已移交,此刻 render_preview_jpeg
             // 还没接管(FdGuard 未建立),提前返回必须自己关 —— 与 nativeRun 的
             // GetStringUTFChars 失败路径一致,否则按「无预览」null 泄漏输入 fd。
@@ -778,6 +818,12 @@ Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv *env, jobject thiz, 
             return nullptr;
         }
     }
+    struct LutCharsGuard {
+        JNIEnv *env;
+        jstring s;
+        const char *p;
+        ~LutCharsGuard() { if (p) env->ReleaseStringUTFChars(s, p); }
+    } lut_guard{ env, lutPath, lut };
 
     // dngq/dngcolor/dngmap 之后必须和转码 spec 一致(N-7),越界由 preview.cpp 退回默认档。
     // N-03:恶意/异常输入可能让内部容器分配失败(bad_alloc 等);在 JNI 边界兜住,
@@ -794,7 +840,6 @@ Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv *env, jobject thiz, 
         av_log(nullptr, AV_LOG_ERROR, "nativePreview: 未知异常\n");
     }
 
-    if (lut) env->ReleaseStringUTFChars(lutPath, lut);
     // N-04:跨语言契约 —— 失败(空 vector)返回 null,Kotlin 侧判 null 属正常路径。
     if (jpeg.empty()) return nullptr;
     // jsize 是 32 位:jint maxW 上限 640,正常不可达,但作为边界防御仍拒绝窄化溢出。
@@ -804,7 +849,14 @@ Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv *env, jobject thiz, 
     }
 
     jbyteArray out = env->NewByteArray((jsize)jpeg.size());
-    if (!out) return nullptr;
+    if (!out) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
     env->SetByteArrayRegion(out, 0, (jsize)jpeg.size(), (const jbyte *)jpeg.data());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
     return out;
 }

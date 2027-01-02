@@ -112,6 +112,7 @@ int32_t prf_rs_probe_dng_header(const uint8_t *dng_bytes, size_t dng_len,
 /**
  * 探测首帧 DNG 是否命中 Rust 快路径，并填回输出尺寸、FourCC 与色彩标签。
  * 返回 PRF_RS_OK 表示可走快路径；PRF_RS_UNSUPPORTED 表示回落 GBRP16 + FFmpeg 或不支持。
+ * 并发契约：不得在同一 PrfRsSession 上与 prf_rs_encode_* / prf_rs_decode_* / destroy 并发调用。
  */
 int32_t prf_rs_probe_dng(const PrfRsSession *sess,
                          const uint8_t *dng_bytes, size_t dng_len,
@@ -134,7 +135,7 @@ int32_t prf_rs_encode_dng(PrfRsSession *sess,
  * 条带融合单帧解码直出 YUV：raw DNG 字节 → 调用方 AVFrame 平面缓冲
  * （YUV420P / NV12 / YUV420P10LE / YUV422P10LE / YUV444P10LE），直接喂给 H.265 / H.264 / VP9
  * 硬编或软编，跳过 AVFilterGraph、CPU lut3d 与 libswscale。
- * NV12 模式下 dst_v 可传 NULL、stride_v 可传 0。
+ * NV12 模式下 dst_v 可传 NULL、stride_v 可传 0。各输出平面缓冲区必须互不重叠。
  */
 int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,
                               const uint8_t *dng_bytes, size_t dng_len,
@@ -148,6 +149,7 @@ int32_t prf_rs_decode_dng_yuv(PrfRsSession *sess,
 /**
  * 单帧 DNG → GBRP16LE 平面（含 NEON 3x3 色彩矩阵 + 可选 Apple Log + 可选 .cube 3D LUT），
  * 供 preview.cpp 缩略图预览与 ProRes 4444 使用，与转码主路径色彩 100% 同源。
+ * 各输出平面缓冲区 dst_g / dst_b / dst_r 必须互不重叠。
  */
 int32_t prf_rs_decode_dng_gbrp16(PrfRsSession *sess,
                                  const uint8_t *dng_bytes, size_t dng_len,
@@ -210,7 +212,10 @@ int32_t prf_rs_mcraw_read_audio_wav(const PrfRsMcraw *mc,
 /** 释放 prf_rs_mcraw_read_audio_wav 分配的内存缓冲。 */
 void prf_rs_free_bytes(uint8_t *ptr, size_t len);
 
-/** 探测 `.mcraw` 帧 blob 几何尺寸与色彩标签（不解像素）。 */
+/**
+ * 探测 `.mcraw` 帧 blob 几何尺寸与色彩标签（不解像素）。
+ * 并发契约：不得在同一 PrfRsSession 上与 prf_rs_encode_* / prf_rs_decode_* / destroy 并发调用。
+ */
 int32_t prf_rs_probe_mcraw(const PrfRsSession *sess, const PrfRsMcraw *mc,
                            const uint8_t *blob, size_t blob_len,
                            PrfRsFrameMeta *out_meta,
@@ -223,7 +228,7 @@ int32_t prf_rs_encode_mcraw(PrfRsSession *sess, const PrfRsMcraw *mc,
                             PrfRsFrameMeta *out_meta,
                             char *err_buf, size_t err_cap);
 
-/** `.mcraw` 帧 blob → YUV 平面直出（YUV420P/NV12/YUV420P10LE/YUV422P10LE）。 */
+/** `.mcraw` 帧 blob → YUV 平面直出（YUV420P/NV12/YUV420P10LE/YUV422P10LE）；各输出平面必须互不重叠。 */
 int32_t prf_rs_decode_mcraw_yuv(PrfRsSession *sess, const PrfRsMcraw *mc,
                                 const uint8_t *blob, size_t blob_len,
                                 int32_t pix_fmt,
@@ -233,7 +238,7 @@ int32_t prf_rs_decode_mcraw_yuv(PrfRsSession *sess, const PrfRsMcraw *mc,
                                 PrfRsFrameMeta *out_meta,
                                 char *err_buf, size_t err_cap);
 
-/** `.mcraw` 帧 blob → GBRP16LE 平面（供单帧预览 preview.cpp 与 ProRes 4444 使用）。 */
+/** `.mcraw` 帧 blob → GBRP16LE 平面（供单帧预览 preview.cpp 与 ProRes 4444 使用）；各输出平面必须互不重叠。 */
 int32_t prf_rs_decode_mcraw_gbrp16(PrfRsSession *sess, const PrfRsMcraw *mc,
                                    const uint8_t *blob, size_t blob_len,
                                    int32_t force_half_size,
@@ -259,7 +264,7 @@ void prf_rs_lut_destroy(PrfRsLut *lut);
 /**
  * 原地对 YUV AVFrame 平面施加 .cube 3D LUT + 强度混合（支持 YUV420P / NV12 /
  * YUV420P10LE / YUV422P10LE / YUV444P10LE；跳过 FFmpeg CPU lut3d 与 YUV↔RGB 往返）。
- * NV12 时 plane_v 可传 NULL、stride_v 传 0。
+ * NV12 时 plane_v 可传 NULL、stride_v 传 0。各平面缓冲区必须互不重叠。
  */
 int32_t prf_rs_lut_apply_yuv(const PrfRsLut *lut,
                              int32_t pix_fmt,

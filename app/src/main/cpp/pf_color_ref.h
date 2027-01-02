@@ -106,23 +106,43 @@ inline bool parse_cube_lut_text(const std::string &text, CubeLut3D &out, std::st
             return false;
         }
         if (tok == "LUT_3D_SIZE") {
+            if (out.size != 0) {
+                err = "重复的 LUT_3D_SIZE";
+                return false;
+            }
             int n = 0;
-            if (!(ls >> n) || n < 2 || n > 256) {
+            std::string extra;
+            if (!(ls >> n) || (ls >> extra) || n < 2 || n > 256) {
                 err = "非法 LUT_3D_SIZE";
+                return false;
+            }
+            const size_t total = static_cast<size_t>(n) * static_cast<size_t>(n) * static_cast<size_t>(n);
+            if (text.size() < total * 6u - 1u) {
+                err = "LUT 输入过短，无法容纳声明的 LUT_3D_SIZE";
                 return false;
             }
             out.size = n;
             continue;
         }
         if (tok == "DOMAIN_MIN") {
-            if (!(ls >> out.domain_min.r >> out.domain_min.g >> out.domain_min.b)) {
+            std::string extra;
+            if (!(ls >> out.domain_min.r >> out.domain_min.g >> out.domain_min.b) ||
+                (ls >> extra) ||
+                !std::isfinite(out.domain_min.r) ||
+                !std::isfinite(out.domain_min.g) ||
+                !std::isfinite(out.domain_min.b)) {
                 err = "非法 DOMAIN_MIN";
                 return false;
             }
             continue;
         }
         if (tok == "DOMAIN_MAX") {
-            if (!(ls >> out.domain_max.r >> out.domain_max.g >> out.domain_max.b)) {
+            std::string extra;
+            if (!(ls >> out.domain_max.r >> out.domain_max.g >> out.domain_max.b) ||
+                (ls >> extra) ||
+                !std::isfinite(out.domain_max.r) ||
+                !std::isfinite(out.domain_max.g) ||
+                !std::isfinite(out.domain_max.b)) {
                 err = "非法 DOMAIN_MAX";
                 return false;
             }
@@ -131,7 +151,9 @@ inline bool parse_cube_lut_text(const std::string &text, CubeLut3D &out, std::st
         char *end = nullptr;
         const float r = std::strtof(tok.c_str(), &end);
         float g = 0.0f, bl = 0.0f;
-        if (end == tok.c_str() || *end != '\0' || !(ls >> g >> bl)) {
+        std::string extra;
+        if (end == tok.c_str() || *end != '\0' || !(ls >> g >> bl) || (ls >> extra) ||
+            !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(bl)) {
             err = "无法解析 LUT 数据行: " + s;
             return false;
         }

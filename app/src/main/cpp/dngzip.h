@@ -118,6 +118,8 @@ public:
     size_t frame_count() const { return m_frame_count; }
     bool has_audio() const { return m_has_audio; }
     bool used_fallback() const { return m_used_fallback; }
+    /** 显式释放底层 Rust ZIP 句柄；必须在关闭借用的 fd 之前调用以满足 Rust ABI 契约。 */
+    void close() { close_handle(); }
 
     int read_frame(size_t i, std::vector<uint8_t> &out, std::string &err) const {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE

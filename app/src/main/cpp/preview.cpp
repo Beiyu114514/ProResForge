@@ -506,6 +506,8 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
 
     if (fd_io_open_input(fd, length, &ic, &ioctx, &in_pb, &in_buf) < 0)
         goto cleanup;
+    if (avformat_find_stream_info(ic, nullptr) < 0)
+        goto cleanup;
 
     {
         const int vi = av_find_best_stream(ic, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -898,6 +900,8 @@ cleanup:
     if (pkt) av_packet_free(&pkt);
     if (dec) avcodec_free_context(&dec);
     fd_io_free_input(&ic, &ioctx, &in_pb, &in_buf);
+    // 先释放依赖借用 fd 的 Rust DngZip 句柄,再 close(fd_owned)(满足 Rust ABI 契约)。
+    dngzip.close();
 
             // fd 契约 §2:native 拥有,用完 close —— 这里显式 close 并解除守卫,
             // goto/return 之外的异常出口(fd_io_open mem_write / vector::insert
