@@ -311,10 +311,93 @@ jobs:
             -o "$TMP_FFI/ffi_smoke"
           "$TMP_FFI/ffi_smoke"
 
+  android-native-prebuilt:
+    name: Build FFmpeg prebuilt (${{ matrix.abi_dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arg: arm64
+            abi_dir: arm64-v8a
+          - arg: arm
+            abi_dir: armeabi-v7a
+          - arg: x86_64
+            abi_dir: x86_64
+    env:
+      NDK_VERSION: "27.0.12077973"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached prebuilt (${{ matrix.abi_dir }})
+        id: cache-prebuilt
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp/prebuilt/${{ matrix.abi_dir }}
+          key: prebuilt-ci-v1-${{ matrix.abi_dir }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh', 'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch') }}
+
+      - name: Install host cross-compile tools
+        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config yasm nasm ninja-build
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }} is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [[ ! -d "$NDK_DIR" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || echo "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager")"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;${NDK_VERSION}"
+          fi
+          [[ -d "$NDK_DIR" ]] || { echo "::error::NDK not found at $NDK_DIR"; exit 1; }
+          echo "NDK=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx (${{ matrix.abi_dir }})
+        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          ABI_ARG: ${{ matrix.arg }}
+        run: |
+          set -euo pipefail
+          export PRF_BUILD_DIR="${RUNNER_TEMP}/prf-ffmpeg-build"
+          bash scripts/build-ffmpeg-android.sh "${ABI_ARG}"
+
+      - name: Verify FFmpeg prebuilt integrity (${{ matrix.abi_dir }})
+        shell: bash
+        env:
+          ABI_DIR: ${{ matrix.abi_dir }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${ABI_DIR}" --abi "${ABI_DIR}"
+
+      - name: Archive prebuilt directory (${{ matrix.abi_dir }})
+        shell: bash
+        env:
+          ABI_DIR: ${{ matrix.abi_dir }}
+        run: |
+          set -euo pipefail
+          tar -cf "${RUNNER_TEMP}/prebuilt-${ABI_DIR}.tar" -C app/src/main/cpp/prebuilt "${ABI_DIR}"
+
+      - name: Upload prebuilt artifact (${{ matrix.abi_dir }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.abi_dir }}
+          path: ${{ runner.temp }}/prebuilt-${{ matrix.abi_dir }}.tar
+          retention-days: 3
+          if-no-files-found: error
+
   android-native-smoke:
     name: Android native build & emulator smoke
+    needs: [android-native-prebuilt]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       NDK_VERSION: "27.0.12077973"
       CMAKE_VERSION: "3.22.1"
@@ -349,32 +432,22 @@ jobs:
             echo "NDK=${SDK_ROOT}/ndk/${NDK_VERSION}"
           } >> "$GITHUB_ENV"
 
-      - name: Restore cached FFmpeg prebuilt (arm64-v8a + armeabi-v7a + x86_64)
-        id: cache-prebuilt
-        uses: actions/cache@v4
+      - name: Download FFmpeg prebuilt artifacts (3 ABIs)
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            app/src/main/cpp/prebuilt/arm64-v8a
-            app/src/main/cpp/prebuilt/armeabi-v7a
-            app/src/main/cpp/prebuilt/x86_64
-          key: prebuilt-ci-v1-ndk${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build-ffmpeg-android.sh', 'scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch') }}
+          path: ${{ runner.temp }}/prebuilt-inputs
+          pattern: prebuilt-*
+          merge-multiple: true
 
-      - name: Install host cross-compile tools
-        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
+      - name: Extract FFmpeg prebuilts
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config yasm nasm ninja-build
-
-      - name: Cross-compile FFmpeg 6.1 + x264/x265/vpx (cache miss)
-        if: steps.cache-prebuilt.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PRF_BUILD_DIR="${RUNNER_TEMP}/prf-ffmpeg-build"
-          bash scripts/build-ffmpeg-android.sh all
-          bash scripts/build-ffmpeg-android.sh x86_64
+          mkdir -p app/src/main/cpp/prebuilt
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            rm -rf "app/src/main/cpp/prebuilt/${abi}"
+            tar -xf "${RUNNER_TEMP}/prebuilt-inputs/prebuilt-${abi}.tar" -C app/src/main/cpp/prebuilt
+          done
 
       - name: Restore Cargo cache for Rust engine
         uses: actions/cache@v4
@@ -405,7 +478,10 @@ jobs:
             bash scripts/verify-prebuilt.sh "app/src/main/cpp/prebuilt/${abi}" --abi "${abi}" --require-rust
           done
 
-      - name: Assemble Debug APK + androidTest APK (x86_64 for KVM emulator)
+      - name: Assemble Debug APK (arm64-v8a + armeabi-v7a native CMake build)
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Assemble x86_64 Debug + androidTest APK (for KVM emulator smoke)
         run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PprfEmulatorX8664=true --no-daemon
 
       - name: Enable KVM group permissions
