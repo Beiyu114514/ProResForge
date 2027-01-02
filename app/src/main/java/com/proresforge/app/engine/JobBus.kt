@@ -33,6 +33,83 @@ object JobBus {
     /** 取消后的阶段文案(与 JobsScreen / 历史记录一致)。 */
     const val STAGE_CANCELLED = "cancelled"
 
+    /** 队列持久化快照条目:非终态任务(id + spec + 当前状态 QUEUED/RUNNING)。 */
+    data class QueueEntry(val id: String, val spec: JobSpec, val state: JobState)
+
+    /**
+     * 队列持久化监听(P2 队列恢复):任何非终态集合变化(入队/开始/取消/移除/恢复)后
+     * 在调用线程同步回调,[entries] 按队列顺序列出全部 QUEUED/RUNNING 任务。
+     * 实现方必须快速返回(通常只记录快照并异步写盘),不得抛异常或阻塞。
+     */
+    fun interface QueuePersistence {
+        fun onQueueChanged(entries: List<QueueEntry>)
+    }
+
+    @Volatile
+    private var persistence: QueuePersistence? = null
+
+    /**
+     * 注册/注销持久化监听(由 `ProResForgeApp.onCreate` 注册到 JobStore)。
+     * 注册时会立即用当前队列快照回调一次,便于把启动前遗留状态同步给存储层。
+     */
+    fun setQueuePersistence(listener: QueuePersistence?) {
+        persistence = listener
+        if (listener != null) notifyQueueChanged()
+    }
+
+    /** 把当前非终态任务快照发给监听方;监听方异常不影响队列状态机。 */
+    private fun notifyQueueChanged() {
+        val listener = persistence ?: return
+        val entries = _jobs.value.values
+            .filter { it.state == JobState.QUEUED || it.state == JobState.RUNNING }
+            .map { QueueEntry(it.id, it.spec, it.state) }
+        runCatching { listener.onQueueChanged(entries) }
+    }
+
+    /**
+     * 恢复持久化的未完成任务(P2 队列恢复;由 `ProResForgeApp` 在启动时调用):
+     * 把 [entries] 中**当前不在队列里**的任务以 [JobState.QUEUED] 重新加入(保持给定顺序);
+     * 快照里状态为 RUNNING 的条目(进程在任务执行中被终止)同样恢复为 QUEUED 重新执行 ——
+     * 输出 fd 以 rwt 打开会截断旧半成品。
+     *
+     * @return 实际恢复的任务 id 列表(已存在的 id 跳过,幂等)
+     */
+    fun restore(entries: List<QueueEntry>): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val restored = ArrayList<String>()
+        synchronized(lock) {
+            _jobs.update { cur ->
+                val next = LinkedHashMap(cur)
+                entries.forEach { e ->
+                    if (next.containsKey(e.id)) return@forEach
+                    next[e.id] = JobRecord(
+                        id = e.id,
+                        spec = e.spec,
+                        state = JobState.QUEUED,
+                        pct = 0,
+                        stage = STAGE_QUEUED,
+                        frame = 0L,
+                        totalFrames = 0L,
+                        error = null,
+                        startedAt = 0L,
+                        endedAt = 0L,
+                        outSize = 0L,
+                        inSize = 0L,
+                        durationMs = 0L
+                    )
+                    restored += e.id
+                }
+                next
+            }
+        }
+        if (restored.isNotEmpty()) notifyQueueChanged()
+        return restored
+    }
+
+    /** 是否存在等待执行的 QUEUED 任务(供前台续跑判断:服务未拉起或启动恢复被拦下时再尝试)。 */
+    fun hasQueued(): Boolean =
+        _jobs.value.values.any { it.state == JobState.QUEUED }
+
     /** [cancel]/[begin]/[finish] 的状态机锁。 */
     private val lock = Any()
 
@@ -81,6 +158,7 @@ object JobBus {
             next.putAll(added)
             next
         }
+        notifyQueueChanged()
         return ids
     }
 
@@ -116,6 +194,7 @@ object JobBus {
                 next
             }
         }
+        notifyQueueChanged()
     }
 
     /** 取消队列中全部未终结(RUNNING/QUEUED)的任务;终态任务原样保留。 */
@@ -148,6 +227,7 @@ object JobBus {
                 if (changed) next else map
             }
         }
+        notifyQueueChanged()
     }
 
     /** 清掉已终结(DONE/FAILED/CANCELLED)的任务;队列与当前任务不受影响。 */
@@ -186,6 +266,7 @@ object JobBus {
                 next
             }
         }
+        notifyQueueChanged()
     }
 
     // ---------------------------------------------------------- 以下仅 Service 调用
@@ -220,6 +301,7 @@ object JobBus {
             // 否则 cancel() 会在间隙里把当前任务当成排队任务处理(见 lock 注释)。
             if (ok) _currentId.value = id
         }
+        if (ok) notifyQueueChanged()
         return ok
     }
 
@@ -284,6 +366,7 @@ object JobBus {
             }
             if (_currentId.value == id) _currentId.value = null
         }
+        if (result != null) notifyQueueChanged()
         return result
     }
 

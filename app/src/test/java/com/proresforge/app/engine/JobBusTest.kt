@@ -385,4 +385,81 @@ class JobBusTest {
         val successCount = results.count { it }
         assertEquals("运行中的任务不允许再次 begin", 0, successCount)
     }
+
+    // ------------------------------------------------------------------ P2 队列持久化 / 恢复
+
+    @Test
+    fun queuePersistenceListenerSeesEnqueueBeginCancelAndRestore() {
+        val events = java.util.concurrent.CopyOnWriteArrayList<List<JobBus.QueueEntry>>()
+        JobBus.setQueuePersistence { entries -> events.add(entries) }
+        val created = ArrayList<String>()
+        try {
+            // enqueue → 监听器看到 QUEUED
+            val id = enqueueOne("persist-a")
+            created += id
+            assertTrue(events.isNotEmpty())
+            val queued = events.last().filter { it.id == id }
+            assertEquals(1, queued.size)
+            assertEquals(JobState.QUEUED, queued.single().state)
+            assertEquals("persist-a", queued.single().spec.inputName)
+
+            // begin → RUNNING
+            assertTrue(JobBus.begin(id))
+            val running = events.last().filter { it.id == id }
+            assertEquals(JobState.RUNNING, running.single().state)
+
+            // cancel → 从非终态快照移除
+            JobBus.cancel(id)
+            assertTrue(events.last().none { it.id == id })
+
+            // restore:新 id(RUNNING 快照)恢复为 QUEUED;已存在的 id 跳过(幂等)
+            val restoredId = "restore-" + System.nanoTime()
+            created += restoredId
+            val restored = JobBus.restore(
+                listOf(
+                    JobBus.QueueEntry(restoredId, spec("restored-in"), JobState.RUNNING),
+                    JobBus.QueueEntry(id, spec("dup"), JobState.QUEUED),
+                )
+            )
+            assertEquals(listOf(restoredId), restored)
+            val rec = record(restoredId)
+            assertEquals(JobState.QUEUED, rec.state)
+            assertEquals(JobBus.STAGE_QUEUED, rec.stage)
+            assertEquals("restored-in", rec.spec.inputName)
+            assertTrue(events.last().any { it.id == restoredId && it.state == JobState.QUEUED })
+            assertTrue(JobBus.hasQueued())
+
+            // 清理:取消恢复的任务后不再是非终态
+            JobBus.cancel(restoredId)
+            assertTrue(events.last().none { it.id == restoredId })
+        } finally {
+            JobBus.setQueuePersistence(null)
+            created.forEach { JobBus.cancel(it) }
+        }
+    }
+
+    @Test
+    fun restoreSkipsExistingIdsAndPreservesOrder() {
+        JobBus.setQueuePersistence(null)
+        val existing = enqueueOne("existing-order")
+        val a = "ord-a-" + System.nanoTime()
+        val b = "ord-b-" + System.nanoTime()
+        try {
+            val restored = JobBus.restore(
+                listOf(
+                    JobBus.QueueEntry(a, spec("a"), JobState.QUEUED),
+                    JobBus.QueueEntry(existing, spec("ignored"), JobState.QUEUED),
+                    JobBus.QueueEntry(b, spec("b"), JobState.RUNNING),
+                )
+            )
+            assertEquals(listOf(a, b), restored)
+            val ids = JobBus.jobs.value.keys.toList()
+            assertTrue("恢复的任务应保持给定顺序且追加在末尾", ids.indexOf(a) < ids.indexOf(b))
+            assertEquals("existing-order", record(existing).spec.inputName)
+        } finally {
+            JobBus.cancel(a)
+            JobBus.cancel(b)
+            JobBus.cancel(existing)
+        }
+    }
 }

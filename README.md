@@ -9,11 +9,23 @@
 **实时 60fps 剪辑调色**，并转码为 **H.264 / H.265 / VP9 / ProRes 母版**；支持把一级调色与 **3D LUT（`.cube` / `.3dl`）**
 烘焙进画面或导出为通用 `.cube` 文件（33³ / 65³）。
 
-| 首页(选文件/格式) | 任务页(进度/取消) | 历史页(分享/许可) |
+当前应用底部为 4 个 Tab（Compose Material3 暗房主题，默认中文 / 英文 `values-en`）：
+
+| Tab | 主要能力 |
+|---|---|
+| 转码 | 多选文件 / RAW 探测、输出格式与质量、缩放 / 帧率、LUT（前后对比缩略图）、音频、输出目录、开始入队 |
+| 剪辑（Studio） | GLES 3.0 60fps 实时预览、RAW 线性显影、ColorGrade v2（Lift/Gamma/Gain 色轮 + 曲线）、HDR→SDR Hable、FilmFx、3D LUT / 预设 / `.cube` + `.recipe.json` 边车、裁剪 / 构图 / 变速 / 音频波形淡入淡出、示波器 / False Color / 斑马纹 / A/B 对比 |
+| 任务 | 前台服务队列进度、单个 / 整队取消、清除已完成；进程被杀后未完成任务自动恢复（`pending_jobs.json`） |
+| 历史 | 打开 / 分享 / 重试、复用完整剪辑与调色配方、开源许可与隐私说明 |
+
+<details>
+<summary>早期 3 Tab 界面截图（历史存档，不含「剪辑」Tab；新版 4 Tab 截图待真机补拍）</summary>
+
+| 首页 | 任务页 | 历史页 |
 |:---:|:---:|:---:|
 | ![Home](docs/store-media/01-home.png) | ![Jobs](docs/store-media/02-jobs.png) | ![History](docs/store-media/03-history.png) |
 
-> 注：上方商店截图仍为早期 3 Tab 界面，后续发版时将补充第 4 个「剪辑（Studio）」Tab 截图。
+</details>
 
 - 硬件编码优先(`h264_mediacodec` / `hevc_mediacodec`),软件兜底(`libx264` / `libx265`)
 - **剪辑与调色工作台（Studio Tab）**：GLES 3.0 实时 60fps 预览（普通视频走 MediaCodec 零拷贝 OES；`.mcraw` / DNG ZIP / ProRes 走常驻 RGBA16F 会话）
@@ -168,8 +180,11 @@ ProResForge/
 ├─ build.gradle.kts · settings.gradle.kts · gradle.properties
 ├─ gradle/                        # wrapper(版本随 AGP 升级同步)
 ├─ docs/
-│  ├─ INTERFACES.md               # 跨模块接口契约(JNI/spec/数据类)
-│  └─ store-media/                # 应用界面截图
+│  ├─ INTERFACES.md               # 跨模块接口契约(现行;历史实现已拆出)
+│  ├─ EXPERIMENTAL.md             # 实验特性/预留接缝状态表(默认关闭/待接入)
+│  ├─ history/                    # 历史架构归档(原 §10 LibRaw/dngzip.cpp 管线与实测复盘)
+│  ├─ RELEASE-SIGNING.md          # 发布签名说明
+│  └─ store-media/                # 应用界面截图(早期 3 Tab 存档)
 ├─ sample-luts/                   # identity/teal-orange/golden-hour 示例 LUT
 ├─ spec/spec_keys.json            # spec 键单一清单(键名/C++ 名/类型/说明/协议版本)
 ├─ testdata/golden/               # 跨语言色彩 golden 向量(C++ 参考实现生成,Rust/C++ 共消费)
@@ -234,8 +249,8 @@ ProResForge/
 
 - 4K 422 HQ(≈880Mbps)ProRes 解码是纯 CPU,老机器解 4K 可能不足 15fps → 优先硬编+中画质
 - `hevc_mediacodec` 10bit 仅部分 SoC 支持;不支持的设备回退 `libx265`(慢,但正确)
-- 队列只存在于内存(JobBus):进程被杀后未完成任务不恢复,但已完成的记录已写入历史;
-  通知栏/任务页可单个或整队取消
+- **队列恢复(P2)**:非终态任务(QUEUED/RUNNING)快照持久化到 `filesDir/pending_jobs.json`,进程被杀后下次启动自动恢复为 QUEUED 并拉起转码服务重跑(RUNNING 的半成品输出以 `rwt` 截断重写,失败/取消照常删除残文件);输入 URI 在选文件时持久化读权限。若 LUT 暂存文件已被系统清理,恢复后的任务按「LUT 无效」失败并清理输出。用户主动取消/正常停止仍会把剩余排队任务标为 CANCELLED 并写入历史;通知栏/任务页可单个或整队取消
+- **实验 / 预留特性**(GPU 零拷贝 `PRF_ENABLE_GPU_ZERO_COPY`、M3.5 Vulkan Dispatch、`HwSurfaceEncoder` / `HwMuxBridge`、x86_64 模拟器构建)默认关闭或未接入主路径,状态表见 [`docs/EXPERIMENTAL.md`](docs/EXPERIMENTAL.md)
 - **RAW 序列(`.mcraw` / DNG 序列 zip)已由内置 Rust NEON 条带融合引擎承担**:
   早期的 LibRaw + `dngzip.cpp` + `prores_ks` 管线已全面退役并移除(`crates/prf-dng-engine`
   负责纯 Rust ZIP64/DEFLATE、`.mcraw` 直读、Bayer CFA & LinearRaw 解码、Apple Log OETF、

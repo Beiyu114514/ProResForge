@@ -35,4 +35,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        // P2 队列恢复:冷启动时 Application 已在恢复未完成任务;若启动恢复被后台 FGS 限制
+        // 拦下(或服务被系统销毁后仍有 QUEUED),回到前台时再尝试拉起转码服务。
+        ProResForgeApp.resumePendingQueueIfNeeded(applicationContext)
+    }
 }
