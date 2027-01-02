@@ -281,10 +281,12 @@
     <string name="studio_original_badge">ORIGINAL</string>
     <string name="studio_split_compare">A/B Split</string>
     <string name="studio_zebra">Zebra</string>
+    <string name="studio_false_color">FC</string>
     <string name="studio_scope_off">Scope Off</string>
     <string name="studio_scope_hist">Histogram</string>
     <string name="studio_scope_wave">Waveform</string>
     <string name="studio_scope_parade">RGB Parade</string>
+    <string name="studio_scope_vector">Vectorscope</string>
     <string name="studio_undo">Undo</string>
     <string name="studio_redo">Redo</string>
     <string name="studio_reset_grade">Reset Grade</string>

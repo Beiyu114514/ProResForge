@@ -12,7 +12,16 @@ enum class ScopeMode {
     HISTOGRAM,
     WAVEFORM,
     RGB_PARADE,
+    VECTORSCOPE,
 }
+
+/** 矢量示波器 75% Rec.709 彩条靶点（归一化 Cb / Cr ∈ [-0.5, +0.5]）。 */
+data class VectorTarget(
+    val label: String,
+    val cb: Float,
+    val cr: Float,
+    val argb: Long,
+)
 
 /** 单帧示波器统计快照（由 256x144 PBO 异步回读计算，<0.5ms）。 */
 data class ScopeData(
@@ -28,6 +37,8 @@ data class ScopeData(
     val paradeR: ByteArray,
     val paradeG: ByteArray,
     val paradeB: ByteArray,
+    val vectorSize: Int,
+    val vectorGrid: ByteArray,
     val clippedHighPct: Float,
     val crushedBlackPct: Float,
 )
@@ -49,9 +60,36 @@ object ScopeCalculator {
     const val WAVE_COLS = 128
     const val WAVE_ROWS = 64
     const val PARADE_COLS = 64
+    const val VECTOR_SIZE = 96
+
+    /** NTSC / 广播级肤色参考线（I-line，位于 -Cb/+Cr 第二象限，123°）。 */
+    const val SKIN_LINE_CB = -0.544639f
+    const val SKIN_LINE_CR = 0.838671f
+
+    /** Rec.709 75% 标准彩条矢量靶点（供 Vectorscope 叠加校验）。 */
+    val REC709_TARGETS_75: List<VectorTarget> = listOf(
+        rgbToTarget("R", 0.75f, 0f, 0f, 0xFFF87171L),
+        rgbToTarget("Mg", 0.75f, 0f, 0.75f, 0xFFE879F9L),
+        rgbToTarget("B", 0f, 0f, 0.75f, 0xFF60A5FAL),
+        rgbToTarget("Cy", 0f, 0.75f, 0.75f, 0xFF22D3EEL),
+        rgbToTarget("G", 0f, 0.75f, 0f, 0xFF34D399L),
+        rgbToTarget("Yl", 0.75f, 0.75f, 0f, 0xFFFACC15L),
+    )
+
+    /** Rec.709 RGB [0..1] → (Cb, Cr) ∈ [-0.5, +0.5]。 */
+    fun rgbToCbCr709(r: Float, g: Float, b: Float): Pair<Float, Float> {
+        val cb = -0.114572f * r - 0.385428f * g + 0.500000f * b
+        val cr = 0.500000f * r - 0.454153f * g - 0.045847f * b
+        return cb to cr
+    }
+
+    private fun rgbToTarget(label: String, r: Float, g: Float, b: Float, argb: Long): VectorTarget {
+        val (cb, cr) = rgbToCbCr709(r, g, b)
+        return VectorTarget(label, cb, cr, argb)
+    }
 
     /**
-     * 从紧凑 RGBA8 像素数组计算直方图、亮度波形、RGB Parade 与过曝/死黑占比。
+     * 从紧凑 RGBA8 像素数组计算直方图、亮度波形、RGB Parade、矢量示波器与过曝/死黑占比。
      */
     fun computeFromRgba8(
         rgba: ByteArray,
@@ -68,6 +106,7 @@ object ScopeCalculator {
         val prAcc = IntArray(PARADE_COLS * WAVE_ROWS)
         val pgAcc = IntArray(PARADE_COLS * WAVE_ROWS)
         val pbAcc = IntArray(PARADE_COLS * WAVE_ROWS)
+        val vecAcc = IntArray(VECTOR_SIZE * VECTOR_SIZE)
 
         if (width <= 0 || height <= 0 || rgba.size < height * stride) {
             return empty()
@@ -106,6 +145,16 @@ object ScopeCalculator {
                 prAcc[ry * PARADE_COLS + px]++
                 pgAcc[gy * PARADE_COLS + px]++
                 pbAcc[by * PARADE_COLS + px]++
+
+                // Rec.709 (Cb, Cr) -> 矢量示波器（+Cb 右，+Cr 上）
+                val rf = r * (1f / 255f)
+                val gf = g * (1f / 255f)
+                val bf = b * (1f / 255f)
+                val cb = -0.114572f * rf - 0.385428f * gf + 0.500000f * bf
+                val cr = 0.500000f * rf - 0.454153f * gf - 0.045847f * bf
+                val vx = ((cb + 0.5f) * (VECTOR_SIZE - 1)).toInt().coerceIn(0, VECTOR_SIZE - 1)
+                val vy = ((0.5f - cr) * (VECTOR_SIZE - 1)).toInt().coerceIn(0, VECTOR_SIZE - 1)
+                vecAcc[vy * VECTOR_SIZE + vx]++
             }
         }
 
@@ -133,6 +182,24 @@ object ScopeCalculator {
             return out
         }
 
+        fun normalizeVectorDensity(acc: IntArray): ByteArray {
+            val out = ByteArray(acc.size)
+            var peak = 1
+            for (v in acc) {
+                if (v > peak) peak = v
+            }
+            // 对数压缩增强低密度肤色云簇的可见度，避免中心灰点压扁色度分布
+            val denom = kotlin.math.ln(1f + peak.toFloat()).coerceAtLeast(1f)
+            for (i in acc.indices) {
+                val v = acc[i]
+                if (v > 0) {
+                    val norm = ((kotlin.math.ln(1f + v.toFloat()) / denom) * 255f).toInt().coerceIn(40, 255)
+                    out[i] = norm.toByte()
+                }
+            }
+            return out
+        }
+
         return ScopeData(
             histR = hr,
             histG = hg,
@@ -146,6 +213,8 @@ object ScopeCalculator {
             paradeR = normalizeDensity(prAcc, PARADE_COLS),
             paradeG = normalizeDensity(pgAcc, PARADE_COLS),
             paradeB = normalizeDensity(pbAcc, PARADE_COLS),
+            vectorSize = VECTOR_SIZE,
+            vectorGrid = normalizeVectorDensity(vecAcc),
             clippedHighPct = (clipped * 100f) / total.coerceAtLeast(1),
             crushedBlackPct = (crushed * 100f) / total.coerceAtLeast(1),
         )
@@ -164,6 +233,8 @@ object ScopeCalculator {
         paradeR = ByteArray(PARADE_COLS * WAVE_ROWS),
         paradeG = ByteArray(PARADE_COLS * WAVE_ROWS),
         paradeB = ByteArray(PARADE_COLS * WAVE_ROWS),
+        vectorSize = VECTOR_SIZE,
+        vectorGrid = ByteArray(VECTOR_SIZE * VECTOR_SIZE),
         clippedHighPct = 0f,
         crushedBlackPct = 0f,
     )

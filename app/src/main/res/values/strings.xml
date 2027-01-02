@@ -292,10 +292,12 @@
     <string name="studio_original_badge">原画面</string>
     <string name="studio_split_compare">A/B 对比</string>
     <string name="studio_zebra">斑马纹</string>
+    <string name="studio_false_color">伪色</string>
     <string name="studio_scope_off">示波器关</string>
     <string name="studio_scope_hist">直方图</string>
     <string name="studio_scope_wave">亮度波形</string>
     <string name="studio_scope_parade">RGB 分量</string>
+    <string name="studio_scope_vector">矢量图</string>
     <string name="studio_undo">撤销</string>
     <string name="studio_redo">重做</string>
     <string name="studio_reset_grade">重置调色</string>

@@ -105,12 +105,14 @@ import com.proresforge.app.data.DngMap
 import com.proresforge.app.data.DngQuality
 import com.proresforge.app.data.GradePreset
 import com.proresforge.app.data.SpeedMode
+import com.proresforge.app.studio.ScopeCalculator
 import com.proresforge.app.studio.ScopeData
 import com.proresforge.app.studio.ScopeMode
 import com.proresforge.app.ui.theme.DarkroomTheme
 import com.proresforge.app.ui.theme.MonoSpecStyle
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -637,6 +639,7 @@ private fun StudioGlMonitorViewport(
                         ScopeMode.HISTOGRAM -> R.string.studio_scope_hist
                         ScopeMode.WAVEFORM -> R.string.studio_scope_wave
                         ScopeMode.RGB_PARADE -> R.string.studio_scope_parade
+                        ScopeMode.VECTORSCOPE -> R.string.studio_scope_vector
                     },
                 )
                 StudioHudChip(
@@ -644,6 +647,12 @@ private fun StudioGlMonitorViewport(
                     label = scopeLabel,
                     active = state.scopeMode != ScopeMode.OFF,
                     onClick = studioVm::cycleScopeMode,
+                )
+                StudioHudChip(
+                    iconRes = null,
+                    label = stringResource(R.string.studio_false_color),
+                    active = state.falseColorEnabled,
+                    onClick = studioVm::toggleFalseColor,
                 )
                 StudioHudChip(
                     iconRes = null,
@@ -658,6 +667,15 @@ private fun StudioGlMonitorViewport(
                     onClick = studioVm::toggleSplitCompare,
                 )
             }
+        }
+
+        // False Color IRE Exposure Legend (left edge when active)
+        if (state.falseColorEnabled && !state.bypassGrade) {
+            FalseColorLegendBar(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 8.dp),
+            )
         }
 
         // Live Scope Overlay (bottom-left above hold button, non-intrusive translucent darkroom scope)
@@ -760,8 +778,53 @@ private fun StudioHudChip(
 }
 
 // =========================================================================
-// Live Scopes Canvas (Histogram / Luma Waveform / RGB Parade)
+// Live Scopes Canvas (Histogram / Luma Waveform / RGB Parade / Vectorscope)
+// + ARRI/SmallHD-style False Color IRE Legend Bar
 // =========================================================================
+@Composable
+private fun FalseColorLegendBar(modifier: Modifier = Modifier) {
+    val bands = remember {
+        listOf(
+            "100" to Color(0xFFF01A1A),
+            "92" to Color(0xFFFA731A),
+            "84" to Color(0xFFFADB29),
+            "60" to Color(0xFFF573AD),
+            "42" to Color(0xFF2EC74D),
+            "16" to Color(0xFF1FB8DB),
+            "6" to Color(0xFF1A40D9),
+            "0" to Color(0xFF6B14AD),
+        )
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xC80A0B0E))
+            .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(6.dp))
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        bands.forEach { (ire, color) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 8.dp, height = 7.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(color),
+                )
+                Text(
+                    text = ire,
+                    style = MonoSpecStyle.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize * 0.78f),
+                    color = Color(0xFFE5E9F0),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ScopeOverlayCard(
     mode: ScopeMode,
@@ -769,9 +832,10 @@ private fun ScopeOverlayCard(
     modifier: Modifier = Modifier,
 ) {
     val ext = DarkroomTheme.colors
+    val isVector = mode == ScopeMode.VECTORSCOPE
     Column(
         modifier = modifier
-            .width(168.dp)
+            .width(if (isVector) 126.dp else 168.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xD90A0B0E))
             .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
@@ -781,19 +845,21 @@ private fun ScopeOverlayCard(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(68.dp),
+                .height(if (isVector) 114.dp else 68.dp),
         ) {
             val w = size.width
             val h = size.height
-            // Graticule IRE 25 / 50 / 75 lines
-            for (g in 1..3) {
-                val gy = h * (g / 4f)
-                drawLine(
-                    color = Color(0x24FFFFFF),
-                    start = Offset(0f, gy),
-                    end = Offset(w, gy),
-                    strokeWidth = 1f,
-                )
+            if (!isVector) {
+                // Graticule IRE 25 / 50 / 75 lines
+                for (g in 1..3) {
+                    val gy = h * (g / 4f)
+                    drawLine(
+                        color = Color(0x24FFFFFF),
+                        start = Offset(0f, gy),
+                        end = Offset(w, gy),
+                        strokeWidth = 1f,
+                    )
+                }
             }
 
             when (mode) {
@@ -867,6 +933,72 @@ private fun ScopeOverlayCard(
                     // Lane separators
                     drawLine(Color(0x33FFFFFF), Offset(laneW, 0f), Offset(laneW, h), 1f)
                     drawLine(Color(0x33FFFFFF), Offset(laneW * 2f, 0f), Offset(laneW * 2f, h), 1f)
+                }
+
+                ScopeMode.VECTORSCOPE -> {
+                    val dim = min(w, h)
+                    val cx = w * 0.5f
+                    val cy = h * 0.5f
+                    val radius = dim * 0.48f
+
+                    // Outer & inner saturation rings (50% / 75% / 100%)
+                    for (rf in floatArrayOf(0.50f, 0.75f, 1.0f)) {
+                        drawCircle(
+                            color = Color(0x28FFFFFF),
+                            radius = radius * rf,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = if (rf == 1.0f) 1.2f else 0.9f),
+                        )
+                    }
+                    // Crosshair axes (Cb / Cr)
+                    drawLine(Color(0x26FFFFFF), Offset(cx - radius, cy), Offset(cx + radius, cy), 0.9f)
+                    drawLine(Color(0x26FFFFFF), Offset(cx, cy - radius), Offset(cx, cy + radius), 0.9f)
+
+                    // NTSC 123° Skin-Tone I-line (subtle amber)
+                    drawLine(
+                        color = Color(0xAAFF7A1A),
+                        start = Offset(cx, cy),
+                        end = Offset(
+                            cx + ScopeCalculator.SKIN_LINE_CB * radius,
+                            cy - ScopeCalculator.SKIN_LINE_CR * radius,
+                        ),
+                        strokeWidth = 1.4f,
+                    )
+
+                    // 75% Rec.709 color-bar target boxes (R, Mg, B, Cy, G, Yl)
+                    val boxHalf = 3.2f
+                    ScopeCalculator.REC709_TARGETS_75.forEach { t ->
+                        val tx = cx + (t.cb / 0.5f) * radius
+                        val ty = cy - (t.cr / 0.5f) * radius
+                        drawRect(
+                            color = Color(t.argb).copy(alpha = 0.8f),
+                            topLeft = Offset(tx - boxHalf, ty - boxHalf),
+                            size = Size(boxHalf * 2f, boxHalf * 2f),
+                            style = Stroke(width = 1.2f),
+                        )
+                    }
+
+                    // Log-compressed Cb/Cr density cloud
+                    val n = data.vectorSize
+                    if (n > 0 && data.vectorGrid.size >= n * n) {
+                        val cell = (radius * 2f) / n.toFloat()
+                        val ox = cx - radius
+                        val oy = cy - radius
+                        for (vy in 0 until n) {
+                            val rowOff = vy * n
+                            for (vx in 0 until n) {
+                                val v = data.vectorGrid[rowOff + vx].toInt() and 0xFF
+                                if (v > 0) {
+                                    val alpha = (v / 255f).coerceIn(0.22f, 0.95f)
+                                    drawRect(
+                                        color = Color(0xFFE5F9F0).copy(alpha = alpha),
+                                        topLeft = Offset(ox + vx * cell, oy + vy * cell),
+                                        size = Size(cell + 0.6f, cell + 0.6f),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 ScopeMode.OFF -> Unit

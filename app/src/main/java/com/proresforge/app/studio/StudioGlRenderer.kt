@@ -40,6 +40,7 @@ data class StudioRenderParams(
     val bypassGrade: Boolean = false,
     val zebraEnabled: Boolean = false,
     val zebraThreshold: Float = 0.96f,
+    val falseColorEnabled: Boolean = false,
     val scopeMode: ScopeMode = ScopeMode.OFF,
 )
 
@@ -549,7 +550,11 @@ class StudioGlRenderer(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(prog, "uSplitX"), p.splitX.coerceIn(0.05f, 0.95f))
         GLES30.glUniform1f(
             GLES30.glGetUniformLocation(prog, "uZebraThresh"),
-            if (!forScope && p.zebraEnabled) p.zebraThreshold else 2.0f,
+            if (!forScope && p.zebraEnabled && !p.falseColorEnabled) p.zebraThreshold else 2.0f,
+        )
+        GLES30.glUniform1i(
+            GLES30.glGetUniformLocation(prog, "uFalseColor"),
+            if (!forScope && p.falseColorEnabled) 1 else 0,
         )
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
@@ -733,6 +738,7 @@ uniform vec3 uLutMax;
 uniform int uSplitMode;   // 0=graded, 1=A/B split, 2=full bypass (original)
 uniform float uSplitX;
 uniform float uZebraThresh;
+uniform int uFalseColor;
 
 vec2 transformUv(vec2 uv) {
     // 1. Crop window
@@ -906,8 +912,30 @@ vec4 shadePixel(vec3 srcRgb) {
             rgb = clamp(mix(rgb, graded, uLutInt), 0.0, 1.0);
         }
     }
-    // Overexposure Zebra overlay (display pass only)
-    if (uZebraThresh <= 1.0 && max(rgb.r, max(rgb.g, rgb.b)) >= uZebraThresh) {
+    // ARRI/SmallHD-style Rec.709 IRE False Color exposure map (display pass only)
+    if (uFalseColor != 0 && !showOriginal) {
+        float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        if (y < 0.03) {
+            rgb = vec3(0.42, 0.08, 0.68);      // 0-3 IRE crushed black (Purple)
+        } else if (y < 0.10) {
+            rgb = vec3(0.10, 0.25, 0.85);      // 3-10 IRE deep shadow (Blue)
+        } else if (y < 0.22) {
+            rgb = vec3(0.12, 0.72, 0.86);      // 10-22 IRE shadow (Cyan)
+        } else if (y >= 0.38 && y <= 0.46) {
+            rgb = vec3(0.18, 0.78, 0.30);      // 38-46 IRE 18% middle gray (Green)
+        } else if (y >= 0.56 && y <= 0.64) {
+            rgb = vec3(0.96, 0.45, 0.68);      // 56-64 IRE skin tone key (Pink)
+        } else if (y >= 0.78 && y < 0.90) {
+            rgb = vec3(0.98, 0.86, 0.16);      // 78-90 IRE highlight (Yellow)
+        } else if (y >= 0.90 && y < 0.97) {
+            rgb = vec3(0.98, 0.45, 0.10);      // 90-97 IRE near-clip (Orange)
+        } else if (y >= 0.97) {
+            rgb = vec3(0.94, 0.10, 0.10);      // 97-100+ IRE clipped (Red)
+        } else {
+            rgb = vec3(y);                     // Neutral luminance context
+        }
+    } else if (uZebraThresh <= 1.0 && max(rgb.r, max(rgb.g, rgb.b)) >= uZebraThresh) {
+        // Overexposure Zebra overlay (display pass only)
         float stripe = mod(floor(gl_FragCoord.x + gl_FragCoord.y), 10.0);
         if (stripe < 4.0) {
             rgb = mix(rgb, vec3(1.0, 0.35, 0.10), 0.65);

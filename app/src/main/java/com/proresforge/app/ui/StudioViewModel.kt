@@ -72,6 +72,7 @@ data class StudioUiState(
     val scopeMode: ScopeMode = ScopeMode.OFF,
     val scopeData: ScopeData = ScopeCalculator.empty(),
     val zebraEnabled: Boolean = false,
+    val falseColorEnabled: Boolean = false,
     val splitCompare: Boolean = false,
     val splitX: Float = 0.5f,
     val bypassGrade: Boolean = false,
@@ -688,14 +689,20 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             ScopeMode.OFF -> ScopeMode.HISTOGRAM
             ScopeMode.HISTOGRAM -> ScopeMode.WAVEFORM
             ScopeMode.WAVEFORM -> ScopeMode.RGB_PARADE
-            ScopeMode.RGB_PARADE -> ScopeMode.OFF
+            ScopeMode.RGB_PARADE -> ScopeMode.VECTORSCOPE
+            ScopeMode.VECTORSCOPE -> ScopeMode.OFF
         }
         _state.update { it.copy(scopeMode = next) }
         pushRenderParams()
     }
 
     fun toggleZebra() {
-        _state.update { it.copy(zebraEnabled = !it.zebraEnabled) }
+        _state.update { it.copy(zebraEnabled = !it.zebraEnabled, falseColorEnabled = if (!it.zebraEnabled) false else it.falseColorEnabled) }
+        pushRenderParams()
+    }
+
+    fun toggleFalseColor() {
+        _state.update { it.copy(falseColorEnabled = !it.falseColorEnabled, zebraEnabled = if (!it.falseColorEnabled) false else it.zebraEnabled) }
         pushRenderParams()
     }
 
@@ -796,6 +803,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 splitX = st.splitX,
                 bypassGrade = st.bypassGrade,
                 zebraEnabled = st.zebraEnabled,
+                falseColorEnabled = st.falseColorEnabled,
                 scopeMode = st.scopeMode,
             ),
         )

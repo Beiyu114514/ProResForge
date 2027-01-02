@@ -82,4 +82,36 @@ class ScopeCalculatorTest {
         assertTrue(warm[0] > warm[2])
         assertTrue(abs(warm[1] - luma) < 0.3f)
     }
+
+    @Test
+    fun vectorscopeMapsNeutralCenterAndSkinToneUpperLeftQuadrant() {
+        // Pure neutral gray -> (Cb=0, Cr=0) center bin
+        val (nCb, nCr) = ScopeCalculator.rgbToCbCr709(0.5f, 0.5f, 0.5f)
+        assertEquals(0f, nCb, 1e-4f)
+        assertEquals(0f, nCr, 1e-4f)
+
+        // Typical skin tone -> -Cb, +Cr (upper-left quadrant near 123° I-line)
+        val (sCb, sCr) = ScopeCalculator.rgbToCbCr709(0.82f, 0.60f, 0.45f)
+        assertTrue("Expected skin Cb < 0, got $sCb", sCb < 0f)
+        assertTrue("Expected skin Cr > 0, got $sCr", sCr > 0f)
+
+        // Populate a 2x2 solid skin-tone frame and verify vectorGrid hits upper-left quadrant
+        val rgba = ByteArray(2 * 2 * 4)
+        for (i in 0 until 4) {
+            rgba[i * 4] = 209.toByte()
+            rgba[i * 4 + 1] = 153.toByte()
+            rgba[i * 4 + 2] = 115.toByte()
+            rgba[i * 4 + 3] = 255.toByte()
+        }
+        val data = ScopeCalculator.computeFromRgba8(rgba, 2, 2)
+        val n = data.vectorSize
+        var hitUpperLeft = false
+        for (vy in 0 until n / 2) {
+            for (vx in 0 until n / 2) {
+                if ((data.vectorGrid[vy * n + vx].toInt() and 0xFF) > 0) hitUpperLeft = true
+            }
+        }
+        assertTrue("Skin tone must populate upper-left vectorscope quadrant", hitUpperLeft)
+        assertEquals(6, ScopeCalculator.REC709_TARGETS_75.size)
+    }
 }
