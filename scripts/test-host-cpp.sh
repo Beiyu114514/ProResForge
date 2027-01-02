@@ -186,7 +186,70 @@ static void test_filtergraph() {
         "", "applelog", "lanczos", "/tmp/look.3dl", 1.0,
         30, 1, "yuv420p", 8, 0, false, 1920, 1080, false, false);
     assert(g_vid == "[in]setsar=1,format=yuv420p,format=gbrp,lut3d=file=/tmp/look.3dl:interp=tetrahedral,format=yuv420p,fps=30/1[out]");
-    std::printf("[ok] pf_filtergraph\n");
+
+    // 5) Studio 剪辑 spec 解析 + 偶数像素裁切 + atempo 级联 + 音频 DSP + 视频滤镜图
+    {
+        assert(!pf_parse_trim("").active);
+        assert(!pf_parse_trim("0,0").active);
+        assert(!pf_parse_trim("5000000,3000000").active); // end <= start 拒绝
+        const auto tr = pf_parse_trim("1500000,8500000");
+        assert(tr.active && tr.start_us == 1500000 && tr.end_us == 8500000);
+        const auto tr_open = pf_parse_trim("2000000,0");
+        assert(tr_open.active && tr_open.start_us == 2000000 && tr_open.end_us == 0);
+
+        assert(!pf_parse_crop("0,0,1,1").active);
+        const auto cr = pf_parse_crop("0.125,0.1,0.75,0.8");
+        assert(cr.active && std::fabs(cr.x - 0.125) < 1e-6 && std::fabs(cr.w - 0.75) < 1e-6);
+        int cx = 0, cy = 0, cw = 0, ch = 0;
+        assert(pf_compute_crop_rect(1921, 1081, cr, cx, cy, cw, ch));
+        assert((cx % 2) == 0 && (cy % 2) == 0 && (cw % 2) == 0 && (ch % 2) == 0);
+        assert(cx + cw <= 1921 && cy + ch <= 1081);
+
+        assert(!pf_parse_xform("0,0,0,0.0").active);
+        const auto xf = pf_parse_xform("90,1,0,-3.5");
+        assert(xf.active && xf.extra_rotate_deg == 90 && xf.flip_h && !xf.flip_v);
+        assert(std::fabs(xf.straighten_deg + 3.5) < 1e-6);
+
+        assert(!pf_parse_speed("1.0,retime").active);
+        const auto sp_slow = pf_parse_speed("0.25,retime");
+        assert(sp_slow.active && !sp_slow.conform && std::fabs(sp_slow.factor - 0.25) < 1e-6);
+        const auto sp_conf = pf_parse_speed("0.5,conform");
+        assert(sp_conf.active && sp_conf.conform && std::fabs(sp_conf.factor - 0.5) < 1e-6);
+
+        assert(pf_build_atempo_chain(1.0).empty());
+        assert(pf_build_atempo_chain(0.25) == "atempo=0.5000,atempo=0.5000");
+        assert(pf_build_atempo_chain(4.0) == "atempo=2.0000,atempo=2.0000");
+        assert(pf_build_atempo_chain(1.5) == "atempo=1.5000");
+
+        assert(!pf_parse_audio_gain("0,0,0").active);
+        const auto ag = pf_parse_audio_gain("-6.0,500,1000");
+        assert(ag.active && std::fabs(ag.gain_db + 6.0) < 1e-6 && ag.fade_in_ms == 500 && ag.fade_out_ms == 1000);
+        const std::string af = pf_build_audio_filter_descr(ag, sp_slow, 10000000LL);
+        assert(af == "atempo=0.5000,atempo=0.5000,volume=-6.00dB,afade=t=in:st=0:d=0.500,afade=t=out:st=9.000:d=1.000");
+
+        // 视频滤镜图叠加旋转+镜像+拉直+裁切+重定时变速
+        PfEditSpec ed;
+        ed.xform = xf;
+        ed.crop = cr;
+        ed.crop_px_x = 120; ed.crop_px_y = 60; ed.crop_px_w = 1280; ed.crop_px_h = 720;
+        ed.speed = pf_parse_speed("2.0,retime");
+        const std::string g_ed = pf_build_transcode_filter_descr(
+            "mcraw", "applelog", "lanczos", "", 0.0,
+            24, 1, "yuv422p10le", 10, 90, false, 1280, 720, true, false, &ed);
+        // 90(container) + 90(extra) = 180 -> hflip,vflip
+        assert(g_ed.find("[in]hflip,vflip,hflip,rotate=") == 0);
+        assert(g_ed.find("crop=1280:720:120:60,setsar=1,scale=out_color_matrix=bt2020nc,format=yuv422p10le,setpts=PTS/2.000000,fps=24/1[out]") != std::string::npos);
+
+        // RAW conform 模式不插 setpts 和冗余 fps 滤镜
+        PfEditSpec ed_conf;
+        ed_conf.speed = sp_conf;
+        const std::string g_conf = pf_build_transcode_filter_descr(
+            "mcraw", "applelog", "lanczos", "", 0.0,
+            24, 1, "yuv422p10le", 10, 0, false, 1920, 1080, true, false, &ed_conf);
+        assert(g_conf.find("setpts=") == std::string::npos);
+        assert(g_conf.find("fps=") == std::string::npos);
+    }
+    std::printf("[ok] pf_filtergraph (+ studio edit parsers & audio/video graphs)\n");
 }
 
 static void test_queues() {

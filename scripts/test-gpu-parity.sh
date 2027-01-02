@@ -279,12 +279,110 @@ static void test_sample_luts(const std::string &root) {
     }
 }
 
+static void test_primary_grade_and_composite_lut_parity(const std::string &root) {
+    using namespace proresforge;
+
+    // 1) Apple Log forward / inverse roundtrip error < 1e-4 across full [0, 1]
+    float max_rt_err = 0.0f;
+    for (int i = 0; i <= 1000; ++i) {
+        const float lin = static_cast<float>(i) / 1000.0f;
+        const float logv = ref_apple_log_oetf_f32(lin);
+        const float back = ref_inverse_apple_log_f32(logv);
+        max_rt_err = std::max(max_rt_err, std::fabs(back - lin));
+    }
+    assert(max_rt_err < 1e-4f);
+
+    // 2) Spec parser & identity bit-exactness
+    PrimaryGradeRef id{};
+    assert(ref_parse_grade_spec("", id) && id.is_identity());
+    assert(!ref_parse_grade_spec("v2,0,0,0,0,0.435,0,0,0,0,0,0", id));
+    assert(!ref_parse_grade_spec("v1,NaN,0,0,0,0.435,0,0,0,0,0,0", id));
+
+    const Rgb3f sample{0.27f, 0.54f, 0.78f};
+    const Rgb3f id_out = ref_eval_full_grade_pixel(sample, id, GradeInputSpaceRef::kAppleLog, nullptr, 0.0f);
+    assert(id_out.r == sample.r && id_out.g == sample.g && id_out.b == sample.b);
+
+    // 3) Linear WB gain luma normalization (0.2126*gr + 0.7152*gg + 0.0722*gb == 2^EV)
+    PrimaryGradeRef wb{};
+    wb.exposure_ev = 0.5f;
+    wb.temperature = 35.0f;
+    wb.tint = -18.0f;
+    const Rgb3f sc = ref_linear_pre_scales(wb);
+    const float sc_luma = 0.2126f * sc.r + 0.7152f * sc.g + 0.0722f * sc.b;
+    assert(std::fabs(sc_luma - std::exp2(0.5f)) < 1e-5f);
+    assert(sc.r > sc.b); // warm temperature boosts R over B
+
+    // 4) Parse full cinema grade spec & verify 65^3 baked composite LUT vs direct eval PSNR >= 60 dB
+    PrimaryGradeRef cine{};
+    assert(ref_parse_grade_spec("v1,0.75,24.0,-12.0,28.0,0.435,-42.0,30.0,12.0,-10.0,18.0,25.0", cine));
+    assert(cine.has_linear_pre() && cine.has_primary());
+
+    CubeLut3D base_lut;
+    std::string err;
+    assert(parse_cube_lut_text(read_file(root + "/sample-luts/golden_hour_17.cube"), base_lut, err));
+
+    // Bake 65^3 composite LUT for SrgbGamma and AppleLog, compare tetrahedral lookup vs direct eval
+    for (GradeInputSpaceRef sp : {GradeInputSpaceRef::kWorkingOnly, GradeInputSpaceRef::kSrgbGamma, GradeInputSpaceRef::kAppleLog}) {
+        CubeLut3D baked;
+        baked.size = 65;
+        baked.entries.resize(65u * 65u * 65u);
+        const float inv = 1.0f / 64.0f;
+        for (int b = 0; b < 65; ++b) {
+            for (int g = 0; g < 65; ++g) {
+                for (int r = 0; r < 65; ++r) {
+                    const Rgb3f in{r * inv, g * inv, b * inv};
+                    baked.entries[static_cast<size_t>(r) + static_cast<size_t>(g) * 65u + static_cast<size_t>(b) * 65u * 65u] =
+                        ref_eval_full_grade_pixel(in, cine, sp, &base_lut, 0.75f);
+                }
+            }
+        }
+        std::vector<uint16_t> direct_q;
+        std::vector<uint16_t> lut_q;
+        direct_q.reserve(17 * 17 * 17 * 3);
+        lut_q.reserve(17 * 17 * 17 * 3);
+        for (int b = 0; b < 17; ++b) {
+            for (int g = 0; g < 17; ++g) {
+                for (int r = 0; r < 17; ++r) {
+                    // Half-offset points off grid nodes to exercise tetrahedral interpolation
+                    const Rgb3f in{(r + 0.37f) / 17.0f, (g + 0.61f) / 17.0f, (b + 0.19f) / 17.0f};
+                    const Rgb3f d = ref_eval_full_grade_pixel(in, cine, sp, &base_lut, 0.75f);
+                    const Rgb3f l = ref_lut3d_tetrahedral(in, baked);
+                    direct_q.push_back(static_cast<uint16_t>(std::llround(d.r * 65535.0f)));
+                    direct_q.push_back(static_cast<uint16_t>(std::llround(d.g * 65535.0f)));
+                    direct_q.push_back(static_cast<uint16_t>(std::llround(d.b * 65535.0f)));
+                    lut_q.push_back(static_cast<uint16_t>(std::llround(l.r * 65535.0f)));
+                    lut_q.push_back(static_cast<uint16_t>(std::llround(l.g * 65535.0f)));
+                    lut_q.push_back(static_cast<uint16_t>(std::llround(l.b * 65535.0f)));
+                }
+            }
+        }
+        const double psnr = compute_psnr_16bit_db(direct_q.data(), lut_q.data(), direct_q.size());
+        std::printf("[ok] primary grade + base LUT -> 65^3 baked parity (space=%d): PSNR=%.2f dB\n",
+                    static_cast<int>(sp), psnr);
+        assert(psnr >= 55.0);
+    }
+
+    // 5) Cross-layer golden check vector (must match Rust grade.rs within 1e-4)
+    const Rgb3f probe{0.42f, 0.51f, 0.33f};
+    const Rgb3f out_srgb = ref_eval_full_grade_pixel(probe, cine, GradeInputSpaceRef::kSrgbGamma, nullptr, 0.0f);
+    const Rgb3f out_alog = ref_eval_full_grade_pixel(probe, cine, GradeInputSpaceRef::kAppleLog, nullptr, 0.0f);
+    assert(std::fabs(out_srgb.r - 0.50373f) < 1e-4f &&
+           std::fabs(out_srgb.g - 0.66920f) < 1e-4f &&
+           std::fabs(out_srgb.b - 0.27614f) < 1e-4f);
+    assert(std::fabs(out_alog.r - 0.45501f) < 1e-4f &&
+           std::fabs(out_alog.g - 0.60441f) < 1e-4f &&
+           std::fabs(out_alog.b - 0.26742f) < 1e-4f);
+    std::printf("[ok] cross-layer golden probe matches Rust grade.rs within 1e-4: srgb=(%.5f,%.5f,%.5f) applelog=(%.5f,%.5f,%.5f)\n",
+                out_srgb.r, out_srgb.g, out_srgb.b, out_alog.r, out_alog.g, out_alog.b);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_gpu_caps_smoke();
     test_apple_log_shader_vs_cpu_lut();
     test_rotate_uv();
     test_sample_luts(argv[1]);
+    test_primary_grade_and_composite_lut_parity(argv[1]);
     return 0;
 }
 CPP

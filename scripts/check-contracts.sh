@@ -28,16 +28,17 @@ for f in "$nativelib" "$cmake" "$iface" "$gradle" "$strspec" "$proguard"; do
 done
 
 # ---------------------------------------------------------------------------
-# 1) JNI 入口:native-lib.cpp 的定义数与 INTERFACES 列举数一致(历史上 4→5→6 漏过两次)
+# 1) JNI 入口:native-lib.cpp 的定义数与 INTERFACES 列举数一致(历史上 4→5→6→10 漏过多次)
 # ---------------------------------------------------------------------------
 jni_names=$(grep -o 'Java_com_proresforge_app_engine_FFmpeg_[A-Za-z0-9_]*' "$nativelib" | sort -u)
 jni_defs=$(grep -cE '^Java_com_proresforge_app_engine_FFmpeg_[A-Za-z0-9_]*\(' "$nativelib")
-if [[ "$jni_defs" -eq 6 ]]; then
-    ok "JNI 入口 6 个: $(echo "$jni_names" | tr '\n' ' ')"
+if [[ "$jni_defs" -eq 10 ]]; then
+    ok "JNI 入口 10 个: $(echo "$jni_names" | tr '\n' ' ')"
 else
-    bad "JNI 定义数异常: $jni_defs(期望 6;scripts/check-contracts.sh 与 INTERFACES §2 要同步改)"
+    bad "JNI 定义数异常: $jni_defs(期望 10;scripts/check-contracts.sh 与 INTERFACES §2 要同步改)"
 fi
-for n in nativeRun nativeCancel nativeInfo nativePreview initNativeLogging clearPendingCancel; do
+for n in nativeRun nativeCancel nativeInfo nativePreview initNativeLogging clearPendingCancel \
+         nativeOpenStudioSession nativeReadStudioFrame nativeCloseStudioSession nativeBakeCubeLut; do
     if ! grep -q "Java_com_proresforge_app_engine_FFmpeg_${n}(" "$nativelib"; then
         bad "native-lib.cpp 缺 JNI 函数 ${n}(INTERFACES §2 契约要求它在)"
     fi
@@ -46,8 +47,9 @@ for n in nativeRun nativeCancel nativeInfo nativePreview initNativeLogging clear
         bad "FFmpeg.kt 缺 external fun ${n}()(C 侧有定义,Kotlin 侧漏声明)"
     fi
 done
-# proguard 注释要覆盖全部 6 个
-for n in nativeRun nativeCancel nativeInfo nativePreview initNativeLogging clearPendingCancel; do
+# proguard 注释要覆盖全部 10 个
+for n in nativeRun nativeCancel nativeInfo nativePreview initNativeLogging clearPendingCancel \
+         nativeOpenStudioSession nativeReadStudioFrame nativeCloseStudioSession nativeBakeCubeLut; do
     grep -q "$n" "$proguard" || bad "proguard-rules.pro 注释漏 JNI 符号 $n"
 done
 
@@ -66,10 +68,16 @@ missing=""
 for s in $cmake_srcs; do
     echo "$iface_srcs" | grep -qx "$s" || missing="$missing $s"
 done
-[[ -z "$missing" ]] && ok "CMake 源清单与 INTERFACES §1 一致:$cmake_srcs" \
-                   || bad "INTERFACES.md 未提到 CMake 源文件:$missing"
-grep -q '4 个' "$iface" && ok "INTERFACES.md 声明 4 个 .cpp" \
-                       || bad "INTERFACES.md 的 .cpp 计数不是 4(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+if [[ -z "$missing" ]]; then
+    ok "CMake 源清单与 INTERFACES §1 一致:$cmake_srcs"
+else
+    bad "INTERFACES.md 未提到 CMake 源文件:$missing"
+fi
+if grep -q '4 个' "$iface"; then
+    ok "INTERFACES.md 声明 4 个 .cpp"
+else
+    bad "INTERFACES.md 的 .cpp 计数不是 4(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+fi
 # minSdk=24 保护: 禁止在 target_link_libraries 行静态链接 API 26+ 媒体/图形库
 if grep -v '^[[:space:]]*#' "$cmake" | grep 'target_link_libraries' | grep -qE '\b(mediandk|vulkan|EGL|GLESv[23])\b'; then
     bad "CMakeLists.txt 静态链接了 mediandk/vulkan/EGL/GLES（必须走 dlopen 以兼容 minSdk=24）"
