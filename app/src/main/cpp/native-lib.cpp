@@ -1,4 +1,4 @@
-// native-lib.cpp —— JNI 入口(6 个函数)
+// native-lib.cpp —— JNI 入口(10 个函数)
 //
 // 对应契约 INTERFACES.md §2 的 C 侧符号(逐字一致,改一处两边同步):
 //   Java_com_proresforge_app_engine_FFmpeg_nativeRun(JNIEnv*, jobject, jint fd, jlong length, jint outFd, jstring spec, jobject progress)
@@ -7,6 +7,10 @@
 //   Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv*, jobject, jint fd, jlong length, jlong atUs, jstring lutPath, jdouble lutIntensity, jboolean graded, jint maxW, jint dngQuality, jint dngColor, jint dngMap)
 //   Java_com_proresforge_app_engine_FFmpeg_initNativeLogging(JNIEnv*, jobject, jstring logFilePath)
 //   Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
+//   Java_com_proresforge_app_engine_FFmpeg_nativeOpenStudioSession(JNIEnv*, jobject, jint fd, jlong length, jint dngQ, jint dngColor, jint dngMap, jboolean lensShading)
+//   Java_com_proresforge_app_engine_FFmpeg_nativeReadStudioFrame(JNIEnv*, jobject, jlong session, jlong atUs, jint maxW, jboolean fastPreview, jobject outRgba16f, jintArray outMeta)
+//   Java_com_proresforge_app_engine_FFmpeg_nativeCloseStudioSession(JNIEnv*, jobject, jlong session)
+//   Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstring grade, jstring baseLutPath, jdouble lutInt, jint inputSpace, jint gridSize, jstring title, jint outFd)
 //
 // 线程/引用规则:
 //   * nativeRun 由 Kotlin 串行调用(TranscodeService 单线程消费队列),本函数是阻塞的,
@@ -24,8 +28,10 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <android/log.h>
@@ -859,4 +865,184 @@ Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv *env, jobject thiz, 
         return nullptr;
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Studio 原生常驻会话句柄表（单调句柄 + shared_ptr，彻底杜绝并发 close 导致的 UAF）
+// ---------------------------------------------------------------------------
+namespace {
+std::mutex g_studio_mu;
+int64_t g_studio_next_id = 1;
+std::unordered_map<int64_t, std::shared_ptr<proresforge::StudioSession>> g_studio_sessions;
+} // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_proresforge_app_engine_FFmpeg_nativeOpenStudioSession(JNIEnv *env, jobject thiz,
+                                                               jint fd, jlong length,
+                                                               jint dngQ, jint dngColor,
+                                                               jint dngMap, jboolean lensShading)
+{
+    (void)env;
+    (void)thiz;
+    try {
+        proresforge::StudioSession *raw = proresforge::studio_open_session(
+            (int)fd, (int64_t)length, (int)dngQ, (int)dngColor,
+            (int)dngMap, lensShading == JNI_TRUE);
+        if (!raw) return 0;
+        std::shared_ptr<proresforge::StudioSession> sp(raw, proresforge::studio_close_session);
+        std::lock_guard<std::mutex> lk(g_studio_mu);
+        const int64_t id = g_studio_next_id++;
+        g_studio_sessions.emplace(id, std::move(sp));
+        return (jlong)id;
+    } catch (const std::exception &e) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeOpenStudioSession: 异常 %s\n", e.what());
+        return 0;
+    } catch (...) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeOpenStudioSession: 未知异常\n");
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_proresforge_app_engine_FFmpeg_nativeReadStudioFrame(JNIEnv *env, jobject thiz,
+                                                             jlong session, jlong atUs,
+                                                             jint maxW, jboolean fastPreview,
+                                                             jobject outRgba16f, jintArray outMeta)
+{
+    (void)thiz;
+    if (session <= 0 || !outRgba16f || !outMeta) return -EINVAL;
+    if (env->GetArrayLength(outMeta) < 4) return -EINVAL;
+    void *buf_ptr = env->GetDirectBufferAddress(outRgba16f);
+    const jlong buf_cap = env->GetDirectBufferCapacity(outRgba16f);
+    if (!buf_ptr || buf_cap <= 0) return -EINVAL;
+
+    std::shared_ptr<proresforge::StudioSession> sp;
+    {
+        std::lock_guard<std::mutex> lk(g_studio_mu);
+        auto it = g_studio_sessions.find((int64_t)session);
+        if (it == g_studio_sessions.end()) return -EINVAL;
+        sp = it->second;
+    }
+
+    int meta[4] = {0, 0, 0, 0};
+    int rc = -EIO;
+    try {
+        rc = proresforge::studio_read_frame_rgba16f(
+            sp.get(), (int64_t)atUs, (int)maxW, fastPreview == JNI_TRUE,
+            static_cast<uint8_t *>(buf_ptr), static_cast<size_t>(buf_cap), meta);
+    } catch (const std::exception &e) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeReadStudioFrame: 异常 %s\n", e.what());
+        rc = -ENOMEM;
+    } catch (...) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeReadStudioFrame: 未知异常\n");
+        rc = -ENOMEM;
+    }
+
+    if (rc == 0) {
+        jint jmeta[4] = { meta[0], meta[1], meta[2], meta[3] };
+        env->SetIntArrayRegion(outMeta, 0, 4, jmeta);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return -EIO;
+        }
+    }
+    return (jint)rc;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_proresforge_app_engine_FFmpeg_nativeCloseStudioSession(JNIEnv *env, jobject thiz,
+                                                                jlong session)
+{
+    (void)env;
+    (void)thiz;
+    if (session <= 0) return;
+    try {
+        std::shared_ptr<proresforge::StudioSession> sp;
+        {
+            std::lock_guard<std::mutex> lk(g_studio_mu);
+            auto it = g_studio_sessions.find((int64_t)session);
+            if (it != g_studio_sessions.end()) {
+                sp = std::move(it->second);
+                g_studio_sessions.erase(it);
+            }
+        }
+        // 在锁外释放 shared_ptr，防止析构阻塞其他会话调用
+        sp.reset();
+    } catch (...) {
+        // 不穿透 JNI 边界
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv *env, jobject thiz,
+                                                         jstring grade, jstring baseLutPath,
+                                                         jdouble lutInt, jint inputSpace,
+                                                         jint gridSize, jstring title,
+                                                         jint outFd)
+{
+    (void)thiz;
+    int fd_owned = (int)outFd;
+    proresforge::FdGuard fd_guard{ &fd_owned };
+    if (fd_owned < 0) return -EINVAL;
+
+    struct JStrGuard {
+        JNIEnv *env = nullptr;
+        jstring s = nullptr;
+        const char *p = nullptr;
+        ~JStrGuard() { if (env && s && p) env->ReleaseStringUTFChars(s, p); }
+    };
+
+    try {
+        const char *grade_c = nullptr;
+        const char *base_c = nullptr;
+        const char *title_c = nullptr;
+        if (grade) {
+            grade_c = env->GetStringUTFChars(grade, nullptr);
+            if (!grade_c) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return -ENOMEM;
+            }
+        }
+        JStrGuard g_guard{ env, grade, grade_c };
+        if (baseLutPath) {
+            base_c = env->GetStringUTFChars(baseLutPath, nullptr);
+            if (!base_c) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return -ENOMEM;
+            }
+        }
+        JStrGuard b_guard{ env, baseLutPath, base_c };
+        if (title) {
+            title_c = env->GetStringUTFChars(title, nullptr);
+            if (!title_c) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                return -ENOMEM;
+            }
+        }
+        JStrGuard t_guard{ env, title, title_c };
+
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        char rerr[256] = {0};
+        const int32_t rc = prf_rs_bake_cube_lut_to_fd(
+            grade_c, base_c, static_cast<float>(lutInt),
+            static_cast<int32_t>(inputSpace),
+            static_cast<uint32_t>(gridSize > 0 ? gridSize : 33),
+            title_c, fd_owned, rerr, sizeof(rerr));
+        if (rc != PRF_RS_OK) {
+            av_log(nullptr, AV_LOG_ERROR, "nativeBakeCubeLut: 烘焙失败 (rc=%d: %s)\n",
+                   rc, rerr[0] ? rerr : "unknown");
+            return (jint)-rc;
+        }
+        return 0;
+#else
+        av_log(nullptr, AV_LOG_ERROR, "nativeBakeCubeLut: 未启用 Rust 色彩引擎\n");
+        return -ENOSYS;
+#endif
+    } catch (const std::exception &e) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeBakeCubeLut: 异常 %s\n", e.what());
+        return -ENOMEM;
+    } catch (...) {
+        av_log(nullptr, AV_LOG_ERROR, "nativeBakeCubeLut: 未知异常\n");
+        return -ENOMEM;
+    }
 }

@@ -4,7 +4,9 @@
 
 # 我们的 JNI 入口类必须原样保留(契约 §2):
 # C 侧符号 Java_com_proresforge_app_engine_FFmpeg_nativeRun / _nativeCancel /
-# _nativeInfo / _nativePreview / initNativeLogging / clearPendingCancel(共 6 个)
+# _nativeInfo / _nativePreview / initNativeLogging / clearPendingCancel /
+# nativeOpenStudioSession / nativeReadStudioFrame / nativeCloseStudioSession /
+# nativeBakeCubeLut(共 10 个)
 # 依赖该类的完整类名与方法名,一旦被混淆或内联,调用即 UnsatisfiedLinkError。
 -keep class com.proresforge.app.engine.FFmpeg { *; }
 
@@ -45,6 +47,10 @@
 -keep class com.proresforge.app.data.JobSpec { *; }
 -keep class com.proresforge.app.data.JobRecord { *; }
 -keep class com.proresforge.app.data.MediaFacts { *; }
+-keep class com.proresforge.app.data.ColorGrade { *; }
+-keep class com.proresforge.app.data.ClipEdit { *; }
+-keep class com.proresforge.app.data.EditRecipe { *; }
+-keep class com.proresforge.app.data.GradePreset { *; }
 
 # ============================================================================
 # 反射相关(P1-01,2026-10-11)

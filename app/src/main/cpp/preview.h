@@ -10,6 +10,7 @@
 #ifndef PRORESFORGE_PREVIEW_H
 #define PRORESFORGE_PREVIEW_H
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -29,6 +30,30 @@ std::vector<uint8_t> render_preview_jpeg(int fd, int64_t length, int64_t at_us,
                                          const char *lut_path, double lut_intensity,
                                          bool graded, int max_w,
                                          int dng_quality, int dng_color, int dng_map);
+
+// ---------------------------------------------------------------------------
+// 常驻 Studio 原生解码会话（供第 4 Tab「剪辑/调色」实时播放与 60fps GLES 3.0 调色）
+//   * .mcraw / DNG ZIP: 输出未裁剪线性 RGBA16F（out_meta[2]=1，保留高光余量给 GL Shader）
+//   * ProRes / FFmpeg 视频: 输出归一化 RGBA16F（out_meta[2]=0，10-bit ProRes 经 RGBA64LE 保留精度）
+//   * fd 所有权由 studio_open_session 接管，失败或 studio_close_session 时关闭。
+// ---------------------------------------------------------------------------
+struct StudioSession;
+
+StudioSession *studio_open_session(int fd, int64_t length,
+                                   int dng_quality, int dng_color,
+                                   int dng_map, bool lens_shading);
+
+/**
+ * 读取一帧到调用方 direct ByteBuffer（RGBA16F，8 字节/像素）。
+ * out_meta[4]: [0]=out_w, [1]=out_h, [2]=is_raw_linear(1/0), [3]=rotation_deg(0/90/180/270)
+ * 返回 0 成功，<0 为错误码（如 -EINVAL / -ENOMEM / -EIO）。
+ */
+int studio_read_frame_rgba16f(StudioSession *sess, int64_t at_us,
+                              int max_w, bool fast_preview,
+                              uint8_t *out_rgba16f, size_t out_cap,
+                              int out_meta[4]);
+
+void studio_close_session(StudioSession *sess);
 
 } // namespace proresforge
 

@@ -68,6 +68,23 @@ object FFmpeg {
     /** 只清「待生效」的取消标记。上一个任务在 nativeRun 之前就被取消时,取消位会残留,
      *  不清掉会让下一个任务开局即取消;转码运行中调它无效(那时取消的是当前任务)。 */
     external fun clearPendingCancel()
+    /** 打开常驻 Studio 解码会话(.mcraw / DNG ZIP / ProRes 等),返回非 0 会话句柄(接管 fd)。 */
+    external fun nativeOpenStudioSession(
+        fd: Int, length: Long,
+        dngQ: Int, dngColor: Int, dngMap: Int, lensShading: Boolean
+    ): Long
+    /** 从 Studio 会话读取一帧至调用方 direct ByteBuffer(RGBA16F, 8B/px),outMeta[4]=(w,h,isRawLinear,rotDeg)。 */
+    external fun nativeReadStudioFrame(
+        session: Long, atUs: Long, maxW: Int, fastPreview: Boolean,
+        outRgba16f: java.nio.ByteBuffer, outMeta: IntArray
+    ): Int
+    /** 关闭 Studio 会话并释放底层句柄与 fd。 */
+    external fun nativeCloseStudioSession(session: Long)
+    /** 将一级调色 + 可选基础 .cube LUT 烘焙为标准 Adobe/DaVinci .cube 文件直写 outFd(接管 fd)。 */
+    external fun nativeBakeCubeLut(
+        grade: String, baseLutPath: String?, lutInt: Double,
+        inputSpace: Int, gridSize: Int, title: String, outFd: Int
+    ): Int
 }
 ```
 
@@ -80,6 +97,10 @@ Java_com_proresforge_app_engine_FFmpeg_nativeInfo(JNIEnv*, jobject, jint fd, jlo
 Java_com_proresforge_app_engine_FFmpeg_nativePreview(JNIEnv*, jobject, jint fd, jlong length, jlong atUs, jstring lutPath, jdouble lutIntensity, jboolean graded, jint maxW, jint dngQuality, jint dngColor, jint dngMap)
 Java_com_proresforge_app_engine_FFmpeg_initNativeLogging(JNIEnv*, jobject, jstring logFilePath)
 Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
+Java_com_proresforge_app_engine_FFmpeg_nativeOpenStudioSession(JNIEnv*, jobject, jint fd, jlong length, jint dngQ, jint dngColor, jint dngMap, jboolean lensShading)
+Java_com_proresforge_app_engine_FFmpeg_nativeReadStudioFrame(JNIEnv*, jobject, jlong session, jlong atUs, jint maxW, jboolean fastPreview, jobject outRgba16f, jintArray outMeta)
+Java_com_proresforge_app_engine_FFmpeg_nativeCloseStudioSession(JNIEnv*, jobject, jlong session)
+Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstring grade, jstring baseLutPath, jdouble lutInt, jint inputSpace, jint gridSize, jstring title, jint outFd)
 ```
 
 ### fd 语义(重要)
@@ -118,6 +139,12 @@ Java_com_proresforge_app_engine_FFmpeg_clearPendingCancel(JNIEnv*, jobject)
 | `dngmap` | str | RAW 序列源有效: `none`(线性,sRGB 输出,默认) / `applelog`(Rec.2020 线性 + Apple Log OETF) |
 | `dngthreads` | int | RAW 序列源有效: 并行解码线程数,`0`(默认)= 按内存与核数自动推算,见 §10.7/§12 |
 | `dngdepth` | int | RAW 序列源有效: 预取深度(已解码帧在队列里排队的上限),`0`(默认)= 2 |
+| `trim` | str | Studio 裁剪区间:`startUs,endUs`(`endUs=0` 表示到片尾;RAW 直接切片帧区间) |
+| `crop` | str | Studio 构图裁切:`x,y,w,h`(归一化 `0..1`,旋转后显示坐标系,导出自动偶数对齐) |
+| `xform` | str | Studio 几何变换:`extraRotateDeg,flipH,flipV,straightenDeg`(旋转 0/90/180/270,拉直 -45..+45) |
+| `speed` | str | Studio 变速:`factor,retime|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率) |
+| `grade` | str | Studio 一级调色:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib`(RAW 在线性域前置 EV/WB,其余烘焙入复合 65³ LUT) |
+| `again` | str | Studio 音频微调:`gainDb,fadeInMs,fadeOutMs`(`-24..+12 dB`,启用时自动由 copy 切至 AAC) |
 
 ### 3.2 编码器 fallback 链(C 端按序尝试 avcodec_find_encoder_by_name,全失败返回 2)
 - H.264: `h264_mediacodec` → `libx264`
@@ -319,9 +346,10 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
   `mipmap-anydpi-v26/ic_launcher.xml` + `drawable/ic_launcher_foreground.xml`(矢量胶片图案)
 
 ## 9. 交付验收标准(lead 逐项核对)
-1. `native-lib.cpp` 中 6 个 JNI 函数名/参数与 §2 一字不差:
+1. `native-lib.cpp` 中 10 个 JNI 函数名/参数与 §2 一字不差:
    `nativeRun` / `nativeCancel` / `nativeInfo` / `nativePreview` / `initNativeLogging` /
-   `clearPendingCancel`(`scripts/check-contracts.sh` 每次自动核对)
+   `clearPendingCancel` / `nativeOpenStudioSession` / `nativeReadStudioFrame` /
+   `nativeCloseStudioSession` / `nativeBakeCubeLut`(`scripts/check-contracts.sh` 每次自动核对)
 2. `app/src/main/java/com/proresforge/app/engine/FFmpeg.kt` 的 external 声明与 §2 一致
 3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp hw_encoder.cpp`,链接 prebuilt 同名 abi(7 个 FFmpeg `.so` + `libprf_dng_engine.a`,且不静态链接 `mediandk`/`vulkan`/`EGL`)
 4. Manifest service 全限定名 `.engine.TranscodeService` 与 Kotlin 类路径一致

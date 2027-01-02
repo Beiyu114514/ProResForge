@@ -35,7 +35,7 @@
 //   * 键名区分大小写;value 可以含 '='(只按第一个 '=' 切分)。
 //   * value 不含换行;text 里的行可以带 '\r'(回车),由 trim 去掉。
 //   * 缺失的键通过 get 返回空串 / get_i、get_d 返回 fallback(不抛异常、不崩溃)。
-//   * 查找是线性扫描(O(n),n<=27,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
+//   * 查找是线性扫描(O(n),n<=33,与下方 kAll 的键数一致),转码全程只解析一次,足够快。
 //
 // 注意:Kotlin 侧的 Spec → 文本序列化必须使用同一份键名(见 SpecKeys),
 // 这里任何改动都会破坏 Kotlin/C++ 的契约,不要单独增删键。
@@ -80,9 +80,15 @@ struct SpecKeys {
     static const char *kDngMap;       // dngmap  none/applelog(仅 RAW 序列源)
     static const char *kDngThreads;   // dngthreads 并行解码线程数,0=按内存预算自动(仅 RAW 序列源)
     static const char *kDngDepth;     // dngdepth  预取深度(已解码帧排队数),0=自动(仅 RAW 序列源)
+    static const char *kTrim;         // trim      startUs,endUs (0=不截断)
+    static const char *kCrop;         // crop      x,y,w,h 归一化裁切框(旋转后显示坐标系 0..1)
+    static const char *kTransform;    // xform     extraRotateDeg,flipH,flipV,straightenDeg
+    static const char *kSpeed;        // speed     factor,retime|conform
+    static const char *kGrade;        // grade     v1,ev,temp,tint,contrast,pivot,hi,sh,wh,bl,sat,vib
+    static const char *kAudioGain;    // again     gainDb,fadeInMs,fadeOutMs
 
-    // 全部键名(共 27 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
-    static const char *const kAll[27];
+    // 全部键名(共 33 个,与契约 §3 表格行一致;顺序即表格顺序,定义见文件末尾)。
+    static const char *const kAll[33];
 };
 
 // 一份解析后的 spec。构造后调用 parse(spec_text, out)。
@@ -295,14 +301,21 @@ inline const char *SpecKeys::kDngColor = "dngcolor";
 inline const char *SpecKeys::kDngMap = "dngmap";
 inline const char *SpecKeys::kDngThreads = "dngthreads";
 inline const char *SpecKeys::kDngDepth = "dngdepth";
+inline const char *SpecKeys::kTrim = "trim";
+inline const char *SpecKeys::kCrop = "crop";
+inline const char *SpecKeys::kTransform = "xform";
+inline const char *SpecKeys::kSpeed = "speed";
+inline const char *SpecKeys::kGrade = "grade";
+inline const char *SpecKeys::kAudioGain = "again";
 
-// 键名清单(契约 §3 表顺序,共 27 个);inline 变量,不需要额外的 .cpp 定义。
+// 键名清单(契约 §3 表顺序,共 33 个);inline 变量,不需要额外的 .cpp 定义。
 //   kSource/kDngQuality/kDngColor/kDngMap 是 RAW 序列源(dngzip / mcraw / mcraw_noshade,
 //   契约 §10/§12)使用的四个键:由 Rust 条带融合引擎(libprf_dng_engine.a)解码;
 //   dngq=0|1|2 是解马赛克画质档(快速半尺寸 / 均衡 Malvar / 精细方向自适应),
 //   dngcolor=camera|auto|d65 是白平衡档。
 //   kDngThreads/kDngDepth 控制并行解码线程与队列预取深度;0 表示自动推导。
-inline const char *const SpecKeys::kAll[27] = {
+//   kTrim/kCrop/kTransform/kSpeed/kGrade/kAudioGain 为 Studio 剪辑与调色扩展键。
+inline const char *const SpecKeys::kAll[33] = {
     SpecKeys::kVideoCodec, SpecKeys::kPixFmt, SpecKeys::kWidth, SpecKeys::kHeight,
     SpecKeys::kFpsNum, SpecKeys::kFpsDen, SpecKeys::kRateControl, SpecKeys::kCrf,
     SpecKeys::kBitrate, SpecKeys::kGopSeconds, SpecKeys::kProfile, SpecKeys::kLut,
@@ -310,7 +323,9 @@ inline const char *const SpecKeys::kAll[27] = {
     SpecKeys::kColorSpace, SpecKeys::kColorPrimaries, SpecKeys::kColorTrc,
     SpecKeys::kAudio, SpecKeys::kFastStart, SpecKeys::kTitle,
     SpecKeys::kSource, SpecKeys::kDngQuality, SpecKeys::kDngColor, SpecKeys::kDngMap,
-    SpecKeys::kDngThreads, SpecKeys::kDngDepth
+    SpecKeys::kDngThreads, SpecKeys::kDngDepth,
+    SpecKeys::kTrim, SpecKeys::kCrop, SpecKeys::kTransform,
+    SpecKeys::kSpeed, SpecKeys::kGrade, SpecKeys::kAudioGain
 };
 
 } // namespace proresforge

@@ -24,8 +24,12 @@
 #include "prf_dng_rs.h"
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <errno.h>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -48,6 +52,7 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/error.h>
+#include <libswscale/swscale.h>
 }
 
 #include <unistd.h>
@@ -909,6 +914,493 @@ cleanup:
             // fd_releaser 的析构兜底(R10-7)。两者互斥,不会 double-close。
             if (fd_owned >= 0) { close(fd_owned); fd_owned = -1; }
             return result;
+}
+
+// ===========================================================================
+// 常驻 Studio 原生解码会话（.mcraw / DNG ZIP / ProRes & FFmpeg 视频 -> RGBA16F）
+// ===========================================================================
+namespace {
+
+inline uint16_t studio_f32_to_f16(float v) {
+    if (!std::isfinite(v)) return (v > 0.0f) ? 0x7BFFu : 0x0000u;
+    if (v < -65504.0f) v = -65504.0f;
+    if (v > 65504.0f) v = 65504.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    const uint32_t frac = bits & 0x007FFFFFu;
+    if (exp == 0) return sign;
+    const int new_exp = exp - 127 + 15;
+    if (new_exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return sign;
+        const uint32_t mant = frac | 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - new_exp);
+        const uint32_t rb = 1u << (shift - 1);
+        const uint32_t hm = (mant + rb - 1u + ((mant >> shift) & 1u)) >> shift;
+        return static_cast<uint16_t>(sign | static_cast<uint16_t>(hm));
+    }
+    const uint32_t round = ((frac >> 13) & 1u) + 0x0FFFu;
+    const uint32_t rounded = frac + round;
+    if (rounded >= 0x00800000u) {
+        const uint16_t e = static_cast<uint16_t>(new_exp + 1);
+        if (e >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+        return static_cast<uint16_t>(sign | (e << 10));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint16_t>(new_exp) << 10) |
+                                 static_cast<uint16_t>(rounded >> 13));
+}
+
+inline const uint16_t *u8_to_f16_lut() {
+    static uint16_t lut[256];
+    static bool inited = []() {
+        for (int i = 0; i < 256; ++i) {
+            lut[i] = studio_f32_to_f16(static_cast<float>(i) / 255.0f);
+        }
+        return true;
+    }();
+    (void)inited;
+    return lut;
+}
+
+inline int studio_pix_depth(enum AVPixelFormat fmt) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
+    if (!d || d->nb_components <= 0) return 8;
+    return d->comp[0].depth;
+}
+
+} // namespace
+
+struct StudioSession {
+    enum class Kind { kMcraw, kDngZip, kFfmpeg };
+    std::mutex mu;
+    Kind kind = Kind::kFfmpeg;
+    int fd = -1;
+    int64_t length = 0;
+    int rotation_deg = 0;
+
+    // RAW state (mcraw / dngzip)
+    DngZip dngzip;
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    PrfRsMcraw *mcraw = nullptr;
+    PrfRsMcrawInfo mcraw_info{};
+    PrfRsSession *rs_sess = nullptr;
+#endif
+    std::vector<uint8_t> raw_buf;
+
+    // FFmpeg video state (ProRes / container fallback)
+    AVFormatContext *ic = nullptr;
+    FdIoCtx *ioctx = nullptr;
+    AVIOContext *in_pb = nullptr;
+    uint8_t *in_buf = nullptr;
+    AVCodecContext *dec = nullptr;
+    int vstream = -1;
+    AVRational vtb{1, 25};
+    AVPacket *pkt = nullptr;
+    AVFrame *recv = nullptr;
+    AVFrame *cand = nullptr;
+    SwsContext *sws = nullptr;
+    int sws_src_w = 0, sws_src_h = 0, sws_dst_w = 0, sws_dst_h = 0;
+    enum AVPixelFormat sws_src_fmt = AV_PIX_FMT_NONE;
+    enum AVPixelFormat sws_dst_fmt = AV_PIX_FMT_NONE;
+    std::vector<uint8_t> rgb_tmp;
+    int64_t last_pts_us = INT64_MIN;
+
+    ~StudioSession() {
+        if (sws) sws_freeContext(sws);
+        if (cand) av_frame_free(&cand);
+        if (recv) av_frame_free(&recv);
+        if (pkt) av_packet_free(&pkt);
+        if (dec) avcodec_free_context(&dec);
+        fd_io_free_input(&ic, &ioctx, &in_pb, &in_buf);
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+        if (rs_sess) { prf_rs_session_destroy(rs_sess); rs_sess = nullptr; }
+        if (mcraw) { prf_rs_mcraw_close(mcraw); mcraw = nullptr; }
+#endif
+        dngzip.close();
+        if (fd >= 0) { close(fd); fd = -1; }
+    }
+};
+
+StudioSession *studio_open_session(int fd, int64_t length,
+                                   int dng_quality, int dng_color,
+                                   int dng_map, bool lens_shading) {
+    if (fd < 0) return nullptr;
+    StudioSession *s = nullptr;
+    try {
+        s = new StudioSession();
+    } catch (...) {
+        close(fd);
+        return nullptr;
+    }
+    s->fd = fd;
+    s->length = length;
+
+    uint8_t magic[8] = {0};
+    const ssize_t mn = pread64(fd, magic, sizeof(magic), 0);
+
+    if (dng_quality < (int)DngQuality::FAST || dng_quality > (int)DngQuality::FINE) {
+        dng_quality = (int)DngQuality::BALANCED;
+    }
+    if (dng_color < (int)DngColorMode::CAMERA || dng_color > (int)DngColorMode::D65) {
+        dng_color = (int)DngColorMode::CAMERA;
+    }
+    const int clean_map = ((dng_map & 0xFF) == (int)DngMap::APPLE_LOG)
+                              ? PRF_RS_DNGMAP_APPLE_LOG
+                              : PRF_RS_DNGMAP_NONE;
+
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    if (mn >= 8 && prf_rs_mcraw_is_magic(magic, 8)) {
+        char merr[256] = {0};
+        s->mcraw = prf_rs_mcraw_open_fd(fd, length, &s->mcraw_info, merr, sizeof(merr));
+        if (!s->mcraw || s->mcraw_info.nb_frames == 0) {
+            av_log(nullptr, AV_LOG_WARNING, "studio: mcraw open failed: %s\n",
+                   merr[0] ? merr : "empty");
+            delete s;
+            return nullptr;
+        }
+        PrfRsConfig rcfg{};
+        rcfg.prores_profile = PRF_RS_PRORES_HQ;
+        rcfg.dng_quality = dng_quality;
+        rcfg.dng_color = dng_color;
+        rcfg.dng_map = clean_map;
+        rcfg.threads = 0;
+        rcfg.disable_lens_shading = lens_shading ? 0 : 1;
+        s->rs_sess = prf_rs_session_create(&rcfg, merr, sizeof(merr));
+        if (!s->rs_sess) {
+            av_log(nullptr, AV_LOG_WARNING, "studio: mcraw rs session failed: %s\n", merr);
+            delete s;
+            return nullptr;
+        }
+        s->kind = StudioSession::Kind::kMcraw;
+        return s;
+    }
+    if (mn >= 4 && DngZip::is_zip(magic, 4)) {
+        std::string zerr;
+        if (s->dngzip.open(fd, length, zerr) != 0 || s->dngzip.frame_count() == 0) {
+            av_log(nullptr, AV_LOG_WARNING, "studio: dngzip open failed: %s\n", zerr.c_str());
+            delete s;
+            return nullptr;
+        }
+        PrfRsConfig rcfg{};
+        rcfg.prores_profile = PRF_RS_PRORES_HQ;
+        rcfg.dng_quality = dng_quality;
+        rcfg.dng_color = dng_color;
+        rcfg.dng_map = clean_map;
+        rcfg.threads = 0;
+        rcfg.disable_lens_shading = 0;
+        char rerr[256] = {0};
+        s->rs_sess = prf_rs_session_create(&rcfg, rerr, sizeof(rerr));
+        if (!s->rs_sess) {
+            av_log(nullptr, AV_LOG_WARNING, "studio: dngzip rs session failed: %s\n", rerr);
+            delete s;
+            return nullptr;
+        }
+        s->kind = StudioSession::Kind::kDngZip;
+        return s;
+    }
+#endif
+
+    // Standard container / Apple ProRes via persistent FFmpeg decoder
+    if (fd_io_open_input(fd, length, &s->ic, &s->ioctx, &s->in_pb, &s->in_buf) < 0 ||
+        avformat_find_stream_info(s->ic, nullptr) < 0) {
+        delete s;
+        return nullptr;
+    }
+    s->vstream = av_find_best_stream(s->ic, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (s->vstream < 0) {
+        delete s;
+        return nullptr;
+    }
+    AVStream *vst = s->ic->streams[s->vstream];
+    s->vtb = vst->time_base;
+    s->rotation_deg = detect_rotation_deg(vst, "auto");
+
+    const AVCodec *codec = avcodec_find_decoder(vst->codecpar->codec_id);
+    if (!codec) { delete s; return nullptr; }
+    s->dec = avcodec_alloc_context3(codec);
+    if (!s->dec || avcodec_parameters_to_context(s->dec, vst->codecpar) < 0) {
+        delete s;
+        return nullptr;
+    }
+    if ((codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) != 0) {
+        s->dec->thread_type = FF_THREAD_SLICE;
+        s->dec->thread_count = 4;
+    } else {
+        s->dec->thread_count = 2;
+    }
+    if (avcodec_open2(s->dec, codec, nullptr) < 0) {
+        delete s;
+        return nullptr;
+    }
+    s->pkt = av_packet_alloc();
+    s->recv = av_frame_alloc();
+    s->cand = av_frame_alloc();
+    if (!s->pkt || !s->recv || !s->cand) {
+        delete s;
+        return nullptr;
+    }
+    s->kind = StudioSession::Kind::kFfmpeg;
+    return s;
+}
+
+int studio_read_frame_rgba16f(StudioSession *sess, int64_t at_us,
+                              int max_w, bool fast_preview,
+                              uint8_t *out_rgba16f, size_t out_cap,
+                              int out_meta[4]) {
+    if (!sess || !out_rgba16f || !out_meta || out_cap < 32) return -EINVAL;
+    std::lock_guard<std::mutex> lk(sess->mu);
+
+    const uint32_t req_max_w = (max_w > 0) ? static_cast<uint32_t>(std::min(max_w, 4096)) : 0u;
+
+#if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+    if (sess->kind == StudioSession::Kind::kMcraw) {
+        const size_t nframes = static_cast<size_t>(sess->mcraw_info.nb_frames);
+        if (nframes == 0) return -EIO;
+        size_t idx = 0;
+        if (at_us < 0) {
+            const uint64_t fidx = static_cast<uint64_t>(-(at_us + 1));
+            idx = (fidx >= nframes) ? (nframes - 1) : static_cast<size_t>(fidx);
+        } else {
+            const double fps = (sess->mcraw_info.fps_num > 0 && sess->mcraw_info.fps_den > 0)
+                                   ? (double)sess->mcraw_info.fps_num / (double)sess->mcraw_info.fps_den
+                                   : 25.0;
+            const long long f = std::llround(((double)at_us / 1000000.0) * fps);
+            idx = (f <= 0) ? 0 : ((size_t)f >= nframes ? nframes - 1 : (size_t)f);
+        }
+        char merr[256] = {0};
+        size_t bsz = 0;
+        if (prf_rs_mcraw_frame_blob_size(sess->mcraw, idx, &bsz, merr, sizeof(merr)) != PRF_RS_OK ||
+            bsz == 0) {
+            return -EIO;
+        }
+        sess->raw_buf.resize(bsz);
+        size_t written = 0;
+        if (prf_rs_mcraw_read_frame_blob_into(sess->mcraw, idx, sess->raw_buf.data(),
+                                              sess->raw_buf.size(), &written, merr,
+                                              sizeof(merr)) != PRF_RS_OK) {
+            return -EIO;
+        }
+        PrfRsFrameMeta meta{};
+        const int32_t rc = prf_rs_decode_mcraw_rgba16f(
+            sess->rs_sess, sess->mcraw, sess->raw_buf.data(), written,
+            fast_preview ? 1 : 0, req_max_w, out_rgba16f, out_cap,
+            &meta, merr, sizeof(merr));
+        if (rc != PRF_RS_OK) {
+            return (rc == PRF_RS_NOMEM) ? -ENOMEM : -EIO;
+        }
+        out_meta[0] = static_cast<int>(meta.out_w);
+        out_meta[1] = static_cast<int>(meta.out_h);
+        out_meta[2] = 1; // unclipped linear RAW RGBA16F
+        out_meta[3] = 0;
+        return 0;
+    }
+
+    if (sess->kind == StudioSession::Kind::kDngZip) {
+        const size_t nframes = sess->dngzip.frame_count();
+        if (nframes == 0) return -EIO;
+        size_t idx = (at_us <= 0) ? 0 : static_cast<size_t>(at_us);
+        if (idx >= nframes) idx = nframes - 1;
+        std::string derr;
+        if (sess->dngzip.read_frame(idx, sess->raw_buf, derr) != 0) {
+            return -EIO;
+        }
+        PrfRsFrameMeta meta{};
+        char rerr[256] = {0};
+        const int32_t rc = prf_rs_decode_dng_rgba16f(
+            sess->rs_sess, sess->raw_buf.data(), sess->raw_buf.size(),
+            fast_preview ? 1 : 0, req_max_w, out_rgba16f, out_cap,
+            &meta, rerr, sizeof(rerr));
+        if (rc != PRF_RS_OK) {
+            return (rc == PRF_RS_NOMEM) ? -ENOMEM : -EIO;
+        }
+        out_meta[0] = static_cast<int>(meta.out_w);
+        out_meta[1] = static_cast<int>(meta.out_h);
+        out_meta[2] = 1; // unclipped linear RAW RGBA16F
+        out_meta[3] = 0;
+        return 0;
+    }
+#endif
+
+    // FFmpeg video session (Apple ProRes / fallback containers)
+    if (!sess->ic || !sess->dec) return -EINVAL;
+    const AVRational utb{1, AV_TIME_BASE};
+    const int64_t target_us = std::max<int64_t>(0, at_us);
+    const bool seq_forward = (sess->last_pts_us != INT64_MIN &&
+                              target_us >= sess->last_pts_us &&
+                              (target_us - sess->last_pts_us) <= 600000LL);
+    if (!seq_forward) {
+        const int64_t target_ts = av_rescale_q(target_us, utb, sess->vtb);
+        av_seek_frame(sess->ic, sess->vstream, target_ts, AVSEEK_FLAG_BACKWARD);
+        avcodec_flush_buffers(sess->dec);
+        sess->last_pts_us = INT64_MIN;
+    }
+
+    const int64_t want_ts = av_rescale_q(target_us, utb, sess->vtb);
+    bool have = false;
+    bool have_packet = false;
+    bool flushed = false;
+    int stall = 0;
+    av_frame_unref(sess->cand);
+
+    while (!have) {
+        bool progressed = false;
+        if (!have_packet && !flushed) {
+            const int r = av_read_frame(sess->ic, sess->pkt);
+            if (r < 0) {
+                if (r == AVERROR_EOF) {
+                    const int fr = avcodec_send_packet(sess->dec, nullptr);
+                    if (fr >= 0 || fr == AVERROR_EOF) { flushed = true; progressed = true; }
+                    else if (fr != AVERROR(EAGAIN)) break;
+                } else {
+                    break;
+                }
+            } else if (sess->pkt->stream_index != sess->vstream) {
+                av_packet_unref(sess->pkt);
+                progressed = true;
+            } else {
+                have_packet = true;
+                progressed = true;
+            }
+        }
+        if (have_packet) {
+            const int sr = avcodec_send_packet(sess->dec, sess->pkt);
+            if (sr >= 0) {
+                av_packet_unref(sess->pkt);
+                have_packet = false;
+                progressed = true;
+            } else if (sr != AVERROR(EAGAIN)) {
+                av_packet_unref(sess->pkt);
+                have_packet = false;
+                progressed = true;
+            }
+        }
+        for (;;) {
+            const int r2 = avcodec_receive_frame(sess->dec, sess->recv);
+            if (r2 < 0) break;
+            progressed = true;
+            av_frame_unref(sess->cand);
+            if (av_frame_ref(sess->cand, sess->recv) < 0) {
+                av_frame_unref(sess->recv);
+                continue;
+            }
+            av_frame_unref(sess->recv);
+            if (sess->cand->width <= 0) continue;
+            const int64_t ts = (sess->cand->best_effort_timestamp != AV_NOPTS_VALUE)
+                                   ? sess->cand->best_effort_timestamp : 0;
+            sess->last_pts_us = av_rescale_q(ts, sess->vtb, utb);
+            if (ts >= want_ts) { have = true; break; }
+        }
+        if (flushed && !have_packet) break;
+        if (!progressed && ++stall > 8) break;
+    }
+
+    if (sess->cand->width <= 0 || sess->cand->height <= 0) return -EIO;
+
+    int dw = sess->cand->width;
+    int dh = sess->cand->height;
+    const int lim = (req_max_w > 0) ? static_cast<int>(req_max_w) : 0;
+    if (lim > 0 && (dw > lim || dh > lim)) {
+        if (dw >= dh) {
+            dw = lim;
+            dh = static_cast<int>((int64_t)sess->cand->height * lim / sess->cand->width);
+        } else {
+            dh = lim;
+            dw = static_cast<int>((int64_t)sess->cand->width * lim / sess->cand->height);
+        }
+    }
+    dw = std::max(2, dw & ~1);
+    dh = std::max(2, dh & ~1);
+
+    const size_t need_bytes = static_cast<size_t>(dw) * static_cast<size_t>(dh) * 8u;
+    if (out_cap < need_bytes) return -ENOMEM;
+
+    const bool hi_bit = studio_pix_depth((enum AVPixelFormat)sess->cand->format) >= 10;
+    const enum AVPixelFormat dst_fmt = hi_bit ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
+    if (!sess->sws || sess->sws_src_w != sess->cand->width || sess->sws_src_h != sess->cand->height ||
+        sess->sws_dst_w != dw || sess->sws_dst_h != dh ||
+        sess->sws_src_fmt != (enum AVPixelFormat)sess->cand->format ||
+        sess->sws_dst_fmt != dst_fmt) {
+        sess->sws = sws_getCachedContext(
+            sess->sws,
+            sess->cand->width, sess->cand->height, (enum AVPixelFormat)sess->cand->format,
+            dw, dh, dst_fmt,
+            fast_preview ? SWS_FAST_BILINEAR : SWS_BILINEAR,
+            nullptr, nullptr, nullptr);
+        if (!sess->sws) return -ENOMEM;
+        sess->sws_src_w = sess->cand->width;
+        sess->sws_src_h = sess->cand->height;
+        sess->sws_dst_w = dw;
+        sess->sws_dst_h = dh;
+        sess->sws_src_fmt = (enum AVPixelFormat)sess->cand->format;
+        sess->sws_dst_fmt = dst_fmt;
+    }
+
+    // 对齐输入色彩矩阵与量化范围（如 Apple Log ProRes BT.2020nc / HD BT.709 TV range），
+    // 防止 swscale 默认走 BT.601 造成 Studio 监视器偏色或灰阶抬升。
+    int sws_cs = SWS_CS_ITU601;
+    switch (sess->cand->colorspace) {
+        case AVCOL_SPC_BT709:
+            sws_cs = SWS_CS_ITU709;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            sws_cs = SWS_CS_BT2020;
+            break;
+        default:
+            sws_cs = (sess->cand->width >= 1280 || sess->cand->height >= 720)
+                         ? SWS_CS_ITU709
+                         : SWS_CS_ITU601;
+            break;
+    }
+    const int src_full_range = (sess->cand->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    const int *inv_table = sws_getCoefficients(sws_cs);
+    const int *table = sws_getCoefficients(SWS_CS_ITU709);
+    if (inv_table && table) {
+        sws_setColorspaceDetails(sess->sws, inv_table, src_full_range,
+                                 table, 1, 0, 1 << 16, 1 << 16);
+    }
+
+    const int tmp_stride = dw * (hi_bit ? 8 : 4);
+    sess->rgb_tmp.resize(static_cast<size_t>(tmp_stride) * static_cast<size_t>(dh));
+    uint8_t *dst_planes[4] = { sess->rgb_tmp.data(), nullptr, nullptr, nullptr };
+    int dst_lines[4] = { tmp_stride, 0, 0, 0 };
+    sws_scale(sess->sws, sess->cand->data, sess->cand->linesize, 0, sess->cand->height,
+              dst_planes, dst_lines);
+
+    uint16_t *out16 = reinterpret_cast<uint16_t *>(out_rgba16f);
+    const size_t total_px = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+    constexpr uint16_t kOneF16 = 0x3C00u;
+    if (hi_bit) {
+        const uint16_t *src16 = reinterpret_cast<const uint16_t *>(sess->rgb_tmp.data());
+        constexpr float kInv65535 = 1.0f / 65535.0f;
+        for (size_t i = 0; i < total_px; ++i) {
+            out16[i * 4 + 0] = studio_f32_to_f16(static_cast<float>(src16[i * 4 + 0]) * kInv65535);
+            out16[i * 4 + 1] = studio_f32_to_f16(static_cast<float>(src16[i * 4 + 1]) * kInv65535);
+            out16[i * 4 + 2] = studio_f32_to_f16(static_cast<float>(src16[i * 4 + 2]) * kInv65535);
+            out16[i * 4 + 3] = kOneF16;
+        }
+    } else {
+        const uint8_t *src8 = sess->rgb_tmp.data();
+        const uint16_t *lut = u8_to_f16_lut();
+        for (size_t i = 0; i < total_px; ++i) {
+            out16[i * 4 + 0] = lut[src8[i * 4 + 0]];
+            out16[i * 4 + 1] = lut[src8[i * 4 + 1]];
+            out16[i * 4 + 2] = lut[src8[i * 4 + 2]];
+            out16[i * 4 + 3] = kOneF16;
+        }
+    }
+
+    out_meta[0] = dw;
+    out_meta[1] = dh;
+    out_meta[2] = 0; // display/log-encoded RGB (not raw linear)
+    out_meta[3] = sess->rotation_deg;
+    return 0;
+}
+
+void studio_close_session(StudioSession *sess) {
+    delete sess;
 }
 
 } // namespace proresforge

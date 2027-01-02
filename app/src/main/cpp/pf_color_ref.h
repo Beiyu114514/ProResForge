@@ -267,6 +267,224 @@ inline double compute_psnr_16bit_db(const uint16_t *a, const uint16_t *b, size_t
     return 10.0 * std::log10((65535.0 * 65535.0) / mse);
 }
 
+// ===========================================================================
+// 一级调色参考实现（与 Rust crates/prf-dng-engine/src/grade.rs 和
+// StudioGlRenderer.kt GLES 3.0 Fragment Shader 逐公式 100% 对齐）
+// ===========================================================================
+
+enum class GradeInputSpaceRef : int {
+    kWorkingOnly = 0,
+    kSrgbGamma   = 1,
+    kAppleLog    = 2,
+};
+
+struct PrimaryGradeRef {
+    float exposure_ev = 0.0f;
+    float temperature = 0.0f;
+    float tint        = 0.0f;
+    float contrast    = 0.0f;
+    float pivot       = 0.435f;
+    float highlights  = 0.0f;
+    float shadows     = 0.0f;
+    float whites      = 0.0f;
+    float blacks      = 0.0f;
+    float saturation  = 0.0f;
+    float vibrance    = 0.0f;
+
+    bool has_linear_pre() const {
+        return std::fabs(exposure_ev) > 1e-6f ||
+               std::fabs(temperature) > 1e-6f ||
+               std::fabs(tint) > 1e-6f;
+    }
+    bool has_primary() const {
+        return std::fabs(contrast) > 1e-6f ||
+               std::fabs(highlights) > 1e-6f ||
+               std::fabs(shadows) > 1e-6f ||
+               std::fabs(whites) > 1e-6f ||
+               std::fabs(blacks) > 1e-6f ||
+               std::fabs(saturation) > 1e-6f ||
+               std::fabs(vibrance) > 1e-6f;
+    }
+    bool is_identity() const { return !has_linear_pre() && !has_primary(); }
+};
+
+inline bool ref_parse_grade_spec(const std::string &spec, PrimaryGradeRef &out) {
+    out = PrimaryGradeRef{};
+    const size_t first = spec.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return true;
+    const size_t last = spec.find_last_not_of(" \t\r\n");
+    std::string s = spec.substr(first, last - first + 1);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (true) {
+        const size_t comma = s.find(',', pos);
+        if (comma == std::string::npos) {
+            parts.push_back(s.substr(pos));
+            break;
+        }
+        parts.push_back(s.substr(pos, comma - pos));
+        pos = comma + 1;
+    }
+    if (parts.size() != 12 || parts[0] != "v1") return false;
+    float v[11] = {};
+    for (int i = 0; i < 11; ++i) {
+        char *end = nullptr;
+        const float x = std::strtof(parts[i + 1].c_str(), &end);
+        if (end == parts[i + 1].c_str() || *end != '\0' || !std::isfinite(x)) return false;
+        v[i] = x;
+    }
+    out.exposure_ev = std::clamp(v[0], -4.0f, 4.0f);
+    out.temperature = std::clamp(v[1], -100.0f, 100.0f);
+    out.tint        = std::clamp(v[2], -100.0f, 100.0f);
+    out.contrast    = std::clamp(v[3], -100.0f, 100.0f);
+    out.pivot       = std::clamp(v[4], 0.10f, 0.90f);
+    out.highlights  = std::clamp(v[5], -100.0f, 100.0f);
+    out.shadows     = std::clamp(v[6], -100.0f, 100.0f);
+    out.whites      = std::clamp(v[7], -100.0f, 100.0f);
+    out.blacks      = std::clamp(v[8], -100.0f, 100.0f);
+    out.saturation  = std::clamp(v[9], -100.0f, 100.0f);
+    out.vibrance    = std::clamp(v[10], -100.0f, 100.0f);
+    return true;
+}
+
+inline float ref_inverse_apple_log_f32(float p) {
+    constexpr float kR0 = -0.05641088f;
+    constexpr float kRt = 0.01f;
+    constexpr float kC = 47.28711236f;
+    constexpr float kBeta = 0.00964052f;
+    constexpr float kGamma = 0.08550479f;
+    constexpr float kDelta = 0.69336945f;
+    constexpr float kPt = kC * (kRt - kR0) * (kRt - kR0);
+    const float pc = std::clamp(p, 0.0f, 1.0f);
+    if (pc >= kPt) {
+        return std::exp2((pc - kDelta) / kGamma) - kBeta;
+    }
+    return std::sqrt(std::max(pc, 0.0f) / kC) + kR0;
+}
+
+inline Rgb3f ref_linear_pre_scales(const PrimaryGradeRef &g) {
+    if (!g.has_linear_pre()) return {1.0f, 1.0f, 1.0f};
+    const float ev_mul = std::exp2(std::clamp(g.exposure_ev, -4.0f, 4.0f));
+    const float t = std::clamp(g.temperature, -100.0f, 100.0f) * 0.01f;
+    const float n = std::clamp(g.tint, -100.0f, 100.0f) * 0.01f;
+    if (std::fabs(t) <= 1e-6f && std::fabs(n) <= 1e-6f) {
+        return {ev_mul, ev_mul, ev_mul};
+    }
+    const float gr = std::exp2(0.35f * t + 0.15f * n);
+    const float gg = std::exp2(-0.20f * n);
+    const float gb = std::exp2(-0.35f * t + 0.15f * n);
+    const float luma = std::max(0.2126f * gr + 0.7152f * gg + 0.0722f * gb, 1e-6f);
+    return {ev_mul * (gr / luma), ev_mul * (gg / luma), ev_mul * (gb / luma)};
+}
+
+inline float ref_smoothstep(float e0, float e1, float x) {
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float ref_contrast_curve(float x, float pv, float k) {
+    if (x <= pv) {
+        const float u = std::clamp(x / pv, 0.0f, 1.0f);
+        return pv * std::pow(u, k);
+    }
+    const float inv_p = 1.0f - pv;
+    const float u = std::clamp((1.0f - x) / inv_p, 0.0f, 1.0f);
+    return 1.0f - inv_p * std::pow(u, k);
+}
+
+inline Rgb3f ref_apply_primary_grade(Rgb3f rgb, const PrimaryGradeRef &gr) {
+    float r = std::clamp(rgb.r, 0.0f, 1.0f);
+    float g = std::clamp(rgb.g, 0.0f, 1.0f);
+    float b = std::clamp(rgb.b, 0.0f, 1.0f);
+    if (!gr.has_primary()) return {r, g, b};
+
+    const float bl = std::clamp(gr.blacks, -100.0f, 100.0f) * 0.01f;
+    const float wh = std::clamp(gr.whites, -100.0f, 100.0f) * 0.01f;
+    if (std::fabs(bl) > 1e-6f || std::fabs(wh) > 1e-6f) {
+        const float black_pt = -bl * 0.12f;
+        const float white_pt = 1.0f - wh * 0.18f;
+        const float inv_span = 1.0f / std::max(white_pt - black_pt, 0.25f);
+        r = std::clamp((r - black_pt) * inv_span, 0.0f, 1.0f);
+        g = std::clamp((g - black_pt) * inv_span, 0.0f, 1.0f);
+        b = std::clamp((b - black_pt) * inv_span, 0.0f, 1.0f);
+    }
+
+    const float ct = std::clamp(gr.contrast, -100.0f, 100.0f) * 0.01f;
+    if (std::fabs(ct) > 1e-6f) {
+        const float pv = std::clamp(gr.pivot, 0.10f, 0.90f);
+        const float k = std::exp2(ct * 1.2f);
+        r = ref_contrast_curve(r, pv, k);
+        g = ref_contrast_curve(g, pv, k);
+        b = ref_contrast_curve(b, pv, k);
+    }
+
+    const float hi = std::clamp(gr.highlights, -100.0f, 100.0f) * 0.01f;
+    const float sh = std::clamp(gr.shadows, -100.0f, 100.0f) * 0.01f;
+    if (std::fabs(hi) > 1e-6f || std::fabs(sh) > 1e-6f) {
+        const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        const float sh_mask = (1.0f - ref_smoothstep(0.0f, 0.65f, y)) * ref_smoothstep(0.0f, 0.03f, y);
+        const float hi_mask = ref_smoothstep(0.35f, 1.0f, y);
+        const float delta = sh * 0.40f * sh_mask * (1.0f - y) + hi * 0.40f * hi_mask * y * (1.0f - 0.15f * y);
+        const float y_target = std::clamp(y + delta, 0.0f, 1.0f);
+        if (y > 1e-5f) {
+            const float scale = y_target / y;
+            r = std::clamp(r * scale, 0.0f, 1.0f);
+            g = std::clamp(g * scale, 0.0f, 1.0f);
+            b = std::clamp(b * scale, 0.0f, 1.0f);
+        }
+    }
+
+    const float sat = std::clamp(gr.saturation, -100.0f, 100.0f) * 0.01f;
+    const float vib = std::clamp(gr.vibrance, -100.0f, 100.0f) * 0.01f;
+    if (std::fabs(sat) > 1e-6f || std::fabs(vib) > 1e-6f) {
+        const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        const float mx = std::max(r, std::max(g, b));
+        const float mn = std::min(r, std::min(g, b));
+        const float chroma = mx - mn;
+        const float skin_raw = std::clamp((r - g) * 2.5f, 0.0f, 1.0f) *
+                               std::clamp((g - b) * 2.5f, 0.0f, 1.0f);
+        const float skin_prot = 1.0f - 0.65f * skin_raw;
+        const float vib_eff = (vib >= 0.0f)
+            ? (vib * (1.0f - chroma) * skin_prot)
+            : (vib * (1.0f - 0.5f * chroma));
+        const float sat_mul = std::max(0.0f, (1.0f + sat) * (1.0f + vib_eff));
+        r = std::clamp(y + (r - y) * sat_mul, 0.0f, 1.0f);
+        g = std::clamp(y + (g - y) * sat_mul, 0.0f, 1.0f);
+        b = std::clamp(y + (b - y) * sat_mul, 0.0f, 1.0f);
+    }
+
+    return {r, g, b};
+}
+
+inline Rgb3f ref_eval_full_grade_pixel(Rgb3f rgb, const PrimaryGradeRef &gr,
+                                       GradeInputSpaceRef space,
+                                       const CubeLut3D *lut, float lut_intensity) {
+    rgb = {std::clamp(rgb.r, 0.0f, 1.0f), std::clamp(rgb.g, 0.0f, 1.0f), std::clamp(rgb.b, 0.0f, 1.0f)};
+    if (gr.has_linear_pre()) {
+        const Rgb3f sc = ref_linear_pre_scales(gr);
+        if (space == GradeInputSpaceRef::kSrgbGamma) {
+            auto adj = [](float x, float s) {
+                const float lin = std::pow(std::max(x, 0.0f), 2.2f);
+                return std::pow(std::clamp(lin * s, 0.0f, 1.0f), 1.0f / 2.2f);
+            };
+            rgb = {adj(rgb.r, sc.r), adj(rgb.g, sc.g), adj(rgb.b, sc.b)};
+        } else if (space == GradeInputSpaceRef::kAppleLog) {
+            auto adj = [](float x, float s) {
+                const float lin = ref_inverse_apple_log_f32(x);
+                const float scaled = (lin > 0.0f) ? std::min(lin * s, 1.0f) : lin;
+                return ref_apple_log_oetf_f32(scaled);
+            };
+            rgb = {adj(rgb.r, sc.r), adj(rgb.g, sc.g), adj(rgb.b, sc.b)};
+        }
+    }
+    rgb = ref_apply_primary_grade(rgb, gr);
+    if (lut && lut->size > 1 && lut_intensity > 0.0f) {
+        const Rgb3f graded = ref_lut3d_tetrahedral(rgb, *lut);
+        rgb = ref_rgb_mix(rgb, graded, std::clamp(lut_intensity, 0.0f, 1.0f));
+    }
+    return {std::clamp(rgb.r, 0.0f, 1.0f), std::clamp(rgb.g, 0.0f, 1.0f), std::clamp(rgb.b, 0.0f, 1.0f)};
+}
+
 } // namespace proresforge
 
 #endif // PRORESFORGE_PF_COLOR_REF_H

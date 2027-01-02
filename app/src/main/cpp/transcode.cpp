@@ -1093,7 +1093,8 @@ int64_t estimate_mc_bitrate(int64_t src_bps, int crf, int w, int h, int fps)
 std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
                         enum AVPixelFormat out_fmt, int rotation,
                         bool need_scale, int out_w, int out_h,
-                        bool skip_lut = false)
+                        bool skip_lut = false,
+                        const PfEditSpec *edit = nullptr)
 {
     // [in]/[out] 标签把解析出的链连到手动创建的 buffersrc("in")/buffersink("out"):
     // 没有标签时 parse_ptr 不会自动连线,avfilter_graph_config 会报 pad 未连接。
@@ -1119,7 +1120,8 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
         out_w,
         out_h,
         skip_lut,
-        use_bt2020_short_name);
+        use_bt2020_short_name,
+        edit);
 }
 
 bool container_takes_audio(const AVOutputFormat *ofmt, enum AVCodecID id)
@@ -1168,6 +1170,11 @@ struct Pipe {
     int64_t duration_us = 0;
     int fps_num = 25;
     int fps_den = 1;
+    bool trim_active = false;
+    int64_t trim_start_us = 0;
+    int64_t trim_end_us = 0;
+    bool trim_done = false;
+    AVRational src_vtb{1, 25};
     Reporter rep;
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
     PrfRsLut *rs_lut = nullptr;
@@ -1371,6 +1378,28 @@ static int push_frame(Pipe *p, AVFrame *f, bool keep)
 
 int push_decoded(Pipe *p)
 {
+    if (p->trim_active) {
+        const AVRational utb{1, AV_TIME_BASE};
+        const int64_t raw_ts = (p->dframe->best_effort_timestamp != AV_NOPTS_VALUE)
+                                   ? p->dframe->best_effort_timestamp
+                                   : p->dframe->pts;
+        const int64_t frame_us = (raw_ts != AV_NOPTS_VALUE)
+                                     ? av_rescale_q(raw_ts, p->src_vtb, utb)
+                                     : 0;
+        if (frame_us < p->trim_start_us) {
+            av_frame_unref(p->dframe);
+            return 0;
+        }
+        if (p->trim_end_us > 0 && frame_us >= p->trim_end_us) {
+            p->trim_done = true;
+            av_frame_unref(p->dframe);
+            return 0;
+        }
+        if (raw_ts != AV_NOPTS_VALUE) {
+            const int64_t start_ts = av_rescale_q(p->trim_start_us, utb, p->src_vtb);
+            p->dframe->pts = (raw_ts > start_ts) ? (raw_ts - start_ts) : 0;
+        }
+    }
     return push_frame(p, p->dframe, false);
 }
 
@@ -1384,6 +1413,7 @@ int pump_decoder(Pipe *p)
         if (ret < 0) return ret;
         ret = push_decoded(p);
         if (ret < 0) return ret;
+        if (p->trim_done) break;
     }
     return 0;
 }
@@ -1404,7 +1434,78 @@ struct APipe {
     AVPacket *pkt = nullptr;
     int64_t last_out_pts = 0;
     bool pts_init = false;
+    bool trim_active = false;
+    int64_t trim_start_us = 0;
+    int64_t trim_end_us = 0;
+    bool trim_done = false;
+    AVFilterGraph *afg = nullptr;
+    AVFilterContext *afsrc = nullptr;
+    AVFilterContext *afsink = nullptr;
+    AVFrame *ffilt = nullptr;
 };
+
+int aac_init_audio_filter(APipe *a, const std::string &af_descr)
+{
+    if (af_descr.empty() || !a->dec || !a->enc) return 0;
+    const AVFilter *abuf = avfilter_get_by_name("abuffer");
+    const AVFilter *asnk = avfilter_get_by_name("abuffersink");
+    if (!abuf || !asnk) return AVERROR_FILTER_NOT_FOUND;
+
+    a->afg = avfilter_graph_alloc();
+    a->ffilt = av_frame_alloc();
+    if (!a->afg || !a->ffilt) return AVERROR(ENOMEM);
+
+    char ch_buf[64] = {0};
+    if (a->dec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        AVChannelLayout def_layout;
+        av_channel_layout_default(&def_layout, std::max(1, a->dec->ch_layout.nb_channels));
+        av_channel_layout_describe(&def_layout, ch_buf, sizeof(ch_buf));
+        av_channel_layout_uninit(&def_layout);
+    } else {
+        av_channel_layout_describe(&a->dec->ch_layout, ch_buf, sizeof(ch_buf));
+    }
+    const char *sfmt = av_get_sample_fmt_name(a->dec->sample_fmt);
+    char args[256];
+    std::snprintf(args, sizeof(args),
+                  "time_base=%d/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%s",
+                  a->ist ? a->ist->time_base.num : 1,
+                  a->ist ? a->ist->time_base.den : a->dec->sample_rate,
+                  a->dec->sample_rate,
+                  sfmt ? sfmt : "fltp",
+                  ch_buf[0] ? ch_buf : "stereo");
+    int ret = avfilter_graph_create_filter(&a->afsrc, abuf, "in", args, nullptr, a->afg);
+    if (ret < 0) return ret;
+    ret = avfilter_graph_create_filter(&a->afsink, asnk, "out", nullptr, nullptr, a->afg);
+    if (ret < 0) return ret;
+
+    const char *out_fmt = av_get_sample_fmt_name(a->enc->sample_fmt);
+    char fmt_tail[128];
+    std::snprintf(fmt_tail, sizeof(fmt_tail),
+                  ",aformat=sample_fmts=%s:sample_rates=%d:channel_layouts=stereo[out]",
+                  out_fmt ? out_fmt : "fltp", a->enc->sample_rate);
+    const std::string tail = "[in]" + af_descr + fmt_tail;
+
+    AVFilterInOut *outputs = avfilter_inout_alloc();
+    AVFilterInOut *inputs = avfilter_inout_alloc();
+    if (!outputs || !inputs) {
+        avfilter_inout_free(&outputs);
+        avfilter_inout_free(&inputs);
+        return AVERROR(ENOMEM);
+    }
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = a->afsrc;
+    outputs->pad_idx = 0;
+    outputs->next = nullptr;
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = a->afsink;
+    inputs->pad_idx = 0;
+    inputs->next = nullptr;
+    ret = avfilter_graph_parse_ptr(a->afg, tail.c_str(), &inputs, &outputs, nullptr);
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    if (ret < 0) return ret;
+    return avfilter_graph_config(a->afg, nullptr);
+}
 
 // 从 fifo 取样本喂编码器并写出包;allow_partial=true 仅用于结尾最后一帧
 // (AAC 除最后一帧外必须恰好 frame_size 个样本,否则编码器报 EINVAL)
@@ -1513,6 +1614,35 @@ int aac_flush_resample(APipe *a)
     return 0;
 }
 
+int aac_drain_audio_filter(APipe *a, bool allow_partial)
+{
+    if (!a->afsink || !a->ffilt) return 0;
+    while (true) {
+        int ret = av_buffersink_get_frame(a->afsink, a->ffilt);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
+        if (ret < 0) return ret;
+        const int n = a->ffilt->nb_samples;
+        if (n > 0) {
+            if (av_audio_fifo_space(a->afifo) < n) {
+                if (av_audio_fifo_realloc(a->afifo, av_audio_fifo_size(a->afifo) + n) < 0)
+                    av_log(nullptr, AV_LOG_WARNING, "transcode: audio fifo realloc(af %d) failed\n", n);
+            }
+            if (!a->pts_init) {
+                a->last_out_pts = 0;
+                a->pts_init = true;
+            }
+            const int w = av_audio_fifo_write(a->afifo, (void **)a->ffilt->data, n);
+            av_frame_unref(a->ffilt);
+            if (w < n) return w < 0 ? w : AVERROR(EINVAL);
+        } else {
+            av_frame_unref(a->ffilt);
+        }
+        ret = aac_emit_fifo(a, false);
+        if (ret < 0) return ret;
+    }
+    return allow_partial ? aac_emit_fifo(a, true) : 0;
+}
+
 // 把音频解码器里缓存的帧全部重采样编码写盘
 int pump_audio_dec(APipe *a)
 {
@@ -1520,14 +1650,47 @@ int pump_audio_dec(APipe *a)
         int ret = avcodec_receive_frame(a->dec, a->fin);
         if (ret == AVERROR(EAGAIN)) break;
         if (ret == AVERROR_EOF) {
+            if (a->afsrc) {
+                av_buffersrc_add_frame_flags(a->afsrc, nullptr, 0);
+                return aac_drain_audio_filter(a, true);
+            }
             ret = aac_flush_resample(a);
             if (ret < 0) return ret;
             return aac_emit_fifo(a, true); // 最后一帧允许不足 frame_size
         }
         if (ret < 0) return ret;
+        if (a->trim_active) {
+            const AVRational utb{1, AV_TIME_BASE};
+            const int64_t raw_ts = (a->fin->best_effort_timestamp != AV_NOPTS_VALUE)
+                                       ? a->fin->best_effort_timestamp
+                                       : a->fin->pts;
+            const int64_t aus = (raw_ts != AV_NOPTS_VALUE && a->ist)
+                                    ? av_rescale_q(raw_ts, a->ist->time_base, utb)
+                                    : 0;
+            if (aus < a->trim_start_us) {
+                av_frame_unref(a->fin);
+                continue;
+            }
+            if (a->trim_end_us > 0 && aus >= a->trim_end_us) {
+                a->trim_done = true;
+                av_frame_unref(a->fin);
+                continue;
+            }
+            if (raw_ts != AV_NOPTS_VALUE && a->ist) {
+                const int64_t st = av_rescale_q(a->trim_start_us, utb, a->ist->time_base);
+                a->fin->pts = (raw_ts > st) ? (raw_ts - st) : 0;
+            }
+        }
         if (a->fin->pts == AV_NOPTS_VALUE) a->fin->pts = a->last_out_pts;
-        ret = aac_encode_frame(a, a->fin);
-        av_frame_unref(a->fin);
+        if (a->afsrc) {
+            ret = av_buffersrc_add_frame_flags(a->afsrc, a->fin, 0);
+            av_frame_unref(a->fin);
+            if (ret < 0) return ret;
+            ret = aac_drain_audio_filter(a, false);
+        } else {
+            ret = aac_encode_frame(a, a->fin);
+            av_frame_unref(a->fin);
+        }
         if (ret != 0) return ret;
     }
     return 0;
@@ -1823,7 +1986,10 @@ int run_transcode(const TranscodeParams &params)
     // 全程由 Rust 引擎负责 ZIP64/mcraw 容器读取 + Bayer/LinearRaw 解码。
     DngZip dngzip;
     size_t raw_frame_count = 0;
+    size_t raw_start_frame = 0;
+    size_t raw_end_frame = 0;
     int zip_w = 0, zip_h = 0;
+    bool raw_gbrp_has_lut = false;
     // init 段首帧解码产物:zip/mcraw 路径直接 seed 进 FrameQueue<DngAvFrame>(见下方主循环),
     // 非 zip/mcraw 路径保持空,零影响。
     DngAvFrame seed_frame;
@@ -1877,6 +2043,18 @@ int run_transcode(const TranscodeParams &params)
     if (audio_mode.empty()) audio_mode = "copy";
     int faststart = (int)spec.get_i(SpecKeys::kFastStart, 1LL);
 
+    // Studio 剪辑与调色扩展键（trim / crop / xform / speed / grade / again）
+    PfEditSpec edit;
+    edit.trim = pf_parse_trim(spec.get(SpecKeys::kTrim));
+    edit.crop = pf_parse_crop(spec.get(SpecKeys::kCrop));
+    edit.xform = pf_parse_xform(spec.get(SpecKeys::kTransform));
+    edit.speed = pf_parse_speed(spec.get(SpecKeys::kSpeed));
+    edit.audio_gain = pf_parse_audio_gain(spec.get(SpecKeys::kAudioGain));
+    const std::string grade_spec = spec.get(SpecKeys::kGrade);
+    const bool has_grade = !grade_spec.empty();
+    const bool raw_has_geom =
+        edit.crop.active || edit.xform.active || (edit.speed.active && !edit.speed.conform);
+
     // DNG zip / MotionCam .mcraw 开关先于 avformat_open_input 判定(契约 §10.3 / §12)
     const std::string src_mode = spec.get(SpecKeys::kSource);
     const bool mcraw_no_shade = (src_mode == "mcraw_noshade");
@@ -1926,7 +2104,25 @@ int run_transcode(const TranscodeParams &params)
                 goto done;
             }
             raw_frame_count = (size_t)mcraw_info.nb_frames;
-            if (mcraw_read_frame_blob(mcraw_guard.mc, 0, seed_frame.raw, zerr) != 0) {
+            // 按 mcraw 源帧率换算 Trim 帧区间 [raw_start_frame, raw_end_frame)，零冗余解码前导帧
+            raw_start_frame = 0;
+            raw_end_frame = raw_frame_count;
+            if (edit.trim.active) {
+                const double bfps = (mcraw_info.fps_num > 0 && mcraw_info.fps_den > 0)
+                    ? ((double)mcraw_info.fps_num / (double)mcraw_info.fps_den)
+                    : ((fps_num > 0 && fps_den > 0) ? ((double)fps_num / (double)fps_den) : 25.0);
+                long long sf = std::llround(((double)edit.trim.start_us / 1000000.0) * bfps);
+                if (sf < 0) sf = 0;
+                if ((size_t)sf >= raw_frame_count) sf = (long long)(raw_frame_count - 1);
+                raw_start_frame = (size_t)sf;
+                if (edit.trim.end_us > 0) {
+                    long long ef = std::llround(((double)edit.trim.end_us / 1000000.0) * bfps);
+                    if (ef <= sf) ef = sf + 1;
+                    if ((size_t)ef > raw_frame_count) ef = (long long)raw_frame_count;
+                    raw_end_frame = (size_t)ef;
+                }
+            }
+            if (mcraw_read_frame_blob(mcraw_guard.mc, raw_start_frame, seed_frame.raw, zerr) != 0) {
                 av_log(nullptr, AV_LOG_ERROR, "transcode: mcraw 首帧读取失败: %s\n",
                        zerr.c_str());
                 result = kTranscodeInvalidInput;
@@ -1951,7 +2147,23 @@ int run_transcode(const TranscodeParams &params)
                 result = kTranscodeInvalidInput;
                 goto done;
             }
-            if (dngzip.read_frame(0, seed_frame.raw, zerr) != 0) {
+            raw_start_frame = 0;
+            raw_end_frame = raw_frame_count;
+            if (edit.trim.active) {
+                const double bfps = (fps_num > 0 && fps_den > 0)
+                    ? ((double)fps_num / (double)fps_den) : 25.0;
+                long long sf = std::llround(((double)edit.trim.start_us / 1000000.0) * bfps);
+                if (sf < 0) sf = 0;
+                if ((size_t)sf >= raw_frame_count) sf = (long long)(raw_frame_count - 1);
+                raw_start_frame = (size_t)sf;
+                if (edit.trim.end_us > 0) {
+                    long long ef = std::llround(((double)edit.trim.end_us / 1000000.0) * bfps);
+                    if (ef <= sf) ef = sf + 1;
+                    if ((size_t)ef > raw_frame_count) ef = (long long)raw_frame_count;
+                    raw_end_frame = (size_t)ef;
+                }
+            }
+            if (dngzip.read_frame(raw_start_frame, seed_frame.raw, zerr) != 0) {
                 av_log(nullptr, AV_LOG_ERROR, "transcode: dngzip 首帧读取失败: %s\n", zerr.c_str());
                 result = kTranscodeInvalidInput;
                 goto done;
@@ -1963,9 +2175,9 @@ int run_transcode(const TranscodeParams &params)
         //   * ProRes 422(Proxy/LT/Standard/HQ)与 4444:首帧完整试编并缓存 seed_rs_pkt,直出 icpf 包;
         //   * H.265/H.264/VP9 等其他编码家族:先探首帧几何与格式兼容性(rs_yuv_candidate),
         //     编码器选定 pix_fmt 后再对首帧试解 YUV(use_rust_yuv),直喂硬编/软编、跳过 filtergraph。
-        // 任一不支持项(如 .3dl LUT 或非支持 YUV 格式)均在写出容器字节前 100% 无损回退
-        // Rust GBRP16 + FFmpeg filtergraph。
-        {
+        // 启用裁切/旋转/翻转/非 conform 变速(raw_has_geom)时，转走 Rust 16-bit GBRP16(含完整
+        // 线性 EV/WB + 一级调色 + .cube LUT) → AVFilterGraph 几何变换，保持像素级精确。
+        if (!raw_has_geom) {
             const bool want_rs_prores =
                 fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
                 map_rust_prores_profile(profile, want_fmt, rs_prores_profile, rs_av_profile);
@@ -2003,6 +2215,17 @@ int run_transcode(const TranscodeParams &params)
 
             char rs_err[256] = {0};
             rs_guard.sess = prf_rs_session_create(&rs_cfg, rs_err, sizeof(rs_err));
+            if (rs_guard.sess && has_grade) {
+                if (prf_rs_session_set_grade(rs_guard.sess, grade_spec.c_str(),
+                                             rs_err, sizeof(rs_err)) != PRF_RS_OK) {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: RAW grade 参数非法: %s\n",
+                           rs_err[0] ? rs_err : "invalid grade");
+                    rs_guard.reset();
+                    result = AVERROR(EINVAL);
+                    goto done;
+                }
+            }
             if (rs_guard.sess) {
                 if (want_rs_prores) {
                     const uint8_t *rs_pkt_ptr = nullptr;
@@ -2098,12 +2321,36 @@ int run_transcode(const TranscodeParams &params)
             gcfg.dng_map = (dngmap == DngMap::APPLE_LOG)
                                ? PRF_RS_DNGMAP_APPLE_LOG
                                : PRF_RS_DNGMAP_NONE;
-            gcfg.lut_path = nullptr; // filtergraph 负责 .3dl LUT 与缩放
-            gcfg.lut_intensity = 0.0f;
+            const std::string gl_lut = spec.get(SpecKeys::kLut);
+            const double gl_lut_int = spec.get_d(SpecKeys::kLutIntensity, 1.0);
+            const bool gl_try_cube = !gl_lut.empty() && gl_lut_int > 0.0;
+            gcfg.lut_path = gl_try_cube ? gl_lut.c_str() : nullptr;
+            gcfg.lut_intensity = gl_try_cube
+                ? (float)std::clamp(gl_lut_int, 0.0, 1.0)
+                : 0.0f;
             gcfg.threads = (uint32_t)rs_threads;
             gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
             char gerr[256] = {0};
             raw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
+            if (raw_gbrp_guard.sess && gl_try_cube) {
+                raw_gbrp_has_lut = true;
+            } else if (!raw_gbrp_guard.sess && gl_try_cube) {
+                // 非 .cube（例如 .3dl）：退回无 LUT 的 Rust 会话，由 filtergraph 负责 .3dl
+                gcfg.lut_path = nullptr;
+                gcfg.lut_intensity = 0.0f;
+                gerr[0] = '\0';
+                raw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
+            }
+            if (raw_gbrp_guard.sess && has_grade) {
+                if (prf_rs_session_set_grade(raw_gbrp_guard.sess, grade_spec.c_str(),
+                                             gerr, sizeof(gerr)) != PRF_RS_OK) {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: RAW GBRP16 grade 参数非法: %s\n",
+                           gerr[0] ? gerr : "invalid grade");
+                    result = AVERROR(EINVAL);
+                    goto done;
+                }
+            }
             const int dec_rc = !raw_gbrp_guard.sess
                 ? -1
                 : (mcraw_src
@@ -2272,15 +2519,24 @@ int run_transcode(const TranscodeParams &params)
             src_h = dec->height;
         }
 
-        // 输出尺寸(spec 没给就取源尺寸,autorotate 之后)
-        if (out_w <= 0 || out_h <= 0) {
-            out_w = src_w;
-            out_h = src_h;
-            if (rotation == 90 || rotation == 270) {
-                int t = out_w;
-                out_w = out_h;
-                out_h = t;
+        // 旋转/翻转/裁切后的期望显示尺寸
+        const int total_rot = ((rotation + edit.xform.extra_rotate_deg) % 360 + 360) % 360;
+        const int disp_w = (total_rot == 90 || total_rot == 270) ? src_h : src_w;
+        const int disp_h = (total_rot == 90 || total_rot == 270) ? src_w : src_h;
+        if (edit.crop.active) {
+            if (!pf_compute_crop_rect(disp_w, disp_h, edit.crop,
+                                      edit.crop_px_x, edit.crop_px_y,
+                                      edit.crop_px_w, edit.crop_px_h)) {
+                edit.crop.active = false;
             }
+        }
+        const int expect_w = edit.crop.active ? edit.crop_px_w : disp_w;
+        const int expect_h = edit.crop.active ? edit.crop_px_h : disp_h;
+
+        // 输出尺寸(spec 没给就取旋转+裁切后的显示尺寸)
+        if (out_w <= 0 || out_h <= 0) {
+            out_w = expect_w;
+            out_h = expect_h;
         }
         out_w = round_down_even(out_w);
         out_h = round_down_even(out_h);
@@ -2316,10 +2572,23 @@ int run_transcode(const TranscodeParams &params)
                 fps_den = 1;
             }
         }
+        // 原生帧率重映射慢放(CONFORM_FPS): 保留每一帧 RAW，直接按变速系数缩放输出帧率
+        if (zip_src && edit.speed.active && edit.speed.conform &&
+            std::fabs(edit.speed.factor - 1.0) > 1e-4) {
+            const double target_fps = std::clamp(
+                ((double)fps_num / (double)(fps_den > 0 ? fps_den : 1)) * edit.speed.factor,
+                1.0, 240.0);
+            const double rounded_int = std::round(target_fps);
+            if (std::fabs(target_fps - rounded_int) < 0.01) {
+                fps_num = (int)rounded_int;
+                fps_den = 1;
+            } else {
+                fps_num = (int)std::llround(target_fps * 1000.0);
+                fps_den = 1000;
+            }
+        }
 
-        // 是否需要 scale(autorotate 后的期望尺寸与目标一致就不加,省一次缩放)
-        int expect_w = (rotation == 90 || rotation == 270) ? src_h : src_w;
-        int expect_h = (rotation == 90 || rotation == 270) ? src_w : src_h;
+        // 是否需要 scale(旋转+裁切后的期望尺寸与目标一致就不加,省一次缩放)
         bool need_scale = (out_w != expect_w || out_h != expect_h);
 
         // M3.4 零拷贝 Vulkan + HwSurfaceEncoder 预检与回退接缝（默认 PRF_ENABLE_GPU_ZERO_COPY=0）：
@@ -2432,7 +2701,7 @@ int run_transcode(const TranscodeParams &params)
         // 编码器(fallback chain)或 Rust Strip-Fused ProRes 422/4444 直通流配置
         enum AVPixelFormat enc_fmt = AV_PIX_FMT_NONE;
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-        if (!zip_src && !use_rust_prores &&
+        if (!use_rust_prores &&
             fam && fam->name && std::strcmp(fam->name, "prores") == 0 &&
             out_w >= 2 && out_h >= 2 && out_w <= 8192 && out_h <= 8192 &&
             map_rust_prores_profile(profile, want_fmt, rs_prores_profile, rs_av_profile) &&
@@ -2834,6 +3103,23 @@ int run_transcode(const TranscodeParams &params)
             enum AVCodecID aid = a_ist->codecpar->codec_id;
             const char *cname = (oc->oformat && oc->oformat->name) ? oc->oformat->name : "unknown";
             const char *aname = avcodec_get_name(aid);
+            const bool need_audio_dsp =
+                edit.trim.active || edit.audio_gain.active ||
+                (edit.speed.active && std::fabs(edit.speed.factor - 1.0) > 1e-4);
+            if (need_audio_dsp && audio_mode == "copy") {
+                if (container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) {
+                    av_log(nullptr, AV_LOG_INFO,
+                           "transcode: Trim/变速/音频增益生效，音轨由 copy 自动切换为 AAC 重编码\n");
+                    audio_mode = "aac";
+                } else {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: container '%s' does not support AAC re-encoding required by "
+                           "Trim/Speed/Audio gain; select 'drop' audio or use MP4/MOV\n",
+                           cname);
+                    result = 2;
+                    goto done;
+                }
+            }
 
             if (audio_mode == "copy" && !container_takes_audio(oc->oformat, aid)) {
                 if (container_takes_audio(oc->oformat, AV_CODEC_ID_AAC)) {
@@ -3136,6 +3422,16 @@ int run_transcode(const TranscodeParams &params)
                 gcfg.disable_lens_shading = mcraw_no_shade ? 1 : 0;
                 char gerr[256] = {0};
                 raw_gbrp_guard.sess = prf_rs_session_create(&gcfg, gerr, sizeof(gerr));
+                if (raw_gbrp_guard.sess && has_grade) {
+                    if (prf_rs_session_set_grade(raw_gbrp_guard.sess, grade_spec.c_str(),
+                                                 gerr, sizeof(gerr)) != PRF_RS_OK) {
+                        av_log(nullptr, AV_LOG_ERROR,
+                               "transcode: RAW GBRP16 fallback grade 参数非法: %s\n",
+                               gerr[0] ? gerr : "invalid grade");
+                        result = AVERROR(EINVAL);
+                        goto done;
+                    }
+                }
                 const int dec_rc = !raw_gbrp_guard.sess
                     ? -1
                     : (mcraw_src
@@ -3177,21 +3473,57 @@ int run_transcode(const TranscodeParams &params)
                     rs_lut_pix_fmt = PRF_RS_PIXFMT_YUV420P;
                     fmt_ok = true;
                 }
-                if (want_vlut && fmt_ok) {
+                if ((want_vlut || has_grade) && fmt_ok) {
                     char lerr[256] = {0};
-                    rs_lut_guard.lut = prf_rs_lut_create(
-                        lut_path.c_str(), (float)lut_int, 0, lerr, sizeof(lerr));
-                    if (rs_lut_guard.lut) {
-                        use_rust_video_lut = true;
-                        const char *epf = av_get_pix_fmt_name(enc_fmt);
-                        av_log(nullptr, AV_LOG_INFO,
-                               "transcode: Rust NEON video .cube LUT enabled "
-                               "(pix_fmt=%s intensity=%.3f)\n",
-                               epf ? epf : "unknown", lut_int);
-                    } else {
-                        av_log(nullptr, AV_LOG_INFO,
-                               "transcode: Rust video LUT fallback to FFmpeg lut3d (%s)\n",
-                               lerr[0] ? lerr : "unsupported");
+                    if (has_grade) {
+                        rs_lut_guard.lut = prf_rs_lut_create_graded(
+                            grade_spec.c_str(),
+                            want_vlut ? lut_path.c_str() : nullptr,
+                            (float)lut_int,
+                            PRF_RS_GRADE_SPACE_SRGB,
+                            0, lerr, sizeof(lerr));
+                        if (rs_lut_guard.lut) {
+                            use_rust_video_lut = want_vlut;
+                            const char *epf = av_get_pix_fmt_name(enc_fmt);
+                            av_log(nullptr, AV_LOG_INFO,
+                                   "transcode: Rust NEON composite grade%s enabled (pix_fmt=%s)\n",
+                                   want_vlut ? " + .cube LUT" : "",
+                                   epf ? epf : "unknown");
+                        } else if (want_vlut) {
+                            // 可能是 .3dl LUT：先在 Rust 烘焙纯一级调色，.3dl 交由 filtergraph
+                            lerr[0] = '\0';
+                            rs_lut_guard.lut = prf_rs_lut_create_graded(
+                                grade_spec.c_str(), nullptr, 0.0f,
+                                PRF_RS_GRADE_SPACE_SRGB, 0, lerr, sizeof(lerr));
+                            if (!rs_lut_guard.lut) {
+                                av_log(nullptr, AV_LOG_ERROR,
+                                       "transcode: grade 参数非法: %s\n",
+                                       lerr[0] ? lerr : "invalid grade");
+                                result = AVERROR(EINVAL);
+                                goto done;
+                            }
+                        } else {
+                            av_log(nullptr, AV_LOG_ERROR,
+                                   "transcode: grade 参数非法: %s\n",
+                                   lerr[0] ? lerr : "invalid grade");
+                            result = AVERROR(EINVAL);
+                            goto done;
+                        }
+                    } else if (want_vlut) {
+                        rs_lut_guard.lut = prf_rs_lut_create(
+                            lut_path.c_str(), (float)lut_int, 0, lerr, sizeof(lerr));
+                        if (rs_lut_guard.lut) {
+                            use_rust_video_lut = true;
+                            const char *epf = av_get_pix_fmt_name(enc_fmt);
+                            av_log(nullptr, AV_LOG_INFO,
+                                   "transcode: Rust NEON video .cube LUT enabled "
+                                   "(pix_fmt=%s intensity=%.3f)\n",
+                                   epf ? epf : "unknown", lut_int);
+                        } else {
+                            av_log(nullptr, AV_LOG_INFO,
+                                   "transcode: Rust video LUT fallback to FFmpeg lut3d (%s)\n",
+                                   lerr[0] ? lerr : "unsupported");
+                        }
                     }
                 }
             }
@@ -3209,7 +3541,7 @@ int run_transcode(const TranscodeParams &params)
             }
             char bargs[512];
             if (zip_src) {
-                // Rust RAW 引擎直写 gbrp16le(applelog 已在解包时烘焙),time_base=fps_den/fps_num,sar=1
+                // Rust RAW 引擎直写 gbrp16le(applelog 与一级调色已在解包时烘焙),time_base=fps_den/fps_num,sar=1
                 std::snprintf(bargs, sizeof(bargs),
                               "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
                               zip_w, zip_h, (int)AV_PIX_FMT_GBRP16LE, fps_den, fps_num, 1, 1);
@@ -3230,8 +3562,9 @@ int run_transcode(const TranscodeParams &params)
                 result = ret;
                 goto done;
             }
+            const bool skip_fg_lut = zip_src ? raw_gbrp_has_lut : use_rust_video_lut;
             std::string descr = build_descr(spec, fps_num, fps_den, enc_fmt, rotation, need_scale,
-                                            out_w, out_h, use_rust_video_lut);
+                                            out_w, out_h, skip_fg_lut, &edit);
             AVFilterInOut *inputs = avfilter_inout_alloc();
             AVFilterInOut *outputs = avfilter_inout_alloc();
             if (!inputs || !outputs) {
@@ -3274,7 +3607,7 @@ int run_transcode(const TranscodeParams &params)
         vp.pkt = pkt;
         vp.enc_tb = (AVRational){fps_den, fps_num};
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-        if (use_rust_video_lut) {
+        if (rs_lut_guard.lut) {
             vp.rs_lut = rs_lut_guard.lut;
             vp.rs_lut_pix_fmt = rs_lut_pix_fmt;
             const enum AVColorSpace dcs =
@@ -3300,16 +3633,36 @@ int run_transcode(const TranscodeParams &params)
         vp.fps_num = fps_num;
         vp.fps_den = fps_den;
         if (zip_src) {
-            // 契约 §10.3:进度分母就是帧数;时长按 nb_frames/fps 折算
-            vp.rep.total = (int64_t)raw_frame_count;
-            vp.duration_us = av_rescale_q((int64_t)raw_frame_count,
+            const size_t trimmed_raw = (raw_end_frame > raw_start_frame)
+                ? (raw_end_frame - raw_start_frame) : raw_frame_count;
+            // 契约 §10.3:进度分母就是实际导出帧数;时长按 trimmed/fps 折算
+            vp.rep.total = (int64_t)trimmed_raw;
+            vp.duration_us = av_rescale_q((int64_t)trimmed_raw,
                                          (AVRational){fps_den, fps_num},
                                          (AVRational){1, AV_TIME_BASE});
         } else {
+            vp.src_vtb = v_ist->time_base;
+            if (edit.trim.active) {
+                vp.trim_active = true;
+                vp.trim_start_us = edit.trim.start_us;
+                vp.trim_end_us = edit.trim.end_us;
+                const int64_t span_us = (edit.trim.end_us > edit.trim.start_us)
+                    ? (edit.trim.end_us - edit.trim.start_us)
+                    : ((vp.duration_us > edit.trim.start_us) ? (vp.duration_us - edit.trim.start_us) : 0);
+                if (span_us > 0) {
+                    vp.duration_us = (edit.speed.active && edit.speed.factor > 0.0)
+                        ? (int64_t)((double)span_us / edit.speed.factor)
+                        : span_us;
+                }
+            } else if (edit.speed.active && edit.speed.factor > 0.0 && vp.duration_us > 0) {
+                vp.duration_us = (int64_t)((double)vp.duration_us / edit.speed.factor);
+            }
             int64_t nb = v_ist->nb_frames;
-            if (nb <= 0 && ic->duration > 0) {
+            if (vp.duration_us > 0) {
                 double fps = (double)fps_num / (fps_den > 0 ? fps_den : 1);
-                if (fps > 0) nb = (int64_t)((double)ic->duration / (double)AV_TIME_BASE * fps + 0.5);
+                if (fps > 0 && (edit.trim.active || edit.speed.active || nb <= 0)) {
+                    nb = (int64_t)((double)vp.duration_us / (double)AV_TIME_BASE * fps + 0.5);
+                }
             }
             vp.rep.total = nb > 0 ? nb : -1;
         }
@@ -3323,12 +3676,30 @@ int run_transcode(const TranscodeParams &params)
         ap.fin = aframe_in;
         ap.fout = aframe_out;
         ap.pkt = apkt;
+        if (edit.trim.active) {
+            ap.trim_active = true;
+            ap.trim_start_us = edit.trim.start_us;
+            ap.trim_end_us = edit.trim.end_us;
+        }
         if (aenc) {
             ap.afifo = av_audio_fifo_alloc(aenc->sample_fmt, aenc->ch_layout.nb_channels,
                                            (aenc->frame_size > 0 ? aenc->frame_size : 1024) * 4);
             if (!ap.afifo) {
                 result = AVERROR(ENOMEM);
                 goto done;
+            }
+            const std::string af_descr =
+                pf_build_audio_filter_descr(edit.audio_gain, edit.speed, vp.duration_us);
+            if (!af_descr.empty()) {
+                ret = aac_init_audio_filter(&ap, af_descr);
+                if (ret < 0) {
+                    av_log(nullptr, AV_LOG_ERROR,
+                           "transcode: 音频滤镜初始化失败 (%s): %s\n",
+                           af_descr.c_str(), err_str(ret));
+                    result = ret;
+                    goto done;
+                }
+                av_log(nullptr, AV_LOG_INFO, "transcode: 音频 DSP 启用: %s\n", af_descr.c_str());
             }
         }
     }
@@ -3412,7 +3783,12 @@ int run_transcode(const TranscodeParams &params)
                         ? 0 : av_rescale_q(pts, a_ist->time_base, (AVRational){1, AV_TIME_BASE});
                     const int64_t video_us = av_rescale_q(video_pts,
                         (AVRational){fps_den, fps_num}, (AVRational){1, AV_TIME_BASE});
-                    if (pts != AV_NOPTS_VALUE && audio_us > video_us && !drain_all) {
+                    const double spd = (edit.speed.active && edit.speed.factor > 0.0)
+                        ? edit.speed.factor : 1.0;
+                    const int64_t target_audio_us =
+                        (edit.trim.active ? edit.trim.start_us : 0) +
+                        (int64_t)((double)video_us * spd);
+                    if (pts != AV_NOPTS_VALUE && audio_us > target_audio_us && !drain_all) {
                         audio_packet_pending = true;
                         break;
                     }
@@ -3450,18 +3826,20 @@ int run_transcode(const TranscodeParams &params)
                 return 0;
             };
 
-            const size_t total_frames = raw_frame_count;
+            const size_t total_frames = (raw_end_frame > raw_start_frame)
+                ? (raw_end_frame - raw_start_frame) : raw_frame_count;
             auto read_raw_frame = [&](size_t frame_idx, std::vector<uint8_t> &out_raw,
                                       std::string &e) -> int {
+                const size_t abs_idx = raw_start_frame + frame_idx;
                 if (mcraw_src) {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
-                    return mcraw_read_frame_blob(mcraw_guard.mc, frame_idx, out_raw, e);
+                    return mcraw_read_frame_blob(mcraw_guard.mc, abs_idx, out_raw, e);
 #else
                     e = "mcraw not built";
                     return -1;
 #endif
                 }
-                return dngzip.read_frame(frame_idx, out_raw, e);
+                return dngzip.read_frame(abs_idx, out_raw, e);
             };
             if (use_rust_prores) {
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
@@ -3922,6 +4300,16 @@ int run_transcode(const TranscodeParams &params)
             }
         } else {
 
+        // Trim 起点快速 seek（关键帧向后回退，随后由 push_decoded/pump_audio_dec 精确丢弃前置帧）
+        if (edit.trim.active && edit.trim.start_us > 0) {
+            const AVRational utb{1, AV_TIME_BASE};
+            const int64_t seek_ts = av_rescale_q(edit.trim.start_us, utb, v_ist->time_base);
+            if (av_seek_frame(ic, vstream, seek_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+                if (dec) avcodec_flush_buffers(dec);
+                if (adec) avcodec_flush_buffers(adec);
+            }
+        }
+
         bool eof_seen = false;
         bool audio_reported = false;
         while (true) {
@@ -3929,7 +4317,8 @@ int run_transcode(const TranscodeParams &params)
                 result = 1;
                 goto done;
             }
-            ret = av_read_frame(ic, pkt);
+            const bool trim_all_done = vp.trim_done && (!audio_aac || !adec || ap.trim_done);
+            ret = trim_all_done ? AVERROR_EOF : av_read_frame(ic, pkt);
             if (ret < 0) {
                 // 只有真正的 EOF 才能进入解码器冲刷；I/O 错误、EAGAIN 等
                 // 不能被误当成输入结束，否则会把截断/读失败输入报告成成功。
@@ -4237,6 +4626,8 @@ done:
     if (sframe) av_frame_free(&sframe);
     if (aframe_in) av_frame_free(&aframe_in);
     if (aframe_out) av_frame_free(&aframe_out);
+    if (ap.ffilt) av_frame_free(&ap.ffilt);
+    if (ap.afg) avfilter_graph_free(&ap.afg);
     if (ap.afifo) av_audio_fifo_free(ap.afifo);
 
     if (result != 0 && result != 1) {
