@@ -175,7 +175,12 @@ object JobBus {
             _jobs.update { map ->
                 val next = LinkedHashMap<String, JobRecord>()
                 map.forEach { (k, v) ->
-                    if (k in idSet && v.state == JobState.QUEUED) return@forEach
+                    // K-04 回滚：同时移除仍处于 QUEUED 或排队期即已取消（startedAt == 0L）的记录
+                    if (k in idSet && (v.state == JobState.QUEUED ||
+                            (v.state == JobState.CANCELLED && v.startedAt == 0L))
+                    ) {
+                        return@forEach
+                    }
                     next[k] = v
                 }
                 next
@@ -251,8 +256,18 @@ object JobBus {
             _jobs.update { map ->
                 val rec = map[id] ?: return@update map
                 if (rec.state.isTerminalState()) {
-                    result = rec
-                    return@update map
+                    // 保留终态 state/endedAt，但合并收尾回填的真实耗时/输入输出大小元数据
+                    val merged = rec.copy(
+                        durationMs = if (rec.durationMs > 0L) rec.durationMs else durationMs,
+                        inSize = if (rec.inSize > 0L) rec.inSize else inSize,
+                        outSize = if (rec.outSize > 0L) rec.outSize else outSize,
+                        error = rec.error ?: error,
+                    )
+                    result = merged
+                    if (merged == rec) return@update map
+                    val next = LinkedHashMap(map)
+                    next[id] = merged
+                    return@update next
                 }
                 val next = LinkedHashMap(map)
                 val updated = rec.copy(

@@ -104,6 +104,7 @@ class TranscodeService : Service() {
      * 原样留给下一个服务实例。仅在主线程访问(runQueue 协程与 onDestroy)。
      */
     private val ownedIds = mutableSetOf<String>()
+    private val recordedIds = mutableSetOf<String>()
 
     /**
      * R12-9:系统给 mediaProcessing 前台服务自动持锁要到 Android 15(API 35)才有,
@@ -143,11 +144,17 @@ class TranscodeService : Service() {
                 .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "proresforge:transcode")
                 .apply {
                     setReferenceCounted(false)
-                    // 上限兜底,与 Android 15 mediaProcessing 6 小时时限一致
                     acquire(6 * 60 * 60 * 1000L)
                 }
         }
         ensureQueueRunning()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        AppLog.w(TAG, "mediaProcessing 前台服务超时 (startId=$startId fgsType=$fgsType)，优雅取消当前队列")
+        stopRequested = true
+        JobBus.currentId.value?.let { JobBus.cancel(it) }
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -201,17 +208,18 @@ class TranscodeService : Service() {
         // 也投在 finalizeScope(K-02)。这里只在「nativeRun 还没返回」时才于主线程
         // 有界等待(K-06):任务已到终态的销毁路径最多差一次落库/删输出,主线程
         // 干等 2 秒只有 ANR 风险没有收益。
+        stopRequested = true
         if (finalizeId != null) {
             finalizeInterrupted(finalizeId, running, nativeActive = interruptedId != null)
         }
-        // R10-9:runQueue 被打断时它自己的队尾补录(见 runQueue 末尾)跑不到;已经
-        // finish 的任务可能没有历史,还没 begin 的 QUEUED 任务则留着入队时建的
-        // 0 字节文档。这里统一兜底(细节见 finalizeRemainingJobs)。
-        finalizeRemainingJobs()
-        clearPendingCancel()
+        // 排除正在收尾的 finalizeId，避免与 finalizeInterrupted 并发删文档/覆写历史
+        finalizeRemainingJobs(excludeId = finalizeId)
+        // 不在此处 clearPendingCancel()：若 runJob 仍在 probe/fd 阶段尚未进入 nativeRun，
+        // 清掉 pending 会让该任务忽略取消并继续完整转码。
         unregisterThermalMonitor()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        Notifications.cancel(this, NOTIF_ID)
         AppLog.i(TAG, "service destroy")
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
@@ -221,26 +229,18 @@ class TranscodeService : Service() {
 
     /** 串行消费队列:一个跑完再下一个;队列空则收工。外层 try/finally 保证前台状态必释放。 */
     private suspend fun runQueue() {
-        // 已经写过历史的 id(排队期被取消的任务没有 finish() 路径,收尾时补写)
-        val recorded = mutableSetOf<String>()
         var fatalError = false
         try {
             while (serviceScope.isActive) {
-                // R12-2:先扫描登记、再判断退出 —— stopSelf 之前最后看到的排队任务都
-                // 会进 ownedIds(销毁时照样清理);stopSelf 之后新入队的批次不经过任何
-                // 扫描,不会被旧实例的 onDestroy 误清。
                 val records = JobBus.jobs.value.values
                 val queued = records.filter { it.state == JobState.QUEUED }
-                // R12-2 收口:CANCELLED 一并登记 —— 长任务运行期间「入队即取消」的任务,
-                // 下次扫描时已不是 QUEUED,漏登记会跳过它的终态补录与 0 字节孤儿文档
-                // 清理(R12-12)。补录/补删幂等,上一实例的残留记录被登记也无害。
-                ownedIds.addAll(
-                    records.filter { it.state == JobState.QUEUED || it.state == JobState.CANCELLED }
-                        .map { it.id }
-                )
+                // 仅登记本实例实际观察到的 QUEUED 任务，不把旧批次遗留的 CANCELLED 重新认领落库
+                ownedIds.addAll(queued.map { it.id })
                 if (stopRequested) break
                 val nextId = queued.firstOrNull()?.id ?: break
                 val spec = JobBus.jobs.value[nextId]?.spec ?: continue
+                // 每个任务开始前续期 wakelock，避免超过 6 小时队列在 API 24-34 失去唤醒保护
+                wakeLock?.let { wl -> runCatching { wl.acquire(6 * 60 * 60 * 1000L) } }
                 if (!JobBus.begin(nextId)) continue // 已被取消/移除,跳过
                 // K-01:上一任务的取消可能落在「nativeRun 已返回但 finish/落库未完」的窗口,
                 // JobBus.cancel 里的 nativeCancel 会因转码不在跑而把请求留在 pending;
@@ -274,7 +274,8 @@ class TranscodeService : Service() {
                     // K-02/P2-06:落库 + 终端通知包进 NonCancellable，且单任务落库/通知异常隔离，
                     // 防止历史写盘或通知故障杀死整条消费队列循环。
                     withContext(NonCancellable) {
-                        if (finalRec != null && recorded.add(nextId)) {
+                        if (finalRec != null && recordedIds.add(nextId)) {
+                            ownedIds.remove(nextId)
                             runCatching { jobStore.recordFinish(finalRec) }
                                 .onSuccess { saved ->
                                     if (!saved) AppLog.w(TAG, "job 历史落盘返回失败: id=$nextId")
@@ -322,7 +323,8 @@ class TranscodeService : Service() {
                     val terminal = rec.state == JobState.DONE ||
                         rec.state == JobState.FAILED ||
                         rec.state == JobState.CANCELLED
-                    if (terminal && recorded.add(rec.id)) {
+                    if (terminal && recordedIds.add(rec.id)) {
+                        ownedIds.remove(rec.id)
                         runCatching { jobStore.recordFinish(rec) }
                             .onFailure { AppLog.w(TAG, "队尾补录历史失败: id=${rec.id}", it) }
                         // R12-12:排队期被取消的任务没有 finish() 路径,入队时预建的
@@ -466,10 +468,11 @@ class TranscodeService : Service() {
                 )
             }
 
-            // 3.5) 取消可能在 nativeRun 之前就已到达(probe/fd/buildSpec 期间)。
-            //   JobBus 里已经是 CANCELLED ⇒ 不必再跑,也别把 pending 留给下一个任务。
-            if (JobBus.jobs.value[id]?.state == JobState.CANCELLED) {
-                AppLog.i(TAG, "任务在 nativeRun 前已被取消,跳过")
+            // 3.5) 取消/销毁可能在 nativeRun 之前就已到达(probe/fd/buildSpec 期间)。
+            if (stopRequested || !serviceScope.isActive ||
+                JobBus.jobs.value[id]?.state == JobState.CANCELLED
+            ) {
+                AppLog.i(TAG, "任务在 nativeRun 前已被取消/服务停止,跳过")
                 clearPendingCancel()
                 runCatching { closeDetachedFd(inPair.first) }
                 if (outFd >= 0) closeDetachedFd(outFd)
@@ -700,16 +703,25 @@ class TranscodeService : Service() {
      * R12-2:只清理 [ownedIds] 里的任务 —— stopSelf 之后、onDestroy 之前新入队的
      * 批次不属于本实例生命周期,原样留给下一个服务实例。
      */
-    private fun finalizeRemainingJobs() {
+    private fun finalizeRemainingJobs(excludeId: String? = null) {
         val snapshot = JobBus.jobs.value
         if (snapshot.isEmpty()) return
+        val activeId = excludeId ?: activeRun?.id
         val needsRecord = ArrayList<JobRecord>()
         val queuedRecs = ArrayList<JobRecord>()
         for (rec in snapshot.values) {
-            if (rec.id !in ownedIds) continue
+            if (rec.id == activeId || rec.id !in ownedIds) continue
             when {
-                rec.state.isTerminalState() -> needsRecord += rec
-                rec.state == JobState.QUEUED -> queuedRecs += rec
+                rec.state.isTerminalState() -> {
+                    if (recordedIds.add(rec.id)) {
+                        needsRecord += rec
+                    }
+                    ownedIds.remove(rec.id)
+                }
+                rec.state == JobState.QUEUED -> {
+                    queuedRecs += rec
+                    ownedIds.remove(rec.id)
+                }
             }
         }
         if (needsRecord.isEmpty() && queuedRecs.isEmpty()) return
@@ -795,17 +807,32 @@ class TranscodeService : Service() {
     // ------------------------------------------------------------------ 前台通知
 
     /**
-     * 立刻把服务提到前台(初始/无进度状态),API 29+ 带 mediaProcessing 类型。
+     * 立刻把服务提到前台(初始/无进度状态):
+     * - API 35+: mediaProcessing (与 6h/日配额配套)
+     * - API 29-34: dataSync (API 34 会把未声明的未来类型 mediaProcessing 判为非法并抛异常)
+     * - API <29: 两参 startForeground
      * @return true = 已进前台,调用方可以继续跑队列;false = 失败(内部已 stopSelf,
      *   调用方必须中止后续流程,见 onCreate 的 R10-10 分支)。
      */
     private fun promoteToForeground(text: String, pct: Int): Boolean {
         val n = buildForegroundNotification(text, pct)
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
-            } else {
-                startForeground(NOTIF_ID, n)
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM -> {
+                    startForeground(
+                        NOTIF_ID,
+                        n,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                    )
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    startForeground(
+                        NOTIF_ID,
+                        n,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    )
+                }
+                else -> startForeground(NOTIF_ID, n)
             }
             true
         } catch (e: Exception) {
@@ -818,15 +845,15 @@ class TranscodeService : Service() {
             // runQueue,要么以非前台身份开转码,要么马上走进销毁路径把本批空文档删掉、
             // 留一条取消记录,用户看到的是「点了开始就没了」。
             AppLog.e(TAG, "startForeground 失败,停止服务", e)
+            Notifications.cancel(this, NOTIF_ID)
             stopSelf()
             false
         }
     }
 
     private fun buildForegroundNotification(text: String, pct: Int): Notification =
-        Notifications.progress(
+        Notifications.buildProgress(
             this,
-            NOTIF_ID,
             getString(R.string.app_name),
             text,
             pct,

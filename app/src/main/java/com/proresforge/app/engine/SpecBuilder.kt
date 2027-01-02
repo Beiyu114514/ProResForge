@@ -42,8 +42,8 @@ object SpecBuilder {
         val isVp9 = spec.format == OutFormat.VP9
         val isProres = spec.format == OutFormat.PRORES
 
-        val edit = spec.editRecipe.clip
-        val grade = spec.editRecipe.grade
+        val edit = spec.editRecipe.clip.sanitized()
+        val grade = spec.editRecipe.grade.sanitized()
 
         // ---- 输出尺寸(偶数;0 = 源尺寸)---- 按容器旋转 + 手动旋转 + 裁切后的显示宽高计算
         val totalRot = (((facts.rotation + edit.normalizedRotateDeg) % 360) + 360) % 360

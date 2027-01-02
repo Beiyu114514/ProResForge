@@ -4,6 +4,7 @@
     <!-- 契约 §8.3:前台转码服务所需权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 13+ 运行时权限,由 UI 层请求(契约 §8.2) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 转码期间保持 CPU 唤醒 -->
@@ -33,7 +34,7 @@
         <service
             android:name=".engine.TranscodeService"
             android:exported="false"
-            android:foregroundServiceType="mediaProcessing" />
+            android:foregroundServiceType="mediaProcessing|dataSync" />
 
         <!-- 日志文件分享(filesDir/logs/) -->
         <provider

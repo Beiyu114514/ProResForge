@@ -97,6 +97,9 @@ object Notifications {
     fun progress(
         context: Context,
         id: Int,
+    /** 构建进度通知但不立即下发（供 startForeground 使用，避免失败时残留常驻通知）。 */
+    fun buildProgress(
+        context: Context,
         title: String,
         text: String,
         pct: Int,
@@ -113,7 +116,7 @@ object Notifications {
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .build()
-        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+        return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_transcode)
             .setContentTitle(title)
             .setContentText(text)
@@ -126,6 +129,17 @@ object Notifications {
             .setPublicVersion(publicVersion)
             .addAction(0, context.getString(R.string.btn_cancel), cancelIntent)
             .build()
+    }
+
+    fun progress(
+        context: Context,
+        id: Int,
+        title: String,
+        text: String,
+        pct: Int,
+        cancelIntent: PendingIntent
+    ): Notification {
+        val n = buildProgress(context, title, text, pct, cancelIntent)
         notify(context, id, n)
         return n
     }
@@ -215,6 +229,10 @@ object Notifications {
             .setPublicVersion(publicVersion)
         if (error.isNotEmpty()) builder.setSubText(error)
         notify(context, id, builder.build())
+    }
+
+    fun cancel(context: Context, id: Int) {
+        runCatching { NotificationManagerCompat.from(context).cancel(id) }
     }
 
     /**
