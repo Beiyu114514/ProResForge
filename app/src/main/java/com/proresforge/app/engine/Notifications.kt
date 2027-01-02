@@ -94,9 +94,6 @@ object Notifications {
      * @param cancelIntent 「取消」按钮的 PendingIntent(一般为 Service 的取消动作)
      * @return 已下发的通知本体(Service 可直接拿它 startForeground)
      */
-    fun progress(
-        context: Context,
-        id: Int,
     /** 构建进度通知但不立即下发（供 startForeground 使用，避免失败时残留常驻通知）。 */
     fun buildProgress(
         context: Context,

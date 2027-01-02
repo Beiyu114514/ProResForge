@@ -402,7 +402,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                             recipe.clip.audioMute,
                             recipe.clip.fadeInMs,
                             recipe.clip.fadeOutMs,
-                            recipe.clip.selectedAudioTracks.firstOrNull() ?: -1,
+                            recipe.clip.selectedAudioTracks?.firstOrNull() ?: -1,
                         )
                         if (seekToUs > 0L) hwPlayer.seekToUs(seekToUs)
                         usingHwBackend = true
@@ -1138,7 +1138,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             recipe.clip.audioMute,
             recipe.clip.fadeInMs,
             recipe.clip.fadeOutMs,
-            recipe.clip.selectedAudioTracks.firstOrNull() ?: -1,
+            recipe.clip.selectedAudioTracks?.firstOrNull() ?: -1,
         )
         rawPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
         rawPlayer.setSpeed(recipe.clip.speed)
