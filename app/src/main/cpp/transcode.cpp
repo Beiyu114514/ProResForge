@@ -1095,7 +1095,9 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
                         enum AVPixelFormat out_fmt, int rotation,
                         bool need_scale, int out_w, int out_h,
                         bool skip_lut = false,
-                        const PfEditSpec *edit = nullptr)
+                        const PfEditSpec *edit = nullptr,
+                        int pre_straighten_w = 0,
+                        int pre_straighten_h = 0)
 {
     // [in]/[out] 标签把解析出的链连到手动创建的 buffersrc("in")/buffersink("out"):
     // 没有标签时 parse_ptr 不会自动连线,avfilter_graph_config 会报 pad 未连接。
@@ -1122,7 +1124,9 @@ std::string build_descr(const proresforge::Spec &spec, int fps_num, int fps_den,
         out_h,
         skip_lut,
         use_bt2020_short_name,
-        edit);
+        edit,
+        pre_straighten_w,
+        pre_straighten_h);
 }
 
 bool container_takes_audio(const AVOutputFormat *ofmt, enum AVCodecID id)
@@ -1194,16 +1198,26 @@ struct Pipe {
 
 // ---------------------------------------------------------------------------
 // HDR -> SDR Hable Tonemap 与 FilmFx（暗角 / 胶片颗粒 / 轻度 3x3 锐化）YUV 平面实现
-// 支持 YUV420P / YUVJ420P / YUV422P / NV12 / YUV420P10LE / YUV422P10LE
+// 支持 YUV420P / YUVJ420P / YUV422P / NV12 / YUV420P10LE / YUV422P10LE / YUV444P10LE
 // ---------------------------------------------------------------------------
+static inline bool pf_supports_yuv_post_fx(int fmt)
+{
+    return fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P ||
+           fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_NV12 ||
+           fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE ||
+           fmt == AV_PIX_FMT_YUV444P10LE;
+}
+
 static void pf_apply_tonemap_hable_frame(AVFrame *f, HdrTransferRef trc)
 {
     if (!f || trc == HdrTransferRef::kNone || f->width <= 0 || f->height <= 0) return;
     const int w = f->width;
     const int h = f->height;
     const int fmt = f->format;
-    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE ||
+                           fmt == AV_PIX_FMT_YUV444P10LE);
     const bool is_422 = (fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_444 = (fmt == AV_PIX_FMT_YUV444P10LE);
     const bool is_nv12 = (fmt == AV_PIX_FMT_NV12);
     const bool is_8bit_planar = (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV422P);
     if (!is_10bit && !is_nv12 && !is_8bit_planar) return;
@@ -1214,9 +1228,10 @@ static void pf_apply_tonemap_hable_frame(AVFrame *f, HdrTransferRef trc)
     const float y_rng = full ? max_v : (is_10bit ? 876.0f : 219.0f);
     const float c_mid = is_10bit ? 512.0f : 128.0f;
     const float c_rng = full ? max_v : (is_10bit ? 896.0f : 224.0f);
-    const int sy = is_422 ? 1 : 2;
-    const int cw = (w + 1) / 2;
-    const int ch = is_422 ? h : (h + 1) / 2;
+    const int sx = is_444 ? 1 : 2;
+    const int sy = (is_422 || is_444) ? 1 : 2;
+    const int cw = is_444 ? w : (w + 1) / 2;
+    const int ch = (is_422 || is_444) ? h : (h + 1) / 2;
 
     auto read_y = [&](int x, int y) -> float {
         if (is_10bit) {
@@ -1275,9 +1290,9 @@ static void pf_apply_tonemap_hable_frame(AVFrame *f, HdrTransferRef trc)
             float u_acc = 0.0f, v_acc = 0.0f;
             int cnt = 0;
             const int y0 = cy * sy;
-            const int x0 = cx * 2;
+            const int x0 = cx * sx;
             for (int dy = 0; dy < sy && (y0 + dy) < h; ++dy) {
-                for (int dx = 0; dx < 2 && (x0 + dx) < w; ++dx) {
+                for (int dx = 0; dx < sx && (x0 + dx) < w; ++dx) {
                     const float yv = read_y(x0 + dx, y0 + dy);
                     // BT.2020nc (Kr=0.2627, Kb=0.0593) -> R'G'B'
                     const float r2020 = yv + 1.4746f * v;
@@ -1308,8 +1323,10 @@ static void pf_apply_fx_frame(AVFrame *f, const PfFx &fx, uint32_t frame_idx)
     const int w = f->width;
     const int h = f->height;
     const int fmt = f->format;
-    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_10bit = (fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV422P10LE ||
+                           fmt == AV_PIX_FMT_YUV444P10LE);
     const bool is_422 = (fmt == AV_PIX_FMT_YUV422P || fmt == AV_PIX_FMT_YUV422P10LE);
+    const bool is_444 = (fmt == AV_PIX_FMT_YUV444P10LE);
     const bool is_nv12 = (fmt == AV_PIX_FMT_NV12);
     const bool is_8bit_planar = (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV422P);
     if (!is_10bit && !is_nv12 && !is_8bit_planar) return;
@@ -1379,8 +1396,8 @@ static void pf_apply_fx_frame(AVFrame *f, const PfFx &fx, uint32_t frame_idx)
             }
         }
         if (do_vig) {
-            const int cw = (w + 1) / 2;
-            const int ch = is_422 ? h : (h + 1) / 2;
+            const int cw = is_444 ? w : (w + 1) / 2;
+            const int ch = (is_422 || is_444) ? h : (h + 1) / 2;
             const float inv_cw = 1.0f / (float)std::max(cw - 1, 1);
             const float inv_ch = 1.0f / (float)std::max(ch - 1, 1);
             for (int cy = 0; cy < ch; ++cy) {
@@ -1602,7 +1619,9 @@ int drain_graph(Pipe *p)
                 av_frame_unref(p->sframe);
                 return ret;
             }
-            pf_apply_fx_frame(p->sframe, p->fx, (uint32_t)p->frames);
+            // push_frame 已提前 p->frames++，这里减 1 与 Rust YUV 直出路径首帧索引 0 对齐
+            const uint32_t fx_idx = (p->frames > 0) ? (uint32_t)(p->frames - 1) : 0u;
+            pf_apply_fx_frame(p->sframe, p->fx, fx_idx);
         }
 
         // sink 输出的 pts 已在 sink_tb,转成编码器 time_base
@@ -2320,7 +2339,8 @@ int run_transcode(const TranscodeParams &params)
     const std::string grade_spec = spec.get(SpecKeys::kGrade);
     const bool has_grade = !grade_spec.empty();
     const bool raw_has_geom =
-        edit.crop.active || edit.xform.active || (edit.speed.active && !edit.speed.conform);
+        edit.crop.active || edit.xform.active || edit.fx.active ||
+        (edit.speed.active && !edit.speed.conform);
 
     // DNG zip / MotionCam .mcraw 开关先于 avformat_open_input 判定(契约 §10.3 / §12)
     const std::string src_mode = spec.get(SpecKeys::kSource);
@@ -3352,6 +3372,7 @@ int run_transcode(const TranscodeParams &params)
             }
         }
         if (edit.tonemap_hable && !zip_src && v_ist && v_ist->codecpar &&
+            pf_supports_yuv_post_fx(enc_fmt) &&
             (v_ist->codecpar->color_trc == AVCOL_TRC_SMPTE2084 ||
              v_ist->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
             v_ost->codecpar->color_space = AVCOL_SPC_BT709;
@@ -3503,6 +3524,9 @@ int run_transcode(const TranscodeParams &params)
                         }
                         ret = avcodec_parameters_copy(bsf->par_in, a_ist->codecpar);
                         if (ret == 0) ret = av_bsf_init(bsf);
+                        if (ret == 0 && bsf->par_out) {
+                            ret = avcodec_parameters_copy(a_ost->codecpar, bsf->par_out);
+                        }
                         if (ret < 0) {
                             av_log(nullptr, AV_LOG_ERROR,
                                    "transcode: aac_adtstoasc bsf init failed ret=%d (%s)\n",
@@ -3589,6 +3613,7 @@ int run_transcode(const TranscodeParams &params)
                             audio_mode = "drop";
                         }
                     } else {
+                        avcodec_free_context(&adec);
                         audio_mode = "drop";
                     }
                 }
@@ -3857,8 +3882,11 @@ int run_transcode(const TranscodeParams &params)
                 goto done;
             }
             const bool skip_fg_lut = zip_src ? raw_gbrp_has_lut : use_rust_video_lut;
+            const int fg_total_rot = ((rotation + edit.xform.extra_rotate_deg) % 360 + 360) % 360;
+            const int fg_disp_w = (fg_total_rot == 90 || fg_total_rot == 270) ? src_h : src_w;
+            const int fg_disp_h = (fg_total_rot == 90 || fg_total_rot == 270) ? src_w : src_h;
             std::string descr = build_descr(spec, fps_num, fps_den, enc_fmt, rotation, need_scale,
-                                            out_w, out_h, skip_fg_lut, &edit);
+                                            out_w, out_h, skip_fg_lut, &edit, fg_disp_w, fg_disp_h);
             AVFilterInOut *inputs = avfilter_inout_alloc();
             AVFilterInOut *outputs = avfilter_inout_alloc();
             if (!inputs || !outputs) {
@@ -3901,7 +3929,8 @@ int run_transcode(const TranscodeParams &params)
         vp.pkt = pkt;
         vp.enc_tb = (AVRational){fps_den, fps_num};
         vp.fx = edit.fx;
-        if (edit.tonemap_hable && !zip_src && v_ist && v_ist->codecpar) {
+        if (edit.tonemap_hable && !zip_src && v_ist && v_ist->codecpar &&
+            pf_supports_yuv_post_fx(enc_fmt)) {
             if (v_ist->codecpar->color_trc == AVCOL_TRC_SMPTE2084) {
                 vp.tonemap_active = true;
                 vp.src_hdr_trc = HdrTransferRef::kPqSmpte2084;
@@ -3940,10 +3969,18 @@ int run_transcode(const TranscodeParams &params)
             const size_t trimmed_raw = (raw_end_frame > raw_start_frame)
                 ? (raw_end_frame - raw_start_frame) : raw_frame_count;
             // 契约 §10.3:进度分母就是实际导出帧数;时长按 trimmed/fps 折算
-            vp.rep.total = (int64_t)trimmed_raw;
-            vp.duration_us = av_rescale_q((int64_t)trimmed_raw,
-                                         (AVRational){fps_den, fps_num},
-                                         (AVRational){1, AV_TIME_BASE});
+            // 非 conform 变速(setpts=PTS/factor)会改变输出时长与帧数，同步缩放进度与音频 fade-out 基准
+            const bool retime = edit.speed.active && !edit.speed.conform && edit.speed.factor > 0.0;
+            const double scaled_frames = retime
+                ? ((double)trimmed_raw / edit.speed.factor)
+                : (double)trimmed_raw;
+            vp.rep.total = std::max<int64_t>(1, (int64_t)std::llround(scaled_frames));
+            const int64_t raw_dur_us = av_rescale_q((int64_t)trimmed_raw,
+                                                    (AVRational){fps_den, fps_num},
+                                                    (AVRational){1, AV_TIME_BASE});
+            vp.duration_us = retime
+                ? (int64_t)std::llround((double)raw_dur_us / edit.speed.factor)
+                : raw_dur_us;
         } else {
             vp.src_vtb = v_ist->time_base;
             if (edit.trim.active) {
@@ -4055,6 +4092,9 @@ int run_transcode(const TranscodeParams &params)
                         if (ret < 0) { result = ret; goto done; }
                         et.bsf->time_base_in = et.ist->time_base;
                         ret = av_bsf_init(et.bsf);
+                        if (ret == 0 && et.bsf->par_out) {
+                            ret = avcodec_parameters_copy(et.ost->codecpar, et.bsf->par_out);
+                        }
                         if (ret < 0) { result = ret; goto done; }
                     }
                 }
@@ -4767,7 +4807,7 @@ int run_transcode(const TranscodeParams &params)
                     }
                     if (ret < 0 && ret != AVERROR_EOF) goto loop_error;
                 }
-                if (adec) {
+                if (audio_aac && adec && aenc && swr && aframe_in) {
                     while (true) {
                         ret = avcodec_send_packet(adec, nullptr);
                         if (ret != AVERROR(EAGAIN)) break;
@@ -4781,7 +4821,7 @@ int run_transcode(const TranscodeParams &params)
                     ret = pump_decoder(&vp);
                     if (ret < 0) goto loop_error;
                 }
-                if (adec) {
+                if (audio_aac && adec && aenc && swr && aframe_in) {
                     ret = pump_audio_dec(&ap);
                     if (ret < 0) goto loop_error;
                 }

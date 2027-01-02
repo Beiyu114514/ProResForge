@@ -157,6 +157,16 @@ inline bool parse_cube_lut_text(const std::string &text, CubeLut3D &out, std::st
             err = "无法解析 LUT 数据行: " + s;
             return false;
         }
+        if (out.size >= 2) {
+            const size_t expect = static_cast<size_t>(out.size) *
+                                  static_cast<size_t>(out.size) *
+                                  static_cast<size_t>(out.size);
+            if (out.entries.empty()) out.entries.reserve(expect);
+            if (out.entries.size() >= expect) {
+                err = "LUT 数据行数超过 LUT_3D_SIZE";
+                return false;
+            }
+        }
         out.entries.push_back({r, g, bl});
     }
     if (out.size < 2) {

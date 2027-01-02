@@ -164,23 +164,28 @@ inline void probe_vulkan(GpuCaps &caps) {
         ~InstGuard() { if (inst && destroy) destroy(inst, nullptr); }
     } guard{inst, destroy_inst};
 
+    constexpr VkResult kVkIncomplete = 5;
     uint32_t dev_count = 0;
-    if (enum_devs(inst, &dev_count, nullptr) != kVkSuccess || dev_count == 0) return;
+    const VkResult cnt_rc = enum_devs(inst, &dev_count, nullptr);
+    if ((cnt_rc != kVkSuccess && cnt_rc != kVkIncomplete) || dev_count == 0) return;
     caps.vulkan_instance_ok = true;
     caps.vulkan_device_count = dev_count;
 
-    // 只检查首个物理设备（Android 通常单 GPU）
+    // 只检查首个物理设备（Android 通常单 GPU；多设备时允许 VK_INCOMPLETE）
     uint32_t one = 1;
     VkPhysicalDevice phys = nullptr;
-    if (enum_devs(inst, &one, &phys) != kVkSuccess || !phys) return;
+    const VkResult dev_rc = enum_devs(inst, &one, &phys);
+    if ((dev_rc != kVkSuccess && dev_rc != kVkIncomplete) || !phys) return;
 
     uint32_t ext_count = 0;
-    if (enum_ext(phys, nullptr, &ext_count, nullptr) != kVkSuccess || ext_count == 0) return;
+    const VkResult ext_cnt_rc = enum_ext(phys, nullptr, &ext_count, nullptr);
+    if ((ext_cnt_rc != kVkSuccess && ext_cnt_rc != kVkIncomplete) || ext_count == 0) return;
     if (ext_count > 4096u) ext_count = 4096u; // 防御异常驱动返回值
 
     // 按需堆分配，避免大栈对象影响线程栈余量
     auto *exts = new VkExtensionPropertiesMin[ext_count];
-    if (enum_ext(phys, nullptr, &ext_count, exts) == kVkSuccess) {
+    const VkResult ext_rc = enum_ext(phys, nullptr, &ext_count, exts);
+    if (ext_rc == kVkSuccess || ext_rc == kVkIncomplete) {
         for (uint32_t i = 0; i < ext_count; ++i) {
             exts[i].extensionName[255] = '\0';
             if (std::strcmp(exts[i].extensionName,

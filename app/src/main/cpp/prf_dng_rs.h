@@ -6,7 +6,7 @@
 //   * 覆盖 DNG 序列 ZIP64 容器解析（STORE + 纯 Rust RFC 1951 DEFLATE + CRC-32）、
 //     MotionCam `.mcraw` 容器直读、Bayer CFA + LinearRaw DNG 条带融合解码、
 //     Apple Log OETF、`.cube` 3D LUT（RAW 与普通视频）、以及 ProRes 422/4444 编码；
-//   * 零 LibRaw / 零外部 zlib 依赖，不改动 6 个 JNI 入口与 27 个 spec 键。
+//   * 零 LibRaw / 零外部 zlib 依赖，不破坏既有 JNI 入口与 36 个 spec 键契约。
 #ifndef PRORESFORGE_PRF_DNG_RS_H
 #define PRORESFORGE_PRF_DNG_RS_H
 

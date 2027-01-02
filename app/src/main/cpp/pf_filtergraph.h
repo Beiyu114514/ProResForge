@@ -452,9 +452,11 @@ inline std::string pf_build_transcode_filter_descr(
     int out_h,
     bool skip_lut = false,
     bool use_bt2020_short_name = false,
-    const PfEditSpec *edit = nullptr) {
+    const PfEditSpec *edit = nullptr,
+    int pre_straighten_w = 0,
+    int pre_straighten_h = 0) {
     std::string d = "[in]";
-    char b[160];
+    char b[256];
 
     const int total_rot = edit
         ? (((rotation + edit->xform.extra_rotate_deg) % 360) + 360) % 360
@@ -466,13 +468,24 @@ inline std::string pf_build_transcode_filter_descr(
     if (edit && std::fabs(edit->xform.straighten_deg) >= 0.01) {
         constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
         const double rad = edit->xform.straighten_deg * kDegToRad;
-        // 顺时针微调拉直，使用自动内接缩放消除黑角与 Studio GL Shader 保持一致
+        // 顺时针微调拉直，使用自动内接缩放消除黑角与 Studio GL Shader 保持一致;
+        // 拉直裁切后必须缩放回原显示尺寸，保证后续 crop 坐标系一致且输出帧尺寸匹配编码器。
         const double abs_r = std::fabs(rad);
         const double zoom = std::cos(abs_r) + std::sin(abs_r);
-        std::snprintf(b, sizeof(b),
-                      "rotate=%.6f:fillcolor=black:ow=iw:oh=ih,"
-                      "crop=w=trunc(iw/%.6f/2)*2:h=trunc(ih/%.6f/2)*2,",
-                      rad, zoom, zoom);
+        const char *sf = scale_flags.empty() ? "lanczos" : scale_flags.c_str();
+        if (pre_straighten_w >= 2 && pre_straighten_h >= 2) {
+            std::snprintf(b, sizeof(b),
+                          "rotate=%.6f:fillcolor=black:ow=iw:oh=ih,"
+                          "crop=w=trunc(iw/%.6f/2)*2:h=trunc(ih/%.6f/2)*2,"
+                          "scale=%d:%d:flags=%s,",
+                          rad, zoom, zoom, pre_straighten_w, pre_straighten_h, sf);
+        } else {
+            std::snprintf(b, sizeof(b),
+                          "rotate=%.6f:fillcolor=black:ow=iw:oh=ih,"
+                          "crop=w=trunc(iw/%.6f/2)*2:h=trunc(ih/%.6f/2)*2,"
+                          "scale=trunc(iw*%.6f/2)*2:trunc(ih*%.6f/2)*2:flags=%s,",
+                          rad, zoom, zoom, zoom, zoom, sf);
+        }
         d += b;
     }
 
@@ -506,6 +519,9 @@ inline std::string pf_build_transcode_filter_descr(
         if (applelog) {
             d += use_bt2020_short_name ? "scale=out_color_matrix=bt2020,"
                                        : "scale=out_color_matrix=bt2020nc,";
+        } else {
+            // 非 Apple Log RAW 的 RGB→YUV 回退显式使用 BT.709，与容器标签及 Rust 直出路径一致
+            d += "scale=out_color_matrix=bt709,";
         }
         d += "format=" + pfname + ",";
     } else {

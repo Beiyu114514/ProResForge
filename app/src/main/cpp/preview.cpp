@@ -1027,9 +1027,9 @@ StudioSession *studio_open_session(int fd, int64_t length,
                                    int dng_quality, int dng_color,
                                    int dng_map, bool lens_shading) {
     if (fd < 0) return nullptr;
-    StudioSession *s = nullptr;
+    std::unique_ptr<StudioSession> s;
     try {
-        s = new StudioSession();
+        s.reset(new StudioSession());
     } catch (...) {
         close(fd);
         return nullptr;
@@ -1057,7 +1057,6 @@ StudioSession *studio_open_session(int fd, int64_t length,
         if (!s->mcraw || s->mcraw_info.nb_frames == 0) {
             av_log(nullptr, AV_LOG_WARNING, "studio: mcraw open failed: %s\n",
                    merr[0] ? merr : "empty");
-            delete s;
             return nullptr;
         }
         PrfRsConfig rcfg{};
@@ -1070,17 +1069,15 @@ StudioSession *studio_open_session(int fd, int64_t length,
         s->rs_sess = prf_rs_session_create(&rcfg, merr, sizeof(merr));
         if (!s->rs_sess) {
             av_log(nullptr, AV_LOG_WARNING, "studio: mcraw rs session failed: %s\n", merr);
-            delete s;
             return nullptr;
         }
         s->kind = StudioSession::Kind::kMcraw;
-        return s;
+        return s.release();
     }
     if (mn >= 4 && DngZip::is_zip(magic, 4)) {
         std::string zerr;
         if (s->dngzip.open(fd, length, zerr) != 0 || s->dngzip.frame_count() == 0) {
             av_log(nullptr, AV_LOG_WARNING, "studio: dngzip open failed: %s\n", zerr.c_str());
-            delete s;
             return nullptr;
         }
         PrfRsConfig rcfg{};
@@ -1094,23 +1091,20 @@ StudioSession *studio_open_session(int fd, int64_t length,
         s->rs_sess = prf_rs_session_create(&rcfg, rerr, sizeof(rerr));
         if (!s->rs_sess) {
             av_log(nullptr, AV_LOG_WARNING, "studio: dngzip rs session failed: %s\n", rerr);
-            delete s;
             return nullptr;
         }
         s->kind = StudioSession::Kind::kDngZip;
-        return s;
+        return s.release();
     }
 #endif
 
     // Standard container / Apple ProRes via persistent FFmpeg decoder
     if (fd_io_open_input(fd, length, &s->ic, &s->ioctx, &s->in_pb, &s->in_buf) < 0 ||
         avformat_find_stream_info(s->ic, nullptr) < 0) {
-        delete s;
         return nullptr;
     }
     s->vstream = av_find_best_stream(s->ic, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (s->vstream < 0) {
-        delete s;
         return nullptr;
     }
     AVStream *vst = s->ic->streams[s->vstream];
@@ -1118,10 +1112,9 @@ StudioSession *studio_open_session(int fd, int64_t length,
     s->rotation_deg = detect_rotation_deg(vst, "auto");
 
     const AVCodec *codec = avcodec_find_decoder(vst->codecpar->codec_id);
-    if (!codec) { delete s; return nullptr; }
+    if (!codec) return nullptr;
     s->dec = avcodec_alloc_context3(codec);
     if (!s->dec || avcodec_parameters_to_context(s->dec, vst->codecpar) < 0) {
-        delete s;
         return nullptr;
     }
     if ((codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) != 0) {
@@ -1131,18 +1124,16 @@ StudioSession *studio_open_session(int fd, int64_t length,
         s->dec->thread_count = 2;
     }
     if (avcodec_open2(s->dec, codec, nullptr) < 0) {
-        delete s;
         return nullptr;
     }
     s->pkt = av_packet_alloc();
     s->recv = av_frame_alloc();
     s->cand = av_frame_alloc();
     if (!s->pkt || !s->recv || !s->cand) {
-        delete s;
         return nullptr;
     }
     s->kind = StudioSession::Kind::kFfmpeg;
-    return s;
+    return s.release();
 }
 
 int studio_read_frame_rgba16f(StudioSession *sess, int64_t at_us,
