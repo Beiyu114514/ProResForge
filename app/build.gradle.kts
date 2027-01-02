@@ -319,8 +319,8 @@ android {
         applicationId = "com.proresforge.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.2.0-beta.4"
+        versionCode = 12
+        versionName = "1.2.0-beta.5"
 
         // FFmpeg 预编译产物默认只编 arm64-v8a + armeabi-v7a(scripts/build-ffmpeg-android.sh),
         // 不加过滤 AGP 会尝试给 x86/x86_64 也配 CMake,CMakeLists 直接 FATAL_ERROR;
