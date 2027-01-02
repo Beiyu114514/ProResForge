@@ -1,7 +1,7 @@
 package com.proresforge.app.data
 
 import com.proresforge.app.engine.SpecBuilder
-import com.proresforge.app.testUri
+import com.proresforge.app.fakeUri
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -36,9 +36,9 @@ class EditModelSpecTest {
     )
 
     private fun baseSpec(recipe: EditRecipe = EditRecipe()) = JobSpec(
-        inputUri = testUri("content://in/clip.mcraw"),
+        inputUri = fakeUri(),
         inputName = "clip.mcraw",
-        outputUri = testUri("content://out/clip.mov"),
+        outputUri = fakeUri(),
         outputName = "clip.mov",
         format = OutFormat.H265,
         tier = QualityTier.HIGH,

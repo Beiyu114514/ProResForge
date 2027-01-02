@@ -1240,7 +1240,7 @@ mod tests {
             saturation: 0.0,
             vibrance: 0.0,
         };
-        let mut err = [0i8; 256];
+        let mut err = [0 as std::ffi::c_char; 256];
         unsafe {
             assert_eq!(
                 prf_rs_grade_parse(gspec_c.as_ptr(), &mut parsed, err.as_mut_ptr(), err.len()),
