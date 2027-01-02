@@ -324,7 +324,11 @@ CXXFLAGS=(-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -I"$ROOT/app/src/main
 SRCS=("$ROOT/app/src/main/cpp/hw_encoder.cpp" "$TMP/hw_encoder_test.cpp")
 if "$CXX" "${CXXFLAGS[@]}" -fsanitize=address,undefined "${SRCS[@]}" -ldl -o "$TMP/hw_enc_test_san" 2>/dev/null; then
     "$TMP/hw_enc_test_san"
+elif [[ "${PRF_REQUIRE_SANITIZERS:-0}" == "1" ]]; then
+    echo "[error] ASan/UBSan build failed and PRF_REQUIRE_SANITIZERS=1" >&2
+    exit 1
 else
+    echo "[warn] ASan/UBSan unavailable; running uninstrumented host binary" >&2
     "$CXX" "${CXXFLAGS[@]}" "${SRCS[@]}" -ldl -o "$TMP/hw_enc_test"
     "$TMP/hw_enc_test"
 fi

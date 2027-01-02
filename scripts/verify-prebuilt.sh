@@ -27,12 +27,14 @@ fail() { printf '  \033[1;31mFAIL\033[0m  %s\n' "$*"; FAIL_N=$((FAIL_N+1)); CHEC
 
 PREFIX=""
 ABI_IN=""
+NDK_BIN=""
+NO_SYMBOLS=0
 REQUIRE_RUST=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --abi)          ABI_IN="$2"; shift 2 ;;
-        --ndk-bin)      shift 2 ;; # 保留参数兼容旧调用，FFmpeg 校验不依赖 llvm-nm
-        --no-symbols)   shift ;;
+        --ndk-bin)      NDK_BIN="$2"; shift 2 ;;
+        --no-symbols)   NO_SYMBOLS=1; shift ;;
         --print-manifest) shift ;;
         --require-rust) REQUIRE_RUST=1; shift ;;
         -h|--help)      sed -n '2,16p' "$0"; exit 0 ;;
@@ -55,14 +57,77 @@ log "  ABI      = ${ABI}"
 log "  校验时间 = $(ts)"
 log "======================================================================"
 
+EXPECTED_ELF_MACH=""
+case "${ABI}" in
+    arm64-v8a)   EXPECTED_ELF_MACH="AArch64" ;;
+    armeabi-v7a) EXPECTED_ELF_MACH="ARM" ;;
+esac
+READELF_BIN=""
+if [[ -n "${NDK_BIN}" && -x "${NDK_BIN}/llvm-readelf" ]]; then
+    READELF_BIN="${NDK_BIN}/llvm-readelf"
+elif command -v llvm-readelf >/dev/null 2>&1; then
+    READELF_BIN="$(command -v llvm-readelf)"
+elif command -v readelf >/dev/null 2>&1; then
+    READELF_BIN="$(command -v readelf)"
+fi
+NM_BIN=""
+if [[ -n "${NDK_BIN}" && -x "${NDK_BIN}/llvm-nm" ]]; then
+    NM_BIN="${NDK_BIN}/llvm-nm"
+elif command -v llvm-nm >/dev/null 2>&1; then
+    NM_BIN="$(command -v llvm-nm)"
+elif command -v nm >/dev/null 2>&1; then
+    NM_BIN="$(command -v nm)"
+fi
+
 for lib in avformat avcodec avfilter avutil swscale swresample postproc; do
     so="${PREFIX}/lib/lib${lib}.so"
     if [[ -s "${so}" ]]; then
         pass "lib${lib}.so 存在 ($(du -h "${so}" 2>/dev/null | awk '{print $1}'))"
+        if [[ -n "${READELF_BIN}" && -n "${EXPECTED_ELF_MACH}" ]]; then
+            mach="$("${READELF_BIN}" -h "${so}" 2>/dev/null | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' | head -n 1 || true)"
+            if [[ "${mach}" == *"${EXPECTED_ELF_MACH}"* ]]; then
+                pass "lib${lib}.so ELF Machine 匹配 ${ABI} (${mach})"
+            else
+                fail "lib${lib}.so ELF Machine 不符: got '${mach:-unknown}', expected '${EXPECTED_ELF_MACH}'"
+            fi
+        fi
     else
         fail "缺少或为空: ${so}"
     fi
 done
+
+if [[ -n "${READELF_BIN}" && -s "${PREFIX}/lib/libavcodec.so" ]]; then
+    needed="$("${READELF_BIN}" -d "${PREFIX}/lib/libavcodec.so" 2>/dev/null | grep '(NEEDED)' || true)"
+    if [[ "${needed}" == *"libavutil.so"* ]]; then
+        pass "libavcodec.so DT_NEEDED 包含 libavutil.so"
+    else
+        fail "libavcodec.so DT_NEEDED 异常 (缺少 libavutil.so)"
+    fi
+fi
+
+if [[ ${NO_SYMBOLS} -eq 0 && -n "${NM_BIN}" ]]; then
+    for sym_check in "libx264.a:x264_encoder_encode" "libx265.a:x265_encoder_encode" "libvpx.a:vpx_codec_enc_init_ver"; do
+        arc="${sym_check%%:*}"
+        sym="${sym_check##*:}"
+        if [[ -s "${PREFIX}/lib/${arc}" ]]; then
+            if "${NM_BIN}" -g --defined-only "${PREFIX}/lib/${arc}" 2>/dev/null | grep -q "${sym}"; then
+                pass "${arc} 包含关键符号 ${sym}"
+            else
+                fail "${arc} 缺少关键符号 ${sym}"
+            fi
+        fi
+    done
+fi
+
+BUILDINFO="${PREFIX}/../BUILDINFO"
+if [[ -f "${BUILDINFO}" ]]; then
+    pass "BUILDINFO 存在 (${BUILDINFO})"
+    if grep -q "FFMPEG_SHA=" "${BUILDINFO}" && grep -q "X264_SHA=" "${BUILDINFO}"; then
+        pass "BUILDINFO 包含 pin SHA 记录"
+    else
+        warn "BUILDINFO 缺少部分 pin SHA 记录"
+    fi
+fi
 
 for lib in x264 x265 vpx; do
     ar="${PREFIX}/lib/lib${lib}.a"

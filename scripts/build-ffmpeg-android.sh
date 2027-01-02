@@ -353,15 +353,22 @@ build_abi() {
     # 轮次共用:标记串把两者都记进去,守卫任一不符就还原重打 —— 否则先跑 x86_64
     # 轮次注入的 --target 会一直留在 ARM64 分支里,污染后续 arm64 构建。
     local prf_patch_tag
-    prf_patch_tag="PRORESFORGE_TARGET_PATCH($(uname -m))"
+    prf_patch_tag="PRORESFORGE_TARGET_PATCH($(uname -m):${triplet}${API_LEVEL})"
     if ! grep -qF "${prf_patch_tag}" "${x265_src}/CMakeLists.txt" \
         || ! grep -qF -- "--target=${triplet}${API_LEVEL}" "${x265_src}/CMakeLists.txt"; then
         git -C "${SRC}/x265" checkout -- source/CMakeLists.txt \
             || die "无法还原 ${x265_src}/CMakeLists.txt(${SRC}/x265 不是可用的 git 树?)"
+        local prf_branch_re
+        if [[ "${abi}" == "arm64-v8a" ]]; then
+            prf_branch_re='elseif\(ARM64 OR CROSS_COMPILE_ARM64\)'
+        else
+            prf_branch_re='elseif\(ARM OR CROSS_COMPILE_ARM\)'
+        fi
         # BSD sed 的替换串里 \n 退化为字面 n(补丁静默失效),改用 awk 逐行插入
         awk -v prf_marker="${prf_patch_tag}" \
+            -v prf_re="${prf_branch_re}" \
             -v prf_target_line="        list(APPEND ARM_ARGS \"--target=${triplet}${API_LEVEL}\")" \
-            '!prf_done && /elseif\(ARM64 OR CROSS_COMPILE_ARM64\)/ {
+            '!prf_done && $0 ~ prf_re {
                 print $0 " # " prf_marker
                 print prf_target_line
                 prf_done = 1

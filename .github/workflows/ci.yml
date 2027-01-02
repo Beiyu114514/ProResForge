@@ -36,15 +36,23 @@ jobs:
           PY
 
       - name: Run host C++17 tests (ASan/UBSan)
+        env:
+          PRF_REQUIRE_SANITIZERS: "1"
         run: bash scripts/test-host-cpp.sh
 
       - name: Run GPU parity & shader script checks (M3.1/M3.2)
+        env:
+          PRF_REQUIRE_SANITIZERS: "1"
         run: bash scripts/test-gpu-parity.sh
 
       - name: Run HwSurfaceEncoder host tests (M3.3, ASan/UBSan)
+        env:
+          PRF_REQUIRE_SANITIZERS: "1"
         run: bash scripts/test-hw-encoder.sh
 
       - name: Run M3.4 GPU policy & HwMuxBridge tests (ASan/UBSan)
+        env:
+          PRF_REQUIRE_SANITIZERS: "1"
         run: bash scripts/test-m34-bridge.sh
 
   lint-workflows-and-scripts:
@@ -225,6 +233,9 @@ jobs:
           key: ${{ runner.os }}-cargo-prf-dng-${{ hashFiles('crates/prf-dng-engine/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-prf-dng-
+
+      - name: Run Apple Log curve anchor check
+        run: bash scripts/applelog-curve-check.sh
 
       - name: Format, clippy, FFmpeg parity tests & Android target checks
         shell: bash

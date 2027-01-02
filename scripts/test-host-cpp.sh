@@ -173,11 +173,11 @@ static void test_filtergraph() {
             24, 1, "yuv422p10le", 10, 0, false, 3840, 2160, false, true);
         assert(g_al10 == "[in]setsar=1,scale=out_color_matrix=bt2020,format=yuv422p10le[out]");
 
-        // 3) 线性 RAW 8bit + .3dl LUT: 先转 gbrp 再套 LUT，最后转 yuv420p，无冗余 fps
+        // 3) 线性 RAW 8bit + .3dl LUT: 先转 gbrp 再套 LUT，显式 bt709 矩阵后转 yuv420p，无冗余 fps
         const std::string g_8b = pf_build_transcode_filter_descr(
             raw_mode, "none", "lanczos", "/tmp/look.3dl", 0.5,
             25, 1, "yuv420p", 8, 0, false, 1920, 1080, false, false);
-        assert(g_8b == "[in]setsar=1,format=gbrp,split=2[a][b];[a]lut3d=file=/tmp/look.3dl:interp=tetrahedral[ga];[ga][b]blend=all_mode=normal:all_opacity=0.5000,format=yuv420p[out]");
+        assert(g_8b == "[in]setsar=1,format=gbrp,split=2[a][b];[a]lut3d=file=/tmp/look.3dl:interp=tetrahedral[ga];[ga][b]blend=all_mode=normal:all_opacity=0.5000,scale=out_color_matrix=bt709,format=yuv420p[out]");
         assert(g_8b.find("fps=") == std::string::npos);
     }
 
@@ -235,10 +235,18 @@ static void test_filtergraph() {
         ed.speed = pf_parse_speed("2.0,retime");
         const std::string g_ed = pf_build_transcode_filter_descr(
             "mcraw", "applelog", "lanczos", "", 0.0,
-            24, 1, "yuv422p10le", 10, 90, false, 1280, 720, true, false, &ed);
+            24, 1, "yuv422p10le", 10, 90, false, 1280, 720, true, false, &ed, 1920, 1080);
         // 90(container) + 90(extra) = 180 -> hflip,vflip
         assert(g_ed.find("[in]hflip,vflip,hflip,rotate=") == 0);
-        assert(g_ed.find("crop=1280:720:120:60,setsar=1,scale=out_color_matrix=bt2020nc,format=yuv422p10le,setpts=PTS/2.000000,fps=24/1[out]") != std::string::npos);
+        // 拉直后缩放回原显示尺寸 (1920x1080)，确保 crop 坐标系一致且输出不缩小
+        assert(g_ed.find("scale=1920:1080:flags=lanczos,crop=1280:720:120:60,setsar=1,scale=out_color_matrix=bt2020nc,format=yuv422p10le,setpts=PTS/2.000000,fps=24/1[out]") != std::string::npos);
+
+        // 未传 pre_straighten 尺寸时，拉直后回退 scale=trunc(iw*zoom/2)*2:trunc(ih*zoom/2)*2
+        const std::string g_ed_fb = pf_build_transcode_filter_descr(
+            "mcraw", "none", "lanczos", "", 0.0,
+            24, 1, "yuv422p10le", 10, 0, false, 1920, 1080, true, false, &ed);
+        assert(g_ed_fb.find("scale=trunc(iw*") != std::string::npos);
+        assert(g_ed_fb.find("scale=out_color_matrix=bt709,format=yuv422p10le") != std::string::npos);
 
         // RAW conform 模式不插 setpts 和冗余 fps 滤镜
         PfEditSpec ed_conf;
@@ -320,7 +328,11 @@ CXX="${CXX:-g++}"
 CXXFLAGS=(-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -I"$ROOT/app/src/main/cpp")
 if "$CXX" "${CXXFLAGS[@]}" -fsanitize=address,undefined "$TMP/host_tests.cpp" -o "$TMP/host_tests_san" 2>/dev/null; then
     "$TMP/host_tests_san"
+elif [[ "${PRF_REQUIRE_SANITIZERS:-0}" == "1" ]]; then
+    echo "[error] ASan/UBSan build failed and PRF_REQUIRE_SANITIZERS=1" >&2
+    exit 1
 else
+    echo "[warn] ASan/UBSan unavailable; running uninstrumented host binary" >&2
     "$CXX" "${CXXFLAGS[@]}" "$TMP/host_tests.cpp" -o "$TMP/host_tests"
     "$TMP/host_tests"
 fi

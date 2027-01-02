@@ -14,7 +14,7 @@ ffmpeg -hide_banner -loglevel error -f lavfi \
   -vf "lutrgb=r='$expr':g='$expr':b='$expr'" -frames:v 1 -f rawvideo "$tmp/mapped.raw"
 test -s "$tmp/mapped.raw"
 
-python - "$tmp/mapped.raw" <<'PY'
+python3 - "$tmp/mapped.raw" <<'PY'
 import struct
 import sys
 

@@ -266,6 +266,9 @@ static void test_sample_luts(const std::string &root) {
         assert(!parse_cube_lut_text("LUT_3D_SIZE 2\ninf 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
         assert(!parse_cube_lut_text("DOMAIN_MIN NaN 0 0\n" + base2, lut, err));
         assert(!parse_cube_lut_text("LUT_3D_SIZE 2\n0 0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n", lut, err));
+        // Excess data rows beyond LUT_3D_SIZE^3 must fail immediately without unbounded push_back.
+        assert(!parse_cube_lut_text(base2 + "0 0 0\n", lut, err));
+        assert(err.find("超过") != std::string::npos);
         std::printf("[ok] custom DOMAIN_MIN/MAX, 1D/NaN/Inf & strict .cube grammar rejection\n");
     }
 
@@ -447,7 +450,11 @@ CXX="${CXX:-g++}"
 CXXFLAGS=(-std=c++17 -O1 -g -Wall -Wextra -Werror -I"$ROOT/app/src/main/cpp")
 if "$CXX" "${CXXFLAGS[@]}" -fsanitize=address,undefined "$TMP/gpu_parity_test.cpp" -ldl -o "$TMP/gpu_parity_test_san" 2>/dev/null; then
     "$TMP/gpu_parity_test_san" "$ROOT"
+elif [[ "${PRF_REQUIRE_SANITIZERS:-0}" == "1" ]]; then
+    echo "[error] ASan/UBSan build failed and PRF_REQUIRE_SANITIZERS=1" >&2
+    exit 1
 else
+    echo "[warn] ASan/UBSan unavailable; running uninstrumented host binary" >&2
     "$CXX" "${CXXFLAGS[@]}" "$TMP/gpu_parity_test.cpp" -ldl -o "$TMP/gpu_parity_test"
     "$TMP/gpu_parity_test" "$ROOT"
 fi

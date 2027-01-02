@@ -78,6 +78,25 @@ if [[ "$MODE" == "check" ]]; then
         echo "[error] SPIR-V 头文件缺少数组声明或合法魔数 0x07230203u: $OUT" >&2
         exit 1
     fi
+    GOT_ARRAY_SHA="$(sed -n 's|^// array-sha256: ||p' "$OUT" | head -n 1)"
+    if [[ -n "$GOT_ARRAY_SHA" ]]; then
+        ACTUAL_ARRAY_SHA="$(python3 - "$OUT" <<'PY'
+import hashlib, pathlib, re, sys
+txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+m = re.search(r'kColorFusedSpv\[\d+\]\s*=\s*\{([^}]*)\};', txt, re.S)
+if not m:
+    raise SystemExit("missing kColorFusedSpv array body")
+words = re.findall(r'0x[0-9a-fA-F]{8}u', m.group(1))
+if not words:
+    raise SystemExit("empty kColorFusedSpv array body")
+print(hashlib.sha256(",".join(w.lower() for w in words).encode("ascii")).hexdigest())
+PY
+)"
+        if [[ "$GOT_ARRAY_SHA" != "$ACTUAL_ARRAY_SHA" ]]; then
+            echo "[error] SPIR-V 数组内容被篡改或截断: recorded=$GOT_ARRAY_SHA actual=$ACTUAL_ARRAY_SHA" >&2
+            exit 1
+        fi
+    fi
     echo "[ok] SPIR-V header matches color_fused.comp ($SRC_SHA)"
     exit 0
 fi
@@ -167,7 +186,7 @@ else
 fi
 
 python3 - "$SPV" "$OUT" "$SRC_SHA" <<'PY'
-import pathlib, struct, sys
+import hashlib, pathlib, struct, sys
 
 spv_path = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
@@ -181,9 +200,11 @@ if magic != 0x07230203:
     raise SystemExit(f"非法 SPIR-V 魔数: 0x{magic:08x}")
 
 words = struct.unpack(f"<{len(data) // 4}I", data)
+array_sha = hashlib.sha256(",".join(f"0x{w:08x}u" for w in words).encode("ascii")).hexdigest()
 lines = [
     "// 自动生成文件，请勿手改；由 scripts/compile-shaders.sh 产出。",
     f"// source-sha256: {src_sha}",
+    f"// array-sha256: {array_sha}",
     f"// spirv-words: {len(words)} ({len(data)} bytes)",
     "#ifndef PRORESFORGE_COLOR_FUSED_SPV_H",
     "#define PRORESFORGE_COLOR_FUSED_SPV_H",

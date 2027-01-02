@@ -45,11 +45,14 @@ jobs:
       is_draft: ${{ steps.meta.outputs.is_draft }}
       source_zip_name: ${{ steps.archive.outputs.source_zip_name }}
       source_zip_sha256: ${{ steps.archive.outputs.source_zip_sha256 }}
+      upstream_tar_name: ${{ steps.archive.outputs.upstream_tar_name }}
+      upstream_tar_sha256: ${{ steps.archive.outputs.upstream_tar_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || '' }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve release metadata and validate versionName
         id: meta
@@ -153,17 +156,56 @@ jobs:
           print(f"[ok] Verified {zpath} ({len(names)} entries)")
           PY
           SHA="$(sha256sum "$OUT_ZIP" | awk '{print $1}')"
+
+          # Also bundle exact pinned upstream GPL/LGPL/BSD sources (with ProResForge FFmpeg patch applied)
+          # to satisfy GPL-3.0 §6 Corresponding Source without relying solely on download scripts.
+          UP_STAGE="${RUNNER_TEMP}/upstream-sources-${TAG}"
+          UP_TAR_NAME="ProResForge-upstream-sources-${TAG}.tar.gz"
+          UP_TAR="${RUNNER_TEMP}/${UP_TAR_NAME}"
+          rm -rf "$UP_STAGE" "$UP_TAR"
+          mkdir -p "$UP_STAGE"
+          fetch_pinned() {
+            local name="$1" url="$2" mirror="$3" sha="$4"
+            local dir="${UP_STAGE}/${name}"
+            if ! git clone --no-checkout "$url" "$dir" 2>/dev/null; then
+              [[ -n "$mirror" ]] || { echo "::error::Failed to clone $name from $url"; exit 1; }
+              git clone --no-checkout "$mirror" "$dir"
+            fi
+            git -C "$dir" fetch --depth 1 origin "$sha"
+            git -C "$dir" checkout --detach "$sha"
+            local got
+            got="$(git -C "$dir" rev-parse HEAD)"
+            if [[ "$got" != "$sha" ]]; then
+              echo "::error::$name pin mismatch: got $got expected $sha"
+              exit 1
+            fi
+            rm -rf "${dir}/.git"
+          }
+          fetch_pinned "ffmpeg-n6.1.6" "https://git.ffmpeg.org/ffmpeg.git" "https://github.com/FFmpeg/FFmpeg.git" "f1e3a2bf7a2f2cde936d1ed97f09a26853d20125"
+          patch -d "${UP_STAGE}/ffmpeg-n6.1.6" -p1 < scripts/patches/ffmpeg-6.1.6-prores-fast-rc.patch
+          fetch_pinned "x264-b35605ac" "https://code.videolan.org/videolan/x264.git" "https://github.com/mirror/x264.git" "b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
+          fetch_pinned "x265-4.2" "https://bitbucket.org/multicoreware/x265_git.git" "https://github.com/videolan/x265.git" "e444744c03978c1fb4e037168967020cf2648427"
+          fetch_pinned "libvpx-v1.17.0" "https://chromium.googlesource.com/webm/libvpx" "" "6df3ec34557879fff673706f4a1d9fbd0f3a6f0e"
+          tar -czf "$UP_TAR" -C "$RUNNER_TEMP" "upstream-sources-${TAG}"
+          UP_SHA="$(sha256sum "$UP_TAR" | awk '{print $1}')"
+          rm -rf "$UP_STAGE"
+
           {
             echo "source_zip_name=${ZIP_NAME}"
             echo "source_zip_sha256=${SHA}"
+            echo "upstream_tar_name=${UP_TAR_NAME}"
+            echo "upstream_tar_sha256=${UP_SHA}"
           } >> "$GITHUB_OUTPUT"
           echo "[ok] ${ZIP_NAME} sha256=${SHA}"
+          echo "[ok] ${UP_TAR_NAME} sha256=${UP_SHA}"
 
       - name: Upload source zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-source-zip
-          path: ${{ runner.temp }}/${{ steps.archive.outputs.source_zip_name }}
+          path: |
+            ${{ runner.temp }}/${{ steps.archive.outputs.source_zip_name }}
+            ${{ runner.temp }}/${{ steps.archive.outputs.upstream_tar_name }}
           retention-days: 7
           if-no-files-found: error
 
@@ -184,6 +226,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || '' }}
+          persist-credentials: false
 
       - name: Restore cached prebuilt (${{ matrix.abi_dir }})
         id: cache-prebuilt
@@ -253,16 +296,17 @@ jobs:
           if-no-files-found: error
 
   build-and-release:
-    name: Assemble Release APK & Publish
+    name: Assemble & Sign Release APK
     needs: [preflight, build-prebuilt]
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || '' }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up JDK 17
@@ -334,7 +378,7 @@ jobs:
       - name: Run JVM unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Configure release signing (secrets or prerelease test key)
+      - name: Configure release signing (strict for stable tags)
         id: signing
         shell: bash
         env:
@@ -345,7 +389,15 @@ jobs:
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          if [[ -n "$KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
+          HAS_KS=0; [[ -n "$KEYSTORE_BASE64" ]] && HAS_KS=1
+          HAS_SP=0; [[ -n "$STORE_PASSWORD" ]] && HAS_SP=1
+          HAS_KP=0; [[ -n "$KEY_PASSWORD" ]] && HAS_KP=1
+          SET_COUNT=$((HAS_KS + HAS_SP + HAS_KP))
+          if [[ "$SET_COUNT" -gt 0 && "$SET_COUNT" -lt 3 ]]; then
+            echo "::error::Partial signing secrets configured (KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD); refusing to fall back."
+            exit 1
+          fi
+          if [[ "$SET_COUNT" -eq 3 ]]; then
             KS_FILE="${RUNNER_TEMP}/proresforge-release.keystore"
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
             chmod 600 "$KS_FILE"
@@ -372,8 +424,8 @@ jobs:
             echo "mode=test" >> "$GITHUB_OUTPUT"
             echo "::warning::Signing secrets not configured; using ephemeral test key for installable pre-release APK."
           else
-            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
-            echo "::warning::Signing secrets (KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD) not configured; assembling unsigned release APK."
+            echo "::error::Stable release requires signing secrets (KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD); refusing to publish unsigned APK."
+            exit 1
           fi
 
       - name: Assemble Release APK
@@ -403,18 +455,27 @@ jobs:
           SIGNED_MODE: ${{ steps.signing.outputs.mode }}
           SRC_ZIP_NAME: ${{ needs.preflight.outputs.source_zip_name }}
           SRC_ZIP_SHA: ${{ needs.preflight.outputs.source_zip_sha256 }}
+          UP_TAR_NAME: ${{ needs.preflight.outputs.upstream_tar_name }}
+          UP_TAR_SHA: ${{ needs.preflight.outputs.upstream_tar_sha256 }}
+          EXPECTED_CERT_SHA256: ${{ vars.EXPECTED_CERT_SHA256 || '7a40d4fc75f4bd4eb4dea645584adf694373760f0e5957cf59a11b08746bf61d' }}
         run: |
           set -euo pipefail
           DIST="${RUNNER_TEMP}/dist"
           mkdir -p "$DIST"
 
-          SIGN_FP="未签名（未配置 GitHub Secrets 签名密钥）"
+          SIGN_FP=""
           if [[ "$SIGNED_MODE" == "release" ]]; then
             RAW_APK="app/build/outputs/apk/release/app-release.apk"
             APK_NAME="ProResForge-${VERSION}.apk"
             [[ -f "$RAW_APK" ]] || { echo "::error::Missing signed APK at $RAW_APK"; exit 1; }
             "$APKSIGNER" verify --verbose --print-certs "$RAW_APK" | tee "${RUNNER_TEMP}/apksigner.txt"
             SIGN_FP="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/apksigner.txt" | head -n 1)"
+            NORM_GOT="$(printf '%s' "$SIGN_FP" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            NORM_EXP="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            if [[ -z "$NORM_GOT" || "$NORM_GOT" != "$NORM_EXP" ]]; then
+              echo "::error::APK signing certificate fingerprint mismatch: got=${NORM_GOT:-empty} expected=${NORM_EXP}"
+              exit 1
+            fi
           elif [[ "$SIGNED_MODE" == "test" ]]; then
             RAW_APK="app/build/outputs/apk/release/app-release.apk"
             APK_NAME="ProResForge-${VERSION}-test-signed.apk"
@@ -422,13 +483,13 @@ jobs:
             "$APKSIGNER" verify --verbose --print-certs "$RAW_APK" | tee "${RUNNER_TEMP}/apksigner.txt"
             SIGN_FP="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "${RUNNER_TEMP}/apksigner.txt" | head -n 1)（临时测试签名）"
           else
-            RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-            APK_NAME="ProResForge-${VERSION}-unsigned.apk"
-            [[ -f "$RAW_APK" ]] || { echo "::error::Missing unsigned APK at $RAW_APK"; exit 1; }
+            echo "::error::Unexpected signing mode: $SIGNED_MODE"
+            exit 1
           fi
 
           cp "$RAW_APK" "${DIST}/${APK_NAME}"
           cp "${RUNNER_TEMP}/release-inputs/release-source-zip/${SRC_ZIP_NAME}" "${DIST}/${SRC_ZIP_NAME}"
+          cp "${RUNNER_TEMP}/release-inputs/release-source-zip/${UP_TAR_NAME}" "${DIST}/${UP_TAR_NAME}"
 
           APK_SHA="$(sha256sum "${DIST}/${APK_NAME}" | awk '{print $1}')"
           APK_BYTES="$(stat -c%s "${DIST}/${APK_NAME}")"
@@ -436,7 +497,7 @@ jobs:
 
           (
             cd "$DIST"
-            sha256sum "$APK_NAME" "$SRC_ZIP_NAME" > SHA256SUMS.txt
+            sha256sum "$APK_NAME" "$SRC_ZIP_NAME" "$UP_TAR_NAME" > SHA256SUMS.txt
           )
           cat "${DIST}/SHA256SUMS.txt"
 
@@ -453,9 +514,6 @@ jobs:
             if [[ "$SIGNED_MODE" == "test" ]]; then
               echo "> ⚠️ **测试签名预发布包（可直接安装）**：本次构建尚未配置 \`v1.0.0\` 正式私钥 Secrets，已使用 CI 临时测试密钥签名（\`${APK_NAME}\`），可直接安装到 Android 7.0+ 设备体验。若手机上已安装 \`v1.0.0\`，因签名不同需**先卸载旧版**再安装；后续配置好 Secrets 后重跑工作流即可产出与 \`v1.0.0\` 同签名的覆盖升级包。"
               echo ""
-            elif [[ "$SIGNED_MODE" != "release" ]]; then
-              echo "> ⚠️ **未签名发布包**：本次云端构建尚未配置仓库签名 Secrets（\`KEYSTORE_BASE64\` / \`STORE_PASSWORD\` / \`KEY_PASSWORD\`），产物为未签名 release APK（\`${APK_NAME}\`）。安装前需先使用 \`v1.0.0\` 同源密钥签名（见 \`docs/RELEASE-SIGNING.md\`）。"
-              echo ""
             fi
             echo "## 下载与校验"
             echo ""
@@ -463,12 +521,11 @@ jobs:
             echo "|---|---|---|"
             if [[ "$SIGNED_MODE" == "release" ]]; then
               echo "| \`${APK_NAME}\` | ${APK_MIB}（正式 release 签名，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
-            elif [[ "$SIGNED_MODE" == "test" ]]; then
-              echo "| \`${APK_NAME}\` | ${APK_MIB}（测试签名直装包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
             else
-              echo "| \`${APK_NAME}\` | ${APK_MIB}（未签名 release 包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
+              echo "| \`${APK_NAME}\` | ${APK_MIB}（测试签名直装包，arm64-v8a + armeabi-v7a） | \`${APK_SHA}\` |"
             fi
-            echo "| \`${SRC_ZIP_NAME}\` | GPL-3.0 对应源码快照（tag \`${TAG}\`） | \`${SRC_ZIP_SHA}\` |"
+            echo "| \`${SRC_ZIP_NAME}\` | 应用源码、Rust 引擎、构建脚本与补丁（tag \`${TAG}\`） | \`${SRC_ZIP_SHA}\` |"
+            echo "| \`${UP_TAR_NAME}\` | 固定 commit 上游源码快照（含已打补丁的 FFmpeg / x264 / x265 / libvpx） | \`${UP_TAR_SHA}\` |"
             echo "| \`SHA256SUMS.txt\` | 校验和清单 | — |"
             echo ""
             echo "## 主要变更（自 ${PREV_TAG:-初始版本}）"
@@ -480,7 +537,7 @@ jobs:
             echo "- 目标环境：Android 7.0+（minSdk 24 / targetSdk 35 / compileSdk 35），双 ABI（\`arm64-v8a\` + \`armeabi-v7a\`）"
             echo "- Native Release 门禁：\`${FLAGS_SUMMARY}\`（\`check-native-flags.sh\` 与 \`verify-prebuilt.sh\` 全绿）"
             echo "- APK 签名指纹：\`${SIGN_FP}\`"
-            echo "- 开源合规：App 源码 MIT；本 APK 二进制因含 GPL 编码器（x264/x265）整体按 GPL-3.0 分发，对应完整源码即同条目附带的 \`${SRC_ZIP_NAME}\`（详见 APK 内 \`NOTICE.md\`）。"
+            echo "- 开源合规：App 源码 MIT；本 APK 二进制因含 GPL 编码器（x264/x265）整体按 GPL-3.0 分发，对应源码即同条目附带的 \`${SRC_ZIP_NAME}\` 与 \`${UP_TAR_NAME}\`（详见 APK 内 \`NOTICE.md\`）。"
           } > "$NOTES"
 
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
@@ -495,23 +552,36 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-dist-${{ needs.preflight.outputs.tag }}
-          path: ${{ runner.temp }}/dist
+          path: |
+            ${{ runner.temp }}/dist
+            ${{ runner.temp }}/release-notes.md
           retention-days: 14
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [preflight, build-and-release]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist-${{ needs.preflight.outputs.tag }}
+          path: ${{ runner.temp }}/publish
 
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.preflight.outputs.tag }}
-          VERSION: ${{ needs.preflight.outputs.version }}
-          SIGNED_MODE: ${{ steps.signing.outputs.mode }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.preflight.outputs.is_draft }}
         run: |
           set -euo pipefail
-          DIST="${RUNNER_TEMP}/dist"
-          NOTES="${RUNNER_TEMP}/release-notes.md"
+          DIST="${RUNNER_TEMP}/publish/dist"
+          NOTES="${RUNNER_TEMP}/publish/release-notes.md"
           FLAGS=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             FLAGS+=(--prerelease)
@@ -521,13 +591,19 @@ jobs:
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
+            mapfile -t KEEP_NAMES < <(find "$DIST" -maxdepth 1 -type f -printf '%f\n')
+            mapfile -t EXISTING_NAMES < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for asset in "${EXISTING_NAMES[@]}"; do
+              [[ -n "$asset" ]] || continue
+              keep=0
+              for k in "${KEEP_NAMES[@]}"; do
+                [[ "$asset" == "$k" ]] && keep=1
+              done
+              if [[ "$keep" -eq 0 ]]; then
+                gh release delete-asset "$TAG" "$asset" --yes >/dev/null 2>&1 || true
+              fi
+            done
             gh release upload "$TAG" "${DIST}/"* --clobber
-            if [[ "$SIGNED_MODE" == "release" ]]; then
-              gh release delete-asset "$TAG" "ProResForge-${VERSION}-unsigned.apk" --yes >/dev/null 2>&1 || true
-              gh release delete-asset "$TAG" "ProResForge-${VERSION}-test-signed.apk" --yes >/dev/null 2>&1 || true
-            elif [[ "$SIGNED_MODE" == "test" ]]; then
-              gh release delete-asset "$TAG" "ProResForge-${VERSION}-unsigned.apk" --yes >/dev/null 2>&1 || true
-            fi
             gh release edit "$TAG" \
               --title "ProResForge ${TAG}" \
               --notes-file "$NOTES" \
