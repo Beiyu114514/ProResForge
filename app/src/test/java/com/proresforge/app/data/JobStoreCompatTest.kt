@@ -201,4 +201,20 @@ class JobStoreCompatTest {
         assertEquals(ids, reloaded.map { it.id })
         assertFalse(reloaded.map { it.id }.contains("job-000"))
     }
+
+    @Test
+    fun writeFailureReturnsFalseSetsFlagAndCleansTmpFile() = runBlocking {
+        val dir = tmp.newFolder()
+        // 把目标路径建为非空目录，迫使 renameTo 与 delete 均失败
+        val blockingDir = File(dir, "jobs.json").apply { mkdirs() }
+        File(blockingDir, "keep").writeText("block")
+
+        val store = JobStore(blockingDir)
+        awaitHistory(store) { true }
+
+        val ok = store.recordFinish(record("will-fail"))
+        assertFalse("落盘失败应返回 false", ok)
+        assertTrue("落盘失败应置位 lastWriteFailed", store.lastWriteFailed.value)
+        assertFalse("失败路径必须清理 jobs.json.tmp", File(dir, "jobs.json.tmp").exists())
+    }
 }

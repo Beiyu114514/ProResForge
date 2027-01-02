@@ -175,6 +175,8 @@
     <string name="notif_running">正在转码 %1$d%%</string>
     <string name="notif_done">转码完成:%1$s</string>
     <string name="notif_failed">转码失败:%1$s</string>
+    <string name="notif_public_done">转码已完成</string>
+    <string name="notif_public_failed">转码未完成</string>
 
     <!-- HistoryScreen 单项操作 -->
     <string name="share">分享</string>
@@ -197,6 +199,7 @@
     <string name="msg_lut_loaded">已加载 LUT:%1$s</string>
     <string name="msg_lut_invalid">LUT 文件解析失败（仅支持 3D LUT）</string>
     <string name="msg_output_dir_updated">输出目录已更新</string>
+    <string name="err_output_dir_persist_failed">无法保存输出目录授权，请重新选择</string>
     <string name="msg_out_create_failed">无法创建输出文件:%1$s</string>
     <string name="msg_queued">已加入转码队列:%1$d 个任务</string>
     <string name="btn_view_jobs">查看任务</string>

@@ -109,4 +109,17 @@ class LutFileValidationTest {
         }
         assertFalse(validate(nonCube, "3dl").valid)
     }
+
+    @Test
+    fun cubeGrammarMatchesNativeStrictlyRejectingSizeAliasLowercaseAndNonFinite() {
+        val base = validCube(2)
+        // SIZE 别名与小写关键字不得通过 .cube 校验（与 pf_color_ref.h / Rust color.rs 严格对齐）
+        assertFalse(validate(base.replace("LUT_3D_SIZE", "SIZE"), "cube").valid)
+        assertFalse(validate(base.replace("LUT_3D_SIZE", "lut_3d_size"), "cube").valid)
+        assertFalse(validate(base.replace("DOMAIN_MIN", "domain_min"), "cube").valid)
+        assertFalse(validate(base.replace("LUT_3D_SIZE 2", "LUT_3D_SIZE 2 extra"), "cube").valid)
+        assertFalse(validate(base.replace("0.0 0.5 1.0", "NaN 0.5 1.0"), "cube").valid)
+        assertFalse(validate(base.replace("0.0 0.5 1.0", "Infinity 0.5 1.0"), "cube").valid)
+        assertFalse(validate(base.replace("DOMAIN_MIN 0.0 0.0 0.0", "DOMAIN_MIN NaN 0.0 0.0"), "cube").valid)
+    }
 }

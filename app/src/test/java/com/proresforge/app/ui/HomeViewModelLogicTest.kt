@@ -9,6 +9,7 @@ import com.proresforge.app.data.MediaFacts
 import com.proresforge.app.data.OutFormat
 import com.proresforge.app.data.QualityTier
 import com.proresforge.app.data.ScaleMode
+import com.proresforge.app.engine.AppLog
 import com.proresforge.app.fakeUri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -118,5 +119,37 @@ class HomeViewModelLogicTest {
         assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.H264, AudioMode.AAC))
         assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.H265, AudioMode.AAC))
         assertEquals(AudioMode.AAC, resolveAudioForFormat(OutFormat.PRORES, AudioMode.AAC))
+    }
+
+    @Test
+    fun busyTracksIndependentOperationsWithoutPrematureClear() {
+        val idle = HomeViewModel.HomeUiState()
+        assertFalse(idle.busy)
+
+        val both = idle.copy(isProbing = true, isStagingLut = true)
+        assertTrue(both.busy)
+
+        // LUT 加载结束时，探测仍在进行，busy 必须保持 true
+        val afterLutDone = both.copy(isStagingLut = false)
+        assertTrue(afterLutDone.busy)
+
+        val allDone = afterLutDone.copy(isProbing = false)
+        assertFalse(allDone.busy)
+    }
+
+    @Test
+    fun appLogRedactsPrivateFileNamesAndExportPaths() {
+        val redacted = AppLog.redactName("MySecretWedding_001.mov")
+        assertFalse(redacted.contains("MySecretWedding"))
+        assertTrue(redacted.endsWith(".mov"))
+        assertEquals(redacted, AppLog.redactName("MySecretWedding_001.mov"))
+
+        val rawLog = "probe 失败: content://com.android.externalstorage.documents/tree/primary%3AMovies/Secret " +
+            "file=/storage/emulated/0/Movies/Private/clip.mov"
+        val sanitized = AppLog.sanitizeForExport(rawLog)
+        assertFalse(sanitized.contains("content://"))
+        assertFalse(sanitized.contains("/storage/emulated"))
+        assertFalse(sanitized.contains("Secret"))
+        assertFalse(sanitized.contains("Private"))
     }
 }

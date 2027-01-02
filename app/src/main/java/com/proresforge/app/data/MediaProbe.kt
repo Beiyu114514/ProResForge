@@ -24,7 +24,7 @@ class MediaProbe(private val context: Context) {
     /** IO 线程探测输入;解析失败/无法打开/无视频流返回 null。 */
     suspend fun probe(uri: Uri): MediaFacts? = withContext(Dispatchers.IO) {
         val opened = FFmpeg.writeFd(uri, resolver) ?: run {
-            AppLog.w(TAG, "probe 打不开 fd: $uri")
+            AppLog.w(TAG, "probe 打不开 fd: ${AppLog.redactUri(uri)}")
             return@withContext null
         }
         val info = try {
@@ -48,7 +48,7 @@ class MediaProbe(private val context: Context) {
                     "fps=${facts.fpsNum}/${facts.fpsDen} rot=${facts.rotation} dur=${facts.durationUs}us hdr=${facts.isHdr}"
             )
         } else {
-            AppLog.w(TAG, "probe 失败: $uri info=${info.take(200)}")
+            AppLog.w(TAG, "probe 失败: ${AppLog.redactUri(uri)} info=${info.take(200)}")
         }
         facts
     }

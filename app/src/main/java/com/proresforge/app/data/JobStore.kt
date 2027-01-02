@@ -52,6 +52,11 @@ class JobStore internal constructor(private val file: File) {
     /** 历史列表(新的在前);Service 写完立刻可见,UI 直接 collect。 */
     val history: StateFlow<List<HistoryItem>> = _history.asStateFlow()
 
+    private val _lastWriteFailed = MutableStateFlow(false)
+
+    /** 最近一次落盘是否失败(供诊断/UI 观测，避免磁盘满/权限错误完全静默)。 */
+    val lastWriteFailed: StateFlow<Boolean> = _lastWriteFailed.asStateFlow()
+
     init {
         // 首加载异步进行:job 完成时会立刻拿到最新列表,UI 则在下一次 emit 时刷新
         JobStoreIoScope.scope.launch {
@@ -59,8 +64,8 @@ class JobStore internal constructor(private val file: File) {
         }
     }
 
-    /** 完成/失败/取消都写;重跑同 id 覆盖(按 id 去重后插到最前)。 */
-    suspend fun recordFinish(record: JobRecord): Unit = withContext(Dispatchers.IO) {
+    /** 完成/失败/取消都写;重跑同 id 覆盖(按 id 去重后插到最前)。返回是否成功落盘。 */
+    suspend fun recordFinish(record: JobRecord): Boolean = withContext(Dispatchers.IO) {
         val item = HistoryItem(
             id = record.id,
             ts = if (record.endedAt > 0L) record.endedAt else System.currentTimeMillis(),
@@ -89,15 +94,21 @@ class JobStore internal constructor(private val file: File) {
             if (!loaded) loadLocked()
             val next = (listOf(item) + _history.value.filterNot { it.id == item.id })
                 .take(MAX_ITEMS)
-            if (writeLocked(next)) _history.value = next
+            val ok = writeLocked(next)
+            _lastWriteFailed.value = !ok
+            if (ok) _history.value = next
+            ok
         }
     }
 
-    /** 清空历史。 */
-    suspend fun clear(): Unit = withContext(Dispatchers.IO) {
+    /** 清空历史。返回是否成功落盘。 */
+    suspend fun clear(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
             loaded = true
-            if (writeLocked(emptyList())) _history.value = emptyList()
+            val ok = writeLocked(emptyList())
+            _lastWriteFailed.value = !ok
+            if (ok) _history.value = emptyList()
+            ok
         }
     }
 
@@ -133,23 +144,29 @@ class JobStore internal constructor(private val file: File) {
         )
     }
 
-    /** 落盘;成功返回 true。调用方必须已持有 [mutex]。 */
-    private fun writeLocked(list: List<HistoryItem>): Boolean = try {
+    /** 落盘;成功返回 true。异常路径打日志并清理 .tmp，不静默失败。调用方必须已持有 [mutex]。 */
+    private fun writeLocked(list: List<HistoryItem>): Boolean {
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(json.encodeToString(listSerializer, list))
-        // rename 本身就是原子替换,不需要先 delete:先删反而把「删除成功、
-        // rename 失败」变成真丢数据,窗口更大。Windows 的 File.renameTo 不允许
-        // 覆盖已有目标,仅在原子替换失败且目标存在时做兼容回退。
-        if (tmp.renameTo(file)) {
-            true
-        } else if (file.exists() && file.delete() && tmp.renameTo(file)) {
-            true
-        } else {
-            tmp.delete()
+        return try {
+            file.parentFile?.let { parent -> if (!parent.exists()) parent.mkdirs() }
+            tmp.writeText(json.encodeToString(listSerializer, list))
+            // rename 本身就是原子替换,不需要先 delete:先删反而把「删除成功、
+            // rename 失败」变成真丢数据,窗口更大。Windows 的 File.renameTo 不允许
+            // 覆盖已有目标,仅在原子替换失败且目标存在时做兼容回退。
+            if (tmp.renameTo(file)) {
+                true
+            } else if (file.exists() && file.delete() && tmp.renameTo(file)) {
+                true
+            } else {
+                AppLog.e(TAG, "jobs.json 落盘失败: renameTo(${file.name}) 返回 false")
+                runCatching { if (tmp.exists()) tmp.delete() }
+                false
+            }
+        } catch (e: Exception) {
+            AppLog.e(TAG, "jobs.json 落盘失败: ${e.javaClass.simpleName}: ${e.message}", e)
+            runCatching { if (tmp.exists()) tmp.delete() }
             false
         }
-    } catch (e: Exception) {
-        false
     }
 
     companion object {

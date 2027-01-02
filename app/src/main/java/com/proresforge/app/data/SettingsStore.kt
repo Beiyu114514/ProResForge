@@ -82,6 +82,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_LUT_URI, null)
         set(value) = prefs.edit().putString(KEY_LUT_URI, value).apply()
 
+    /** 最近一次成功暂存的本地 LUT 文件绝对路径(filesDir/luts/)。 */
+    var lastLutPath: String?
+        get() = prefs.getString(KEY_LUT_PATH, null)
+        set(value) = prefs.edit().putString(KEY_LUT_PATH, value).apply()
+
     /** 最近一次成功暂存的 LUT 名称。 */
     var lastLutName: String?
         get() = prefs.getString(KEY_LUT_NAME, null)
@@ -103,6 +108,7 @@ class SettingsStore(context: Context) {
         const val KEY_FASTSTART = "faststart"
         const val KEY_LUT_INT = "lut_intensity"
         const val KEY_LUT_URI = "lut_uri"
+        const val KEY_LUT_PATH = "lut_path"
         const val KEY_LUT_NAME = "lut_name"
         const val KEY_DNGQ = "dng_quality"
         const val KEY_DNGCOLOR = "dng_color"

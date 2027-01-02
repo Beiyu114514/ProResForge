@@ -76,7 +76,7 @@ object Notifications {
             description = context.getString(descRes)
             setShowBadge(showBadge)
             enableVibration(vibrate)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         try {
             nm.createNotificationChannel(channel)
@@ -102,16 +102,28 @@ object Notifications {
         pct: Int,
         cancelIntent: PendingIntent
     ): Notification {
-        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+        val clampedPct = pct.coerceIn(0, 100)
+        val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_transcode)
-            .setContentTitle(title)
+            .setContentTitle(context.getString(R.string.app_name))
             .setContentText(text)
-            .setProgress(100, pct.coerceIn(0, 100), false)
+            .setProgress(100, clampedPct, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+        val n = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_transcode)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setProgress(100, clampedPct, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .addAction(0, context.getString(R.string.btn_cancel), cancelIntent)
             .build()
         notify(context, id, n)
@@ -124,6 +136,14 @@ object Notifications {
      * @param title 任务名(用于填充 R.string.notif_done 的 %1$s)
      */
     fun done(context: Context, id: Int, title: String, outputUri: Uri?) {
+        val publicVersion = NotificationCompat.Builder(context, DONE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_transcode)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.notif_public_done))
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .build()
         val builder = NotificationCompat.Builder(context, DONE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_transcode)
             .setContentTitle(context.getString(R.string.app_name))
@@ -131,7 +151,8 @@ object Notifications {
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
         val viewPi = if (outputUri != null) {
             val mime = try {
                 context.contentResolver.getType(outputUri)
@@ -177,13 +198,21 @@ object Notifications {
      * @param error 失败原因(展示为副标题)
      */
     fun failed(context: Context, id: Int, title: String, error: String) {
+        val publicVersion = NotificationCompat.Builder(context, DONE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_transcode)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.notif_public_failed))
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .build()
         val builder = NotificationCompat.Builder(context, DONE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_transcode)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(context.getString(R.string.notif_failed, title))
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_ERROR)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
         if (error.isNotEmpty()) builder.setSubText(error)
         notify(context, id, builder.build())
     }

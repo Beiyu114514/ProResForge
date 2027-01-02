@@ -8,7 +8,11 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.proresforge.app.engine.AppLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,12 +35,31 @@ class OutputDir(context: Context) {
 
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    private val _treeUri = MutableStateFlow(
-        prefs.getString(KEY_TREE, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
-    )
+    private val _treeUri = MutableStateFlow(loadValidatedTreeUri())
 
-    /** 已授权的输出目录;null = 还没选过(用 [initialTreeUri] 提示用户)。 */
+    /** 已授权的输出目录;null = 还没选过或持久化授权已失效(用 [initialTreeUri] 提示用户)。 */
     val treeUri: StateFlow<Uri?> = _treeUri.asStateFlow()
+
+    /** 启动时校验已持久化的 tree URI 是否仍具备读写授权；失效则立即清理并回落未选状态。 */
+    private fun loadValidatedTreeUri(): Uri? {
+        val raw = prefs.getString(KEY_TREE, null) ?: return null
+        val uri = runCatching { Uri.parse(raw) }.getOrNull()
+        if (uri == null || !hasPersistedReadWriteGrant(uri)) {
+            prefs.edit().remove(KEY_TREE).apply()
+            AppLog.w(TAG, "已保存的输出目录授权失效，已清除")
+            return null
+        }
+        return uri
+    }
+
+    private fun hasPersistedReadWriteGrant(uri: Uri): Boolean = try {
+        resolver.persistedUriPermissions.any { perm ->
+            perm.uri == uri && perm.isReadPermission && perm.isWritePermission
+        }
+    } catch (e: Exception) {
+        AppLog.w(TAG, "检查输出目录持久化授权失败: ${e.message}")
+        false
+    }
 
     /**
      * 本进程已建好的输出文件名(去重用)。目录真实内容靠 existingNames 查询,
@@ -88,20 +111,31 @@ class OutputDir(context: Context) {
     }
     }
 
-    /** 拿持久化权限并存盘;没有拿到持久化授权(未从选择器返回等)时忽略。 */
-    suspend fun persist(uri: Uri) = withContext(Dispatchers.IO) {
+    /**
+     * 拿持久化读写权限并存盘；切换目录时释放旧目录持久化授权，避免触发系统持久授权上限。
+     * @return true = 授权持久化成功；false = 失败(未改动当前目录)。
+     */
+    suspend fun persist(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         try {
-            resolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
+            resolver.takePersistableUriPermission(uri, flags)
         } catch (e: SecurityException) {
-            return@withContext
+            AppLog.w(TAG, "持久化输出目录授权失败: ${e.message}")
+            return@withContext false
+        } catch (e: Exception) {
+            AppLog.w(TAG, "持久化输出目录授权异常: ${e.message}")
+            return@withContext false
         }
+        val previous = _treeUri.value
         prefs.edit().putString(KEY_TREE, uri.toString()).apply()
         _treeUri.value = uri
         // 换了目录:「本进程已占用」的名字集合作废(换目录后同名文件是另一回事)
         synchronized(pendingNames) { pendingNames.clear() }
+        if (previous != null && previous != uri) {
+            runCatching { resolver.releasePersistableUriPermission(previous, flags) }
+                .onFailure { AppLog.w(TAG, "释放旧输出目录持久化授权失败: ${it.message}") }
+        }
+        true
     }
 
     /**
@@ -135,26 +169,35 @@ class OutputDir(context: Context) {
         val tree = _treeUri.value ?: return@withContext List(names.size) { null }
         val existing = existingNames(tree)
         val out = ArrayList<OutputDoc?>(names.size)
-        for (name in names) {
-            val doc = createInTree(tree, name, existing)
-            out += doc
-            if (doc == null) break // R10-11:第一次失败即停,后续名字不创建
+        try {
+            for (name in names) {
+                currentCoroutineContext().ensureActive()
+                val doc = createInTree(tree, name, existing)
+                out += doc
+                if (doc == null) break // R10-11:第一次失败即停,后续名字不创建
+            }
+        } catch (ce: CancellationException) {
+            val partial = out.filterNotNull()
+            if (partial.isNotEmpty()) {
+                withContext(NonCancellable) { deleteCreated(partial) }
+            }
+            throw ce
         }
         while (out.size < names.size) out += null // 与 names 等长,未创建的位置填 null
         out
     }
 
     /**
-     * 回删本类创建的文档(入队失败回滚,L-新B),并把名字从 pendingNames 撤掉,
-     * 不给后续批次留下「幽灵占用」。
+     * 回删本类创建的文档(入队失败/取消回滚,L-新B),并把名字从 pendingNames 撤掉,
+     * 不给后续批次留下「幽灵占用」。固定跑在 NonCancellable 中防止取消中途中断清理。
      */
-    suspend fun deleteCreated(docs: List<OutputDoc>): Unit = withContext(Dispatchers.IO) {
+    suspend fun deleteCreated(docs: List<OutputDoc>): Unit = withContext(NonCancellable + Dispatchers.IO) {
         for (doc in docs) {
             try {
                 // createDocument 返回的就是 document URI,可直接 deleteDocument
                 DocumentsContract.deleteDocument(resolver, doc.uri)
             } catch (e: Exception) {
-                AppLog.w(TAG, "回删输出文档失败: ${doc.name} err=${e.message}")
+                AppLog.w(TAG, "回删输出文档失败: ${AppLog.redactName(doc.name)} err=${e.message}")
             }
             synchronized(pendingNames) { pendingNames -= doc.name }
         }
@@ -173,7 +216,10 @@ class OutputDir(context: Context) {
             )
             DocumentsContract.createDocument(resolver, rootDoc, mimeFor(finalName), finalName)
         } catch (e: Exception) {
-            AppLog.w(TAG, "createDocument 失败: tree=$tree name=$finalName err=${e.message}")
+            AppLog.w(
+                TAG,
+                "createDocument 失败: tree=${AppLog.redactUri(tree)} name=${AppLog.redactName(finalName)} err=${e.message}"
+            )
             null
         } ?: return null
         // 记下本进程已占用的名字,挡住下一轮同名去重(见 KDoc 的 TOCTOU 说明)
@@ -182,7 +228,10 @@ class OutputDir(context: Context) {
         // 否则 UI 上显示的文件名与磁盘上的对不上。
         val actual = displayName(created)
         if (actual != null && actual != finalName) {
-            AppLog.w(TAG, "provider 改了输出名: 期望=$finalName 实际=$actual")
+            AppLog.w(
+                TAG,
+                "provider 改了输出名: 期望=${AppLog.redactName(finalName)} 实际=${AppLog.redactName(actual)}"
+            )
             synchronized(pendingNames) {
                 pendingNames -= finalName
                 pendingNames += actual

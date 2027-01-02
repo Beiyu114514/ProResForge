@@ -18,6 +18,7 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,6 +38,9 @@ object AppLog {
 
     private val ts = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
+    private val REDACT_URI_RE = Regex("""(?:content|file)://[^\s,;'"<>\]\[()]+""")
+    private val REDACT_PATH_RE = Regex("""/(?:storage|sdcard|mnt|data/user|data/data)/[^\s,;'"<>\]\[()]+""")
+
     /** 初始化(幂等)。同时把日志路径交给 native,让 FFmpeg 的 av_log 共写同一文件。 */
     fun init(context: Context) {
         if (handler != null) return
@@ -44,10 +48,44 @@ object AppLog {
         val f = File(dir, "app.log")
         logFile = f
         handler = Handler(HandlerThread("app-log").apply { start() }.looper)
-        i(TAG, "init: ${f.absolutePath}")
+        i(TAG, "init: app.log")
         // native 侧与文件日志共用一路;库未就绪时只影响 ffmpeg 行的落盘,logcat 照常
         runCatching { FFmpeg.initNativeLogging(f.absolutePath) }
             .onFailure { w(TAG, "initNativeLogging 失败(native 行不落盘)", it) }
+    }
+
+    /** 脱敏文件名：仅保留扩展名与 8 位 SHA-256 摘要，避免在日志/分享中泄露私人文件名。 */
+    fun redactName(name: String?): String {
+        if (name.isNullOrBlank()) return "file#none"
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val dot = base.lastIndexOf('.')
+        val ext = if (dot in 1 until base.length - 1) {
+            base.substring(dot).take(12).filter { it.isLetterOrDigit() || it == '.' }
+        } else {
+            ""
+        }
+        return "file#${shortHash(base)}$ext"
+    }
+
+    /** 脱敏 URI：仅保留 scheme 与 8 位 SHA-256 摘要，避免泄露文档 ID 与目录结构。 */
+    fun redactUri(uri: Uri?): String {
+        if (uri == null) return "uri#none"
+        val raw = uri.toString()
+        val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: "uri"
+        return "$scheme#${shortHash(raw)}"
+    }
+
+    /** 导出分享前对日志正文做兜底脱敏，替换任何原始 URI 与本机存储路径。 */
+    fun sanitizeForExport(text: String): String {
+        val noUris = REDACT_URI_RE.replace(text) { m -> "uri#${shortHash(m.value)}" }
+        return REDACT_PATH_RE.replace(noUris) { m -> "path#${shortHash(m.value)}" }
+    }
+
+    private fun shortHash(value: String): String = try {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        digest.take(4).joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) {
+        "%08x".format(value.hashCode())
     }
 
     // ------------------------------------------------------------------ 对外接口
@@ -107,11 +145,15 @@ object AppLog {
         }
     }
 
-    /** app.log → app.log.1(覆盖上一份,与 logShareUris 及 native-lib.cpp 一致)。 */
+    /** app.log → app.log.1(覆盖上一份,并立刻通知 native 重开新文件消除句柄分裂)。 */
     private fun rotate(f: File) {
         val old = File(f.parentFile, "${f.name}.1")
         if (old.isFile) old.delete()
-        if (!f.renameTo(old)) Log.w(TAG, "日志轮转失败")
+        if (f.renameTo(old)) {
+            runCatching { FFmpeg.initNativeLogging(f.absolutePath) }
+        } else {
+            Log.w(TAG, "日志轮转失败")
+        }
     }
 
     // ------------------------------------------------------------------ 分享
@@ -134,15 +176,28 @@ object AppLog {
         }.getOrDefault("")
     }
 
-    /** 可分享的日志文件(FileProvider uri);没有内容时返回空列表。 */
+    /** 可分享的脱敏日志文件(FileProvider uri);没有内容时返回空列表。 */
     fun logShareUris(context: Context): List<Uri> {
         val f = logFile ?: return emptyList()
-        val files = listOfNotNull(
-            f.takeIf { it.isFile && it.length() > 0L },
-            File(f.parentFile, "app.log.1").takeIf { it.isFile && it.length() > 0L },
+        val sources = listOfNotNull(
+            f.takeIf { it.isFile && it.length() > 0L }?.let { it to "app-redacted.log" },
+            File(f.parentFile, "app.log.1").takeIf { it.isFile && it.length() > 0L }
+                ?.let { it to "app-redacted.1.log" },
         )
-        if (files.isEmpty()) return emptyList()
+        if (sources.isEmpty()) return emptyList()
         val authority = "${context.packageName}.fileprovider"
-        return files.map { FileProvider.getUriForFile(context, authority, it) }
+        val exported = ArrayList<Uri>(sources.size)
+        for ((src, outName) in sources) {
+            val dst = File(f.parentFile, outName)
+            val ok = runCatching {
+                val raw = src.readText(Charsets.UTF_8)
+                dst.writeText(sanitizeForExport(raw), Charsets.UTF_8)
+                true
+            }.getOrDefault(false)
+            if (ok && dst.isFile && dst.length() > 0L) {
+                exported += FileProvider.getUriForFile(context, authority, dst)
+            }
+        }
+        return exported
     }
 }

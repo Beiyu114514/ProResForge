@@ -166,6 +166,8 @@
     <string name="notif_running">Transcoding %1$d%%</string>
     <string name="notif_done">Done: %1$s</string>
     <string name="notif_failed">Failed: %1$s</string>
+    <string name="notif_public_done">Transcode completed</string>
+    <string name="notif_public_failed">Transcode did not finish</string>
 
     <string name="share">Share</string>
     <string name="open">Open</string>
@@ -186,6 +188,7 @@
     <string name="msg_lut_loaded">LUT loaded: %1$s</string>
     <string name="msg_lut_invalid">Failed to parse LUT file</string>
     <string name="msg_output_dir_updated">Output folder updated</string>
+    <string name="err_output_dir_persist_failed">Could not save output folder permission — please choose again</string>
     <string name="msg_out_create_failed">Cannot create output file: %1$s</string>
     <string name="msg_queued">Queued %1$d job(s)</string>
     <string name="btn_view_jobs">View jobs</string>

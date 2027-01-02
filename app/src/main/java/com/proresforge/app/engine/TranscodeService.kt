@@ -20,18 +20,22 @@ import com.proresforge.app.data.JobSpec
 import com.proresforge.app.data.JobState
 import com.proresforge.app.data.JobStore
 import com.proresforge.app.data.MediaProbe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.coroutineContext
 
 /**
  * 转码前台服务(契约 §7 / §9):串行驱动 [JobBus] 队列。
@@ -87,6 +91,12 @@ class TranscodeService : Service() {
     @Volatile
     private var stopRequested = false
 
+    /** 当前受监督的队列消费协程(主线程访问)，确保复用实例时总有活跃 worker。 */
+    private var queueJob: Job? = null
+
+    /** 当前是否已成功进入前台状态(主线程访问)。 */
+    private var foregroundActive = false
+
     /**
      * R12-2:本实例观察/认领过的任务 id。runQueue 每轮扫描把当时还在排队的任务
      * 全部登记进来;onDestroy 的 finalizeRemainingJobs 只清理这些任务 —— stopSelf
@@ -127,6 +137,7 @@ class TranscodeService : Service() {
             rollbackQueuedJobs()
             return
         }
+        foregroundActive = true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM + 1) {
             wakeLock = (getSystemService(POWER_SERVICE) as android.os.PowerManager)
                 .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "proresforge:transcode")
@@ -136,7 +147,7 @@ class TranscodeService : Service() {
                     acquire(6 * 60 * 60 * 1000L)
                 }
         }
-        serviceScope.launch { runQueue() }
+        ensureQueueRunning()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -148,8 +159,25 @@ class TranscodeService : Service() {
                 stopRequested = true
                 JobBus.currentId.value?.let { JobBus.cancel(it) }
             }
+            else -> {
+                // 新批次入队复用同一服务实例时：重置 stopRequested，确保前台状态与队列 worker 运行
+                stopRequested = false
+                if (!foregroundActive) {
+                    if (!promoteToForeground(getString(R.string.job_state_queued), 0)) {
+                        rollbackQueuedJobs()
+                        return START_NOT_STICKY
+                    }
+                    foregroundActive = true
+                }
+                ensureQueueRunning()
+            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun ensureQueueRunning() {
+        if (queueJob?.isActive == true) return
+        queueJob = serviceScope.launch { runQueue() }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -191,112 +219,146 @@ class TranscodeService : Service() {
 
     // ------------------------------------------------------------------ 队列驱动
 
-    /** 串行消费队列:一个跑完再下一个;队列空则收工。 */
+    /** 串行消费队列:一个跑完再下一个;队列空则收工。外层 try/finally 保证前台状态必释放。 */
     private suspend fun runQueue() {
         // 已经写过历史的 id(排队期被取消的任务没有 finish() 路径,收尾时补写)
         val recorded = mutableSetOf<String>()
-        while (serviceScope.isActive) {
-            // R12-2:先扫描登记、再判断退出 —— stopSelf 之前最后看到的排队任务都
-            // 会进 ownedIds(销毁时照样清理);stopSelf 之后新入队的批次不经过任何
-            // 扫描,不会被旧实例的 onDestroy 误清。
-            val records = JobBus.jobs.value.values
-            val queued = records.filter { it.state == JobState.QUEUED }
-            // R12-2 收口:CANCELLED 一并登记 —— 长任务运行期间「入队即取消」的任务,
-            // 下次扫描时已不是 QUEUED,漏登记会跳过它的终态补录与 0 字节孤儿文档
-            // 清理(R12-12)。补录/补删幂等,上一实例的残留记录被登记也无害。
-            ownedIds.addAll(
-                records.filter { it.state == JobState.QUEUED || it.state == JobState.CANCELLED }
-                    .map { it.id }
-            )
-            if (stopRequested) break
-            val nextId = queued.firstOrNull()?.id ?: break
-            val spec = JobBus.jobs.value[nextId]?.spec ?: continue
-            if (!JobBus.begin(nextId)) continue // 已被取消/移除,跳过
-            // K-01:上一任务的取消可能落在「nativeRun 已返回但 finish/落库未完」的窗口,
-            // JobBus.cancel 里的 nativeCancel 会因转码不在跑而把请求留在 pending;
-            // 不在这里清掉,本任务开局就会被残留 pending 取消(RC_CANCELLED),
-            // 然后被误标 CANCELLED 并删掉输出 —— 级联失败。
-            clearPendingCancel()
-            AppLog.i(TAG, "job begin: ${spec.inputName} → ${spec.outputName} (${spec.format})")
-
-            val run = ActiveRun(nextId)
-            activeRun = run
-            try {
-                val outcome = runJob(nextId, spec, run)
-                // R12-13:终态记录由 runJobInner 经 finish()/updateOutSize() 原子回传
-                // (outcome.record),这里只为早退路径(未 finish)补一次 finish;
-                // 不再回读 jobs 活值 —— 否则与 UI「清除已完成」竞态时记录刚被清掉,
-                // 持久历史写入会被跳过而通知照发。finish() 的终态守卫保证运行期被
-                // 取消时保持 CANCELLED,不会被 outcome.state 覆盖。
-                val finalRec = outcome.record
-                    ?: JobBus.finish(nextId, outcome.state, outcome.error, outcome.outSize, outcome.durationMs, outcome.inSize)
-                val finalState = finalRec?.state ?: outcome.state
+        var fatalError = false
+        try {
+            while (serviceScope.isActive) {
+                // R12-2:先扫描登记、再判断退出 —— stopSelf 之前最后看到的排队任务都
+                // 会进 ownedIds(销毁时照样清理);stopSelf 之后新入队的批次不经过任何
+                // 扫描,不会被旧实例的 onDestroy 误清。
+                val records = JobBus.jobs.value.values
+                val queued = records.filter { it.state == JobState.QUEUED }
+                // R12-2 收口:CANCELLED 一并登记 —— 长任务运行期间「入队即取消」的任务,
+                // 下次扫描时已不是 QUEUED,漏登记会跳过它的终态补录与 0 字节孤儿文档
+                // 清理(R12-12)。补录/补删幂等,上一实例的残留记录被登记也无害。
+                ownedIds.addAll(
+                    records.filter { it.state == JobState.QUEUED || it.state == JobState.CANCELLED }
+                        .map { it.id }
+                )
+                if (stopRequested) break
+                val nextId = queued.firstOrNull()?.id ?: break
+                val spec = JobBus.jobs.value[nextId]?.spec ?: continue
+                if (!JobBus.begin(nextId)) continue // 已被取消/移除,跳过
+                // K-01:上一任务的取消可能落在「nativeRun 已返回但 finish/落库未完」的窗口,
+                // JobBus.cancel 里的 nativeCancel 会因转码不在跑而把请求留在 pending;
+                // 不在这里清掉,本任务开局就会被残留 pending 取消(RC_CANCELLED),
+                // 然后被误标 CANCELLED 并删掉输出 —— 级联失败。
+                clearPendingCancel()
                 AppLog.i(
                     TAG,
-                    "job end: ${spec.inputName} state=$finalState dur=${outcome.durationMs}ms " +
-                        "in=${outcome.inSize} out=${outcome.outSize} err=${outcome.error ?: "-"}"
+                    "job begin: ${AppLog.redactName(spec.inputName)} → ${AppLog.redactName(spec.outputName)} (${spec.format})"
                 )
 
-                // 历史:完成/失败/取消都写(JobStore 内部按 id 覆盖、上限 200 条)。
-                // K-02/P2-06:落库 + 终端通知包进 NonCancellable —— serviceScope 在
-                // onDestroy 被 cancel 时,协程会在 recordFinish 的挂起点被打断,
-                // 后面的「完成/失败」通知就永远发不出;历史/通知属于收尾语义,
-                // 必须跑完而不是被取消截断。
-                withContext(NonCancellable) {
-                    if (finalRec != null && recorded.add(nextId)) jobStore.recordFinish(finalRec)
+                val run = ActiveRun(nextId)
+                activeRun = run
+                try {
+                    val outcome = runJob(nextId, spec, run)
+                    // R12-13:终态记录由 runJobInner 经 finish()/updateOutSize() 原子回传
+                    // (outcome.record),这里只为早退路径(未 finish)补一次 finish;
+                    // 不再回读 jobs 活值 —— 否则与 UI「清除已完成」竞态时记录刚被清掉,
+                    // 持久历史写入会被跳过而通知照发。finish() 的终态守卫保证运行期被
+                    // 取消时保持 CANCELLED,不会被 outcome.state 覆盖。
+                    val finalRec = outcome.record
+                        ?: JobBus.finish(nextId, outcome.state, outcome.error, outcome.outSize, outcome.durationMs, outcome.inSize)
+                    val finalState = finalRec?.state ?: outcome.state
+                    AppLog.i(
+                        TAG,
+                        "job end: ${AppLog.redactName(spec.inputName)} state=$finalState dur=${outcome.durationMs}ms " +
+                            "in=${outcome.inSize} out=${outcome.outSize} err=${outcome.error ?: "-"}"
+                    )
 
-                    // 结束通知(用 NOTIF_ID + 1 起的会话级递增 id,错开进度通知且批量不互相覆盖)
-                    when (finalState) {
-                        JobState.DONE ->
-                            Notifications.done(this@TranscodeService, terminalNotifId(nextId), spec.inputName, spec.outputUri)
+                    // 历史:完成/失败/取消都写(JobStore 内部按 id 覆盖、上限 200 条)。
+                    // K-02/P2-06:落库 + 终端通知包进 NonCancellable，且单任务落库/通知异常隔离，
+                    // 防止历史写盘或通知故障杀死整条消费队列循环。
+                    withContext(NonCancellable) {
+                        if (finalRec != null && recorded.add(nextId)) {
+                            runCatching { jobStore.recordFinish(finalRec) }
+                                .onSuccess { saved ->
+                                    if (!saved) AppLog.w(TAG, "job 历史落盘返回失败: id=$nextId")
+                                }
+                                .onFailure { AppLog.w(TAG, "job 历史落盘异常: id=$nextId", it) }
+                        }
 
-                        JobState.FAILED ->
-                            Notifications.failed(
-                                this@TranscodeService,
-                                terminalNotifId(nextId),
-                                spec.inputName,
-                                (finalRec?.error ?: outcome.error) ?: getString(R.string.err_unsupported)
-                            )
+                        // 结束通知(用 NOTIF_ID + 1 起的会话级递增 id,错开进度通知且批量不互相覆盖)
+                        runCatching {
+                            when (finalState) {
+                                JobState.DONE ->
+                                    Notifications.done(
+                                        this@TranscodeService,
+                                        terminalNotifId(nextId),
+                                        spec.inputName,
+                                        spec.outputUri
+                                    )
 
-                        else -> Unit // 取消不打扰用户
+                                JobState.FAILED ->
+                                    Notifications.failed(
+                                        this@TranscodeService,
+                                        terminalNotifId(nextId),
+                                        spec.inputName,
+                                        (finalRec?.error ?: outcome.error) ?: getString(R.string.err_unsupported)
+                                    )
+
+                                else -> Unit // 取消不打扰用户
+                            }
+                        }.onFailure { AppLog.w(TAG, "发送终态通知异常: id=$nextId", it) }
+                    }
+                } finally {
+                    // 通常由 runJob 的 IO finally 完成;这里覆盖 runJob 未能进入 IO 的取消竞态。
+                    run.done.countDown()
+                    if (activeRun === run) activeRun = null
+                }
+            }
+            // 排队期就被取消的任务从不进 runJob,补写一次历史,让「取消」在历史里留痕。
+            // P2-06:这里也是被取消的 serviceScope 里的普通 suspend 调用 —— 不包
+            // NonCancellable 的话,onDestroy 打断 runQueue 时这段补录会被静默跳过。
+            withContext(NonCancellable) {
+                val orphanDocs = ArrayList<Uri>()
+                JobBus.jobs.value.values.forEach { rec ->
+                    // R12-2:只补录本实例生命周期内的任务
+                    if (rec.id !in ownedIds) return@forEach
+                    val terminal = rec.state == JobState.DONE ||
+                        rec.state == JobState.FAILED ||
+                        rec.state == JobState.CANCELLED
+                    if (terminal && recorded.add(rec.id)) {
+                        runCatching { jobStore.recordFinish(rec) }
+                            .onFailure { AppLog.w(TAG, "队尾补录历史失败: id=${rec.id}", it) }
+                        // R12-12:排队期被取消的任务没有 finish() 路径,入队时预建的
+                        // 0 字节文档在这里补删(非 DONE 即删,与 resolveInterruptedOutcome 同义)
+                        if (rec.state != JobState.DONE) orphanDocs += rec.spec.outputUri
                     }
                 }
-            } finally {
-                // 通常由 runJob 的 IO finally 完成;这里覆盖 runJob 未能进入 IO 的取消竞态。
-                run.done.countDown()
-                if (activeRun === run) activeRun = null
-            }
-        }
-        // 排队期就被取消的任务从不进 runJob,补写一次历史,让「取消」在历史里留痕。
-        // P2-06:这里也是被取消的 serviceScope 里的普通 suspend 调用 —— 不包
-        // NonCancellable 的话,onDestroy 打断 runQueue 时这段补录会被静默跳过。
-        withContext(NonCancellable) {
-            val orphanDocs = ArrayList<Uri>()
-            JobBus.jobs.value.values.forEach { rec ->
-                // R12-2:只补录本实例生命周期内的任务
-                if (rec.id !in ownedIds) return@forEach
-                val terminal = rec.state == JobState.DONE ||
-                    rec.state == JobState.FAILED ||
-                    rec.state == JobState.CANCELLED
-                if (terminal && recorded.add(rec.id)) {
-                    jobStore.recordFinish(rec)
-                    // R12-12:排队期被取消的任务没有 finish() 路径,入队时预建的
-                    // 0 字节文档在这里补删(非 DONE 即删,与 resolveInterruptedOutcome 同义)
-                    if (rec.state != JobState.DONE) orphanDocs += rec.spec.outputUri
+                // SAF 删除不在主线程做(与 finalizeRemainingJobs/rollbackQueuedJobs 同路)
+                if (orphanDocs.isNotEmpty()) {
+                    finalizeScope.launch {
+                        for (uri in orphanDocs) deleteOutputDocument(uri)
+                    }
                 }
             }
-            // SAF 删除不在主线程做(与 finalizeRemainingJobs/rollbackQueuedJobs 同路)
-            if (orphanDocs.isNotEmpty()) {
-                finalizeScope.launch {
-                    for (uri in orphanDocs) deleteOutputDocument(uri)
-                }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            fatalError = true
+            AppLog.e(TAG, "runQueue 发生未预期异常,终止本轮并收尾前台服务", t)
+        } finally {
+            if (queueJob === coroutineContext[Job]) queueJob = null
+            val hasMoreQueued = !fatalError &&
+                !stopRequested &&
+                serviceScope.isActive &&
+                JobBus.jobs.value.values.any { it.state == JobState.QUEUED }
+            if (hasMoreQueued) {
+                ensureQueueRunning()
+            } else {
+                finishQueue()
             }
         }
-        finishQueue()
     }
 
     /** 队列跑完:撤掉前台通知并停止服务。 */
     private fun finishQueue() {
+        foregroundActive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -350,6 +412,16 @@ class TranscodeService : Service() {
                 deleteOutputDocument(spec.outputUri)
                 return JobOutcome(
                     JobState.FAILED, getString(R.string.err_probe), 0L, elapsed(startedAt), 0L
+                )
+            }
+
+            // 1.5) 若任务携带 LUT，在打开 fd 前先确认暂存文件仍在磁盘上，避免深层 FFmpeg 神秘报错
+            if (!spec.lutPath.isNullOrEmpty() && !File(spec.lutPath).isFile) {
+                AppLog.w(TAG, "暂存 LUT 文件不存在，中止任务: ${AppLog.redactName(spec.lutName)}")
+                clearPendingCancel()
+                deleteOutputDocument(spec.outputUri)
+                return JobOutcome(
+                    JobState.FAILED, getString(R.string.msg_lut_invalid), 0L, elapsed(startedAt), 0L
                 )
             }
 
@@ -531,7 +603,9 @@ class TranscodeService : Service() {
             }
             var finalRec = finished
             if (finalState == JobState.DONE && outSize > 0L) {
-                finalRec = JobBus.updateOutSize(id, outSize) ?: finished
+                // 若用户在 finish 与 updateOutSize 之间点了「清除已完成」，updateOutSize 返回 null；
+                // 必须回退到带最新 outSize 的 finished.copy(outSize = outSize)，不能丢失为 0 写入历史。
+                finalRec = JobBus.updateOutSize(id, outSize) ?: finished?.copy(outSize = outSize)
             }
 
             return JobOutcome(finalState, error, outSize, elapsed(startedAt), inSize, finalRec)
@@ -601,7 +675,7 @@ class TranscodeService : Service() {
                 if (decision.deleteOutput) deleteOutputDocument(outputUri)
                 AppLog.i(
                     TAG,
-                    "job interrupted by service destroy: ${finalRec.spec.inputName} -> ${decision.state}"
+                    "job interrupted by service destroy: ${AppLog.redactName(finalRec.spec.inputName)} -> ${decision.state}"
                 )
             } finally {
                 finalized.countDown()

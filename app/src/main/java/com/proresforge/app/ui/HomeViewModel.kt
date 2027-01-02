@@ -5,7 +5,6 @@
 package com.proresforge.app.ui
 
 import android.app.Application
-import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -20,6 +19,7 @@ import com.proresforge.app.data.FormatCatalog
 import com.proresforge.app.data.FpsMode
 import com.proresforge.app.data.HistoryItem
 import com.proresforge.app.data.JobSpec
+import com.proresforge.app.data.JobState
 import com.proresforge.app.data.LutManager
 import com.proresforge.app.data.MediaFacts
 import com.proresforge.app.data.MediaProbe
@@ -32,12 +32,15 @@ import com.proresforge.app.data.StagedLut
 import com.proresforge.app.engine.AppLog
 import com.proresforge.app.engine.JobBus
 import com.proresforge.app.engine.TranscodeService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -98,12 +101,19 @@ class HomeViewModel internal constructor(
         /** MotionCam `.mcraw` 镜头暗角/偏色校正开关(默认开启)。 */
         val mcrawLensShading: Boolean = true,
         val outputDirName: String? = null,
-        val busy: Boolean = false,
+        /** 按操作类型拆分的忙碌状态，避免探测/LUT 加载/入队并发完成时互清 busy。 */
+        val isProbing: Boolean = false,
+        val isStagingLut: Boolean = false,
+        val isEnqueueing: Boolean = false,
         val message: String? = null,
         val messageSeq: Long = 0L,
         /** U-11:本条 [message] 是否来自「入队成功」(Snackbar 带「查看任务」动作)。 */
         val queuedHint: Boolean = false,
     ) {
+        /** 任一异步关键操作进行中时为 true（兼容既有 UI 绑定）。 */
+        val busy: Boolean
+            get() = isProbing || isStagingLut || isEnqueueing
+
         /** 当前在预览监视器与媒体信息条中展示的文件。 */
         val inspectedFile: PickedFile?
             get() = files.firstOrNull { it.uri == inspectedUri } ?: files.firstOrNull()
@@ -139,7 +149,6 @@ class HomeViewModel internal constructor(
             dngMap = settings.dngMap,
             mcrawLensShading = settings.mcrawLensShading,
             outputDirName = outputDir.treeUri.value?.let(::treeDisplayName),
-            busy = false,
             message = null,
         ),
     )
@@ -147,6 +156,15 @@ class HomeViewModel internal constructor(
     val state: StateFlow<HomeUiState> = _state.asStateFlow()
 
     private val messageCounter = AtomicLong(0L)
+    private val lutGeneration = AtomicLong(0L)
+    private var lutJob: kotlinx.coroutines.Job? = null
+    private fun isCurrentLut(gen: Long): Boolean = lutGeneration.get() == gen
+
+    private fun activeJobLutPaths(): Set<String> =
+        JobBus.jobs.value.values
+            .filter { it.state == JobState.QUEUED || it.state == JobState.RUNNING }
+            .mapNotNull { it.spec.lutPath }
+            .toSet()
 
     private fun postMessage(text: String, queued: Boolean = false) {
         _state.update {
@@ -168,14 +186,25 @@ class HomeViewModel internal constructor(
                 }
             }
         }
-        settings.lastLutUri?.let { lastUri ->
-            viewModelScope.launch(Dispatchers.IO) {
-                val staged = runCatching { lutManager.stage(Uri.parse(lastUri)) }.getOrNull()
+        val savedPath = settings.lastLutPath
+        val savedUri = settings.lastLutUri
+        if (!savedPath.isNullOrBlank() || !savedUri.isNullOrBlank()) {
+            val gen = lutGeneration.incrementAndGet()
+            lutJob = viewModelScope.launch(Dispatchers.IO) {
+                val staged = runCatching {
+                    lutManager.restoreStaged(savedPath)
+                        ?: savedUri?.let { lutManager.stage(Uri.parse(it), activeJobLutPaths()) }
+                }.getOrNull()
+                if (!isCurrentLut(gen)) return@launch
                 if (staged != null) {
-                    _state.update { it.copy(lut = staged) }
-                } else {
-                    settings.lastLutUri = null
-                    settings.lastLutName = null
+                    _state.update { if (isCurrentLut(gen)) it.copy(lut = staged) else it }
+                } else if (isCurrentLut(gen)) {
+                    // 仅当持久化记录仍是本次尝试恢复的目标时才清空，绝不误擦用户刚选的新 LUT
+                    if (settings.lastLutPath == savedPath && settings.lastLutUri == savedUri) {
+                        settings.lastLutPath = null
+                        settings.lastLutUri = null
+                        settings.lastLutName = null
+                    }
                 }
             }
         }
@@ -201,7 +230,7 @@ class HomeViewModel internal constructor(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 _state.update {
-                    if (isCurrentProbe(generation)) it.copy(busy = true) else it
+                    if (isCurrentProbe(generation)) it.copy(isProbing = true) else it
                 }
                 val picked = uniqueUris.map { uri ->
                     val (name, size) = queryNameSize(uri)
@@ -232,15 +261,16 @@ class HomeViewModel internal constructor(
                         try {
                             mediaProbe.probe(file.uri)
                         } catch (t: Throwable) {
-                            AppLog.e(TAG, "探测异常: ${file.name}", t)
+                            if (t is CancellationException) throw t
+                            AppLog.e(TAG, "探测异常: ${AppLog.redactName(file.name)}", t)
                             null
                         }
                     } else {
-                        AppLog.i(TAG, "跳过探测(不支持的封装): ${file.name}")
+                        AppLog.i(TAG, "跳过探测(不支持的封装): ${AppLog.redactName(file.name)}")
                         null
                     }
                     if (facts == null) {
-                        AppLog.w(TAG, "探测失败: ${file.name}")
+                        AppLog.w(TAG, "探测失败: ${AppLog.redactName(file.name)}")
                     }
                     if (!isCurrentProbe(generation)) return@launch
                     _state.update { st ->
@@ -257,7 +287,7 @@ class HomeViewModel internal constructor(
             } finally {
                 if (isCurrentProbe(generation)) {
                     _state.update {
-                        if (isCurrentProbe(generation)) it.copy(busy = false) else it
+                        if (isCurrentProbe(generation)) it.copy(isProbing = false) else it
                     }
                 }
             }
@@ -359,6 +389,7 @@ class HomeViewModel internal constructor(
         }
         val needsLutRepick = !item.lutName.isNullOrEmpty() && current.lut?.title != item.lutName
         val nextLut = if (item.lutName.isNullOrEmpty()) null else current.lut
+        val clearLutNow = nextLut == null && item.lutName.isNullOrEmpty()
         val next = current.copy(
             format = item.format,
             tier = item.tier,
@@ -370,12 +401,19 @@ class HomeViewModel internal constructor(
             dngColor = item.dngColor,
             dngMap = item.dngMap,
             lut = nextLut,
+            isStagingLut = if (clearLutNow) false else current.isStagingLut,
             lutIntensity = item.lutIntensity.coerceIn(0f, 1f),
         )
         _state.value = next
-        if (nextLut == null && item.lutName.isNullOrEmpty()) {
+        if (clearLutNow) {
+            lutGeneration.incrementAndGet()
+            lutJob?.cancel()
+            settings.lastLutPath = null
             settings.lastLutUri = null
             settings.lastLutName = null
+            viewModelScope.launch(Dispatchers.IO) {
+                lutManager.pruneUnused(activeJobLutPaths())
+            }
         }
         persistSettings(next)
         if (needsLutRepick) {
@@ -450,33 +488,40 @@ class HomeViewModel internal constructor(
     // ---------- LUT ----------
 
     fun onLutPicked(uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busy = true) }
+        val gen = lutGeneration.incrementAndGet()
+        lutJob?.cancel()
+        lutJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            } catch (_: SecurityException) {
-                // 个别提供者不允许持久化授权,忽略
-            }
-            val staged = runCatching { lutManager.stage(uri) }.getOrNull()
-            if (staged != null) {
-                AppLog.i(TAG, "LUT 暂存: ${staged.title} size=${staged.size}")
-                _state.update { it.copy(busy = false, lut = staged) }
-                postMessage(context.getString(R.string.msg_lut_loaded, staged.title ?: ""))
-            } else {
-                AppLog.w(TAG, "LUT 解析失败")
-                _state.update { it.copy(busy = false) }
-                postMessage(context.getString(R.string.msg_lut_invalid))
+                _state.update { if (isCurrentLut(gen)) it.copy(isStagingLut = true) else it }
+                // LUT 拷贝到 filesDir/luts 持久目录，无需为每次选择申请 SAF 持久 URI 授权（防触及系统上限）
+                val staged = runCatching { lutManager.stage(uri, activeJobLutPaths()) }.getOrNull()
+                if (!isCurrentLut(gen)) return@launch
+                if (staged != null) {
+                    AppLog.i(TAG, "LUT 暂存: ${AppLog.redactName(staged.title)} size=${staged.size}")
+                    _state.update { if (isCurrentLut(gen)) it.copy(lut = staged) else it }
+                    postMessage(context.getString(R.string.msg_lut_loaded, staged.title ?: ""))
+                } else {
+                    AppLog.w(TAG, "LUT 解析失败")
+                    postMessage(context.getString(R.string.msg_lut_invalid))
+                }
+            } finally {
+                if (isCurrentLut(gen)) {
+                    _state.update { if (isCurrentLut(gen)) it.copy(isStagingLut = false) else it }
+                }
             }
         }
     }
 
     fun clearLut() {
-        _state.update { it.copy(lut = null) }
+        lutGeneration.incrementAndGet()
+        lutJob?.cancel()
+        _state.update { it.copy(lut = null, isStagingLut = false) }
+        settings.lastLutPath = null
         settings.lastLutUri = null
         settings.lastLutName = null
+        viewModelScope.launch(Dispatchers.IO) {
+            lutManager.pruneUnused(activeJobLutPaths())
+        }
     }
 
     fun setLutIntensity(v: Float) {
@@ -504,8 +549,12 @@ class HomeViewModel internal constructor(
 
     fun onOutputDirPicked(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            outputDir.persist(uri)
-            postMessage(context.getString(R.string.msg_output_dir_updated))
+            val ok = outputDir.persist(uri)
+            if (ok) {
+                postMessage(context.getString(R.string.msg_output_dir_updated))
+            } else {
+                postMessage(context.getString(R.string.err_output_dir_persist_failed))
+            }
         }
     }
 
@@ -551,7 +600,7 @@ class HomeViewModel internal constructor(
         arg: Any? = null,
         queued: Boolean = false,
     ) {
-        update { it.copy(busy = false) }
+        update { it.copy(isEnqueueing = false) }
         if (msgRes != null) postMessage(context.getString(msgRes, arg), queued = queued)
     }
 
@@ -580,7 +629,7 @@ class HomeViewModel internal constructor(
         val snapshot = _state.value
         if (snapshot.busy || !snapshot.canStart) return
         if (!enqueueGuard.compareAndSet(false, true)) return
-        _state.update { it.copy(busy = true) }
+        _state.update { it.copy(isEnqueueing = true) }
         viewModelScope.launch(Dispatchers.IO) {
             val createdDocs = ArrayList<OutputDir.OutputDoc>(snapshot.files.size)
             try {
@@ -600,7 +649,9 @@ class HomeViewModel internal constructor(
                 for (i in snapshot.files.indices) {
                     val doc = docs[i]
                     if (doc == null) {
-                        outputDir.deleteCreated(docs.filterNotNull())
+                        withContext(NonCancellable) {
+                            outputDir.deleteCreated(docs.filterNotNull())
+                        }
                         _state.exitStart(R.string.msg_out_create_failed, names[i])
                         return@launch
                     }
@@ -630,21 +681,48 @@ class HomeViewModel internal constructor(
                 val ids = JobBus.enqueue(specs)
                 try {
                     TranscodeService.enqueueStart(context)
+                } catch (ce: CancellationException) {
+                    JobBus.removeQueued(ids)
+                    withContext(NonCancellable) {
+                        outputDir.deleteCreated(createdDocs)
+                    }
+                    createdDocs.clear()
+                    throw ce
                 } catch (t: Throwable) {
                     AppLog.e(TAG, "启动 TranscodeService 失败,回滚 ${ids.size} 个入队任务", t)
                     JobBus.removeQueued(ids)
-                    outputDir.deleteCreated(createdDocs)
+                    withContext(NonCancellable) {
+                        outputDir.deleteCreated(createdDocs)
+                    }
+                    createdDocs.clear()
                     _state.exitStart(R.string.err_enqueue_failed)
                     return@launch
                 }
-                AppLog.i(TAG, "入队 ${specs.size} 个任务: ${specs.joinToString { it.outputName }}")
+                AppLog.i(
+                    TAG,
+                    "入队 ${specs.size} 个任务: ${specs.joinToString { AppLog.redactName(it.outputName) }}",
+                )
                 createdDocs.clear()
                 _state.exitStart(R.string.msg_queued, specs.size, queued = true)
+            } catch (ce: CancellationException) {
+                if (createdDocs.isNotEmpty()) {
+                    withContext(NonCancellable) {
+                        outputDir.deleteCreated(createdDocs)
+                    }
+                    createdDocs.clear()
+                }
+                throw ce
             } catch (t: Throwable) {
                 AppLog.e(TAG, "入队失败", t)
-                outputDir.deleteCreated(createdDocs)
+                if (createdDocs.isNotEmpty()) {
+                    withContext(NonCancellable) {
+                        outputDir.deleteCreated(createdDocs)
+                    }
+                    createdDocs.clear()
+                }
                 _state.exitStart(R.string.err_enqueue_failed)
             } finally {
+                _state.update { it.copy(isEnqueueing = false) }
                 enqueueGuard.set(false)
             }
         }
