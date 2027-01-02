@@ -154,6 +154,28 @@ class OutputDir(context: Context) {
     }
 
     /**
+     * 在已授权输出目录中成对创建共用同一去重基名的文件（如 `Look.cube` + `Look.recipe.json`）。
+     * 若任一扩展名冲突，所有文件同步追加 ` (2)` / ` (3)` 以保持边车配对关系；
+     * 任一文件创建失败或被取消时自动回删已创建的文档并返回 null。
+     */
+    suspend fun outputPairedDocsFor(
+        baseStem: String,
+        extensions: List<String>,
+    ): List<OutputDoc>? = withContext(Dispatchers.IO) {
+        val tree = _treeUri.value ?: return@withContext null
+        createPairedInTree(tree, baseStem, extensions)
+    }
+
+    /** 在指定 SAF 目录树 [tree] 中成对创建边车文件（不修改默认转码输出目录）。 */
+    suspend fun outputPairedDocsIn(
+        tree: Uri,
+        baseStem: String,
+        extensions: List<String>,
+    ): List<OutputDoc>? = withContext(Dispatchers.IO) {
+        createPairedInTree(tree, baseStem, extensions)
+    }
+
+    /**
      * 批量创建(K-11):目录枚举(existingNames)只做一次,其余行为与逐个调
      * [outputUriFor] 完全一致。批内去重靠 pendingNames 在每次创建成功后累加。
      *
@@ -336,13 +358,69 @@ class OutputDir(context: Context) {
         return base + " (" + (System.currentTimeMillis() % 100000L) + ")" + ext
     }
 
+    private suspend fun createPairedInTree(
+        tree: Uri,
+        baseStem: String,
+        extensions: List<String>,
+    ): List<OutputDoc>? {
+        if (extensions.isEmpty()) return emptyList()
+        val cleanStem = sanitizeBaseStem(baseStem)
+        val existing = existingNames(tree)
+        val taken = synchronized(pendingNames) {
+            if (pendingNames.isEmpty()) existing else existing + pendingNames
+        }
+        val finalStem = resolvePairedStem(cleanStem, extensions, taken)
+        val rootDoc = try {
+            DocumentsContract.buildDocumentUriUsingTree(
+                tree,
+                DocumentsContract.getTreeDocumentId(tree),
+            )
+        } catch (e: Exception) {
+            AppLog.w(TAG, "createPairedInTree: 构建树根 URI 失败 err=${e.message}")
+            return null
+        }
+        val createdDocs = ArrayList<OutputDoc>(extensions.size)
+        try {
+            for (ext in extensions) {
+                currentCoroutineContext().ensureActive()
+                val fileName = "$finalStem.$ext"
+                val uri = try {
+                    DocumentsContract.createDocument(resolver, rootDoc, mimeFor(fileName), fileName)
+                } catch (e: Exception) {
+                    AppLog.w(
+                        TAG,
+                        "createPairedInTree 失败: name=${AppLog.redactName(fileName)} err=${e.message}",
+                    )
+                    null
+                }
+                if (uri == null) {
+                    if (createdDocs.isNotEmpty()) {
+                        withContext(NonCancellable) { deleteCreated(createdDocs) }
+                    }
+                    return null
+                }
+                val actual = displayName(uri) ?: fileName
+                synchronized(pendingNames) { pendingNames += actual }
+                createdDocs += OutputDoc(uri = uri, name = actual)
+            }
+        } catch (ce: CancellationException) {
+            if (createdDocs.isNotEmpty()) {
+                withContext(NonCancellable) { deleteCreated(createdDocs) }
+            }
+            throw ce
+        }
+        return createdDocs
+    }
+
     private fun mimeFor(name: String): String =
         when (name.substringAfterLast('.', "").lowercase()) {
             "mp4" -> "video/mp4"
             "mov" -> "video/quicktime"
             "webm" -> "video/webm"
             "mkv" -> "video/x-matroska"
-            else -> "video/*"
+            "json" -> "application/json"
+            "cube" -> "application/octet-stream"
+            else -> "application/octet-stream"
         }
 
     companion object {
@@ -364,5 +442,37 @@ class OutputDir(context: Context) {
          * (120 个 CJK 字符 = 360 字节,建文件会 ENAMETOOLONG)。
          */
         private const val MAX_BASE_CHARS = 60
+
+        /** 清洗边车/导出文件基名（移除 FAT/SAF 非法字符、尾部点与代理对安全截断）。 */
+        internal fun sanitizeBaseStem(raw: String, fallback: String = "ProResForge_Look"): String {
+            val s = raw.trim().trimEnd('.')
+                .replace(ILLEGAL, "_")
+                .replace(Regex("\\s+"), "_")
+                .trim('_')
+            if (s.isEmpty()) return fallback
+            val end = if (s.length <= MAX_BASE_CHARS) s.length else {
+                var e = MAX_BASE_CHARS
+                if (e > 0 && Character.isHighSurrogate(s[e - 1])) e--
+                e
+            }
+            return if (end <= 0) fallback else s.substring(0, end).trimEnd('.', ' ').ifEmpty { fallback }
+        }
+
+        /**
+         * 为成对文件解析共用去重基名：只要任意 `stem.<ext>` 已被占用，
+         * 所有扩展名统一升到下一个 `stem (i)`，确保 `.cube` 与 `.recipe.json` 名称严格对应。
+         */
+        internal fun resolvePairedStem(
+            cleanStem: String,
+            extensions: List<String>,
+            taken: Set<String>,
+        ): String {
+            if (extensions.none { "$cleanStem.$it" in taken }) return cleanStem
+            for (i in 2..99) {
+                val candidate = "$cleanStem ($i)"
+                if (extensions.none { "$candidate.$it" in taken }) return candidate
+            }
+            return "$cleanStem (${System.currentTimeMillis() % 100000L})"
+        }
     }
 }

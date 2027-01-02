@@ -106,6 +106,9 @@ import com.proresforge.app.data.DngColorMode
 import com.proresforge.app.data.DngMap
 import com.proresforge.app.data.DngQuality
 import com.proresforge.app.data.GradePreset
+import com.proresforge.app.data.LutMatchStatus
+import com.proresforge.app.data.RecipePasteMask
+import com.proresforge.app.data.RecipeSidecar
 import com.proresforge.app.data.SpeedMode
 import com.proresforge.app.data.ToneCurve
 import com.proresforge.app.data.ToneCurves
@@ -202,12 +205,14 @@ fun StudioScreen(
     }
 
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showPasteRecipeDialog by remember { mutableStateOf(false) }
 
-    // Pending export .cube config captured right before launching SAF CreateDocument
+    // Pending export .cube / sidecar config captured right before launching SAF picker
     var pendingCubeTitle by rememberSaveable { mutableStateOf("ProResForge_Look") }
     var pendingCubeGrid by rememberSaveable { mutableIntStateOf(33) }
     var pendingCubeSpaceOrd by rememberSaveable { mutableIntStateOf(CubeExportSpace.APPLE_LOG.ordinal) }
     var pendingCubeMergeBase by rememberSaveable { mutableStateOf(true) }
+    var pendingIncludeSidecar by rememberSaveable { mutableStateOf(true) }
 
     val createCubeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -223,6 +228,45 @@ fun StudioScreen(
                 baseLutPath = homeState.lut?.path,
                 lutIntensity = homeState.lutIntensity,
             )
+        }
+    }
+
+    val pickSidecarDirLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            val space = CubeExportSpace.entries.getOrElse(pendingCubeSpaceOrd) { CubeExportSpace.APPLE_LOG }
+            studioVm.exportRecipeSidecarPair(
+                outputDir = homeVm.sharedOutputDir,
+                targetTreeUri = treeUri,
+                title = pendingCubeTitle,
+                gridSize = pendingCubeGrid,
+                space = space,
+                mergeBaseLut = pendingCubeMergeBase && homeState.lut != null,
+                lut = homeState.lut,
+                lutIntensity = homeState.lutIntensity,
+            )
+        }
+    }
+
+    val exportRecipeJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { outUri ->
+        if (outUri != null) {
+            studioVm.exportRecipeJsonOnly(
+                outUri = outUri,
+                title = pendingCubeTitle,
+                lut = homeState.lut,
+                lutIntensity = homeState.lutIntensity,
+            )
+        }
+    }
+
+    val importRecipeJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            studioVm.importRecipeJson(uri, homeState.lut?.path)
         }
     }
 
@@ -326,6 +370,7 @@ fun StudioScreen(
                             homeState = homeState,
                             presets = presets,
                             isExportingCube = state.isExportingCube,
+                            isExportingSidecar = state.isExportingSidecar,
                             onPickLut = launchLutPicker,
                             onClearLut = homeVm::clearLut,
                             onLutIntensityChange = homeVm::setLutIntensity,
@@ -339,6 +384,14 @@ fun StudioScreen(
                                     CubeExportSpace.SRGB_GAMMA.ordinal
                                 }
                                 onRequestExportCubeDialog()
+                            },
+                            onRequestImportRecipe = {
+                                importRecipeJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            },
+                            onRequestExportRecipeJson = {
+                                val safeFile = pendingCubeTitle.trim().ifEmpty { "ProResForge_Look" }
+                                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                exportRecipeJsonLauncher.launch("$safeFile.${RecipeSidecar.FILE_EXT}")
                             },
                         )
 
@@ -358,9 +411,71 @@ fun StudioScreen(
                         )
                     }
 
-                    // 批量同步调色到全部素材（多选时显示）
-                    if (homeState.files.size > 1 && state.activeUri != null) {
+                    // 跨片段复制/粘贴属性 & 批量同步调色到全部素材
+                    if (state.activeUri != null) {
                         HorizontalDivider(thickness = 1.dp, color = ext.hairline)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                onClick = studioVm::copyActiveRecipe,
+                                shape = RoundedCornerShape(10.dp),
+                                color = cs.surfaceVariant,
+                                border = BorderStroke(1.dp, ext.hairline),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_doc),
+                                        contentDescription = null,
+                                        tint = cs.primary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = stringResource(R.string.studio_recipe_copy),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = cs.onSurface,
+                                    )
+                                }
+                            }
+                            val canPaste = state.clipboardRecipe != null
+                            Surface(
+                                onClick = { if (canPaste) showPasteRecipeDialog = true },
+                                enabled = canPaste,
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (canPaste) ext.primarySoft else cs.surface,
+                                border = BorderStroke(1.dp, if (canPaste) ext.primaryBorder else ext.hairline),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_reuse),
+                                        contentDescription = null,
+                                        tint = if (canPaste) cs.primary else ext.textMuted,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = stringResource(R.string.studio_recipe_paste),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (canPaste) cs.onSurface else ext.textMuted,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (homeState.files.size > 1 && state.activeUri != null) {
                         Surface(
                             onClick = { homeVm.syncLookAndFramingToAll(state.activeUri!!) },
                             shape = RoundedCornerShape(10.dp),
@@ -424,17 +539,68 @@ fun StudioScreen(
             initialSpace = CubeExportSpace.entries.getOrElse(pendingCubeSpaceOrd) { CubeExportSpace.APPLE_LOG },
             activeLutName = homeState.lut?.title,
             initialMergeBase = pendingCubeMergeBase,
-            onConfirm = { title, grid, space, mergeBase ->
+            initialIncludeSidecar = pendingIncludeSidecar,
+            outputDirName = homeState.outputDirName,
+            onConfirm = { title, grid, space, mergeBase, includeSidecar ->
                 onDismissExportCubeDialog()
                 val safeTitle = title.trim().ifEmpty { "ProResForge_Look" }
                 pendingCubeTitle = safeTitle
                 pendingCubeGrid = grid
                 pendingCubeSpaceOrd = space.ordinal
                 pendingCubeMergeBase = mergeBase
-                val safeFile = safeTitle.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                createCubeLauncher.launch("$safeFile.cube")
+                pendingIncludeSidecar = includeSidecar
+                if (includeSidecar) {
+                    if (homeState.outputDirName != null) {
+                        studioVm.exportRecipeSidecarPair(
+                            outputDir = homeVm.sharedOutputDir,
+                            targetTreeUri = null,
+                            title = safeTitle,
+                            gridSize = grid,
+                            space = space,
+                            mergeBaseLut = mergeBase && homeState.lut != null,
+                            lut = homeState.lut,
+                            lutIntensity = homeState.lutIntensity,
+                        )
+                    } else {
+                        pickSidecarDirLauncher.launch(homeVm.initialTreeUri())
+                    }
+                } else {
+                    val safeFile = safeTitle.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    createCubeLauncher.launch("$safeFile.cube")
+                }
             },
             onDismiss = onDismissExportCubeDialog,
+        )
+    }
+
+    if (showPasteRecipeDialog && state.clipboardRecipe != null) {
+        PasteRecipeDialog(
+            sourceName = state.clipboardSourceName,
+            onConfirm = { mask ->
+                showPasteRecipeDialog = false
+                studioVm.pasteClipboardRecipe(mask)
+            },
+            onDismiss = { showPasteRecipeDialog = false },
+        )
+    }
+
+    val importedSidecar = state.pendingImportedSidecar
+    if (importedSidecar != null) {
+        ImportRecipeSidecarDialog(
+            sidecar = importedSidecar,
+            lutMatch = state.pendingImportedLutMatch,
+            batchCount = homeState.files.size,
+            onApplyCurrent = { mask ->
+                studioVm.applyImportedSidecarToCurrent(mask)
+            },
+            onApplyAll = { mask ->
+                homeVm.applyRecipeToAll(importedSidecar.recipe, mask)
+                studioVm.dismissImportedSidecar()
+            },
+            onSavePreset = {
+                studioVm.saveImportedSidecarAsPreset(importedSidecar.name)
+            },
+            onDismiss = studioVm::dismissImportedSidecar,
         )
     }
 }
@@ -2469,6 +2635,7 @@ private fun LutAndPresetsPanel(
     homeState: HomeViewModel.HomeUiState,
     presets: List<GradePreset>,
     isExportingCube: Boolean,
+    isExportingSidecar: Boolean,
     onPickLut: () -> Unit,
     onClearLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
@@ -2476,6 +2643,8 @@ private fun LutAndPresetsPanel(
     onDeletePreset: (GradePreset) -> Unit,
     onRequestSavePreset: () -> Unit,
     onRequestExportCube: () -> Unit,
+    onRequestImportRecipe: () -> Unit,
+    onRequestExportRecipeJson: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val ext = DarkroomTheme.colors
@@ -2577,6 +2746,48 @@ private fun LutAndPresetsPanel(
             ) {
                 Icon(painterResource(R.drawable.ic_add), null, tint = cs.primary, modifier = Modifier.size(14.dp))
                 Text(stringResource(R.string.studio_preset_save), style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+
+    // Recipe Sidecar (.recipe.json) import & standalone export
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            onClick = onRequestImportRecipe,
+            shape = RoundedCornerShape(10.dp),
+            color = cs.surfaceVariant,
+            border = BorderStroke(1.dp, ext.hairline),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(painterResource(R.drawable.ic_doc), null, tint = cs.primary, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(stringResource(R.string.studio_recipe_import_btn), style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        Surface(
+            onClick = onRequestExportRecipeJson,
+            enabled = !isExportingSidecar,
+            shape = RoundedCornerShape(10.dp),
+            color = cs.surfaceVariant,
+            border = BorderStroke(1.dp, ext.hairline),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(painterResource(R.drawable.ic_share), null, tint = cs.primary, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(stringResource(R.string.studio_recipe_export_json_btn), style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -2987,14 +3198,18 @@ private fun ExportCubeLutDialog(
     initialSpace: CubeExportSpace,
     activeLutName: String?,
     initialMergeBase: Boolean,
-    onConfirm: (title: String, gridSize: Int, space: CubeExportSpace, mergeBase: Boolean) -> Unit,
+    initialIncludeSidecar: Boolean,
+    outputDirName: String?,
+    onConfirm: (title: String, gridSize: Int, space: CubeExportSpace, mergeBase: Boolean, includeSidecar: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
     var title by remember(initialTitle) { mutableStateOf(initialTitle) }
     var gridSize by remember(initialGrid) { mutableIntStateOf(initialGrid) }
     var space by remember(initialSpace) { mutableStateOf(initialSpace) }
     var mergeBase by remember(initialMergeBase) { mutableStateOf(initialMergeBase) }
+    var includeSidecar by remember(initialIncludeSidecar) { mutableStateOf(initialIncludeSidecar) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3045,11 +3260,203 @@ private fun ExportCubeLutDialog(
                         onCheckedChange = { mergeBase = it },
                     )
                 }
+                StudioSwitchRow(
+                    title = stringResource(R.string.studio_sidecar_include_toggle),
+                    subtitle = if (includeSidecar) {
+                        if (!outputDirName.isNullOrBlank()) {
+                            stringResource(R.string.studio_sidecar_dir_hint, outputDirName)
+                        } else {
+                            stringResource(R.string.studio_sidecar_pick_dir_hint)
+                        }
+                    } else {
+                        null
+                    },
+                    checked = includeSidecar,
+                    onCheckedChange = { includeSidecar = it },
+                )
             }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(title, gridSize, space, mergeBase) }) {
-                Text(stringResource(R.string.studio_cube_export_btn), color = cs.primary)
+            TextButton(onClick = { onConfirm(title, gridSize, space, mergeBase, includeSidecar) }) {
+                val btnRes = when {
+                    includeSidecar && !outputDirName.isNullOrBlank() -> R.string.studio_sidecar_export_pair_btn
+                    includeSidecar -> R.string.studio_sidecar_pick_dir_btn
+                    else -> R.string.studio_cube_export_btn
+                }
+                Text(stringResource(btnRes), color = cs.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_cancel), color = ext.textMuted)
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RecipeMaskSelector(
+    mask: RecipePasteMask,
+    onChange: (RecipePasteMask) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val items: List<Triple<String, Boolean, () -> RecipePasteMask>> = listOf(
+            Triple(stringResource(R.string.studio_mask_grade), mask.grade, { mask.copy(grade = !mask.grade) }),
+            Triple(stringResource(R.string.studio_mask_framing), mask.framing, { mask.copy(framing = !mask.framing) }),
+            Triple(stringResource(R.string.studio_mask_audio), mask.audio, { mask.copy(audio = !mask.audio) }),
+            Triple(stringResource(R.string.studio_mask_speed), mask.speed, { mask.copy(speed = !mask.speed) }),
+            Triple(stringResource(R.string.studio_mask_trim), mask.trim, { mask.copy(trim = !mask.trim) }),
+        )
+        items.forEach { (label, checked, toggle) ->
+            Surface(
+                onClick = { onChange(toggle()) },
+                shape = RoundedCornerShape(8.dp),
+                color = if (checked) ext.primarySoft else cs.surfaceVariant,
+                border = BorderStroke(1.dp, if (checked) ext.primaryBorder else ext.hairline),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (checked) cs.primary else cs.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PasteRecipeDialog(
+    sourceName: String,
+    onConfirm: (RecipePasteMask) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    var mask by remember { mutableStateOf(RecipePasteMask()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = cs.surface,
+        title = { Text(stringResource(R.string.studio_recipe_paste_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.studio_recipe_paste_source, sourceName),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                )
+                RecipeMaskSelector(mask = mask, onChange = { mask = it })
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(mask) },
+                enabled = !mask.isEmpty,
+            ) {
+                Text(stringResource(R.string.studio_recipe_paste_apply), color = cs.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun ImportRecipeSidecarDialog(
+    sidecar: RecipeSidecar,
+    lutMatch: LutMatchStatus,
+    batchCount: Int,
+    onApplyCurrent: (RecipePasteMask) -> Unit,
+    onApplyAll: (RecipePasteMask) -> Unit,
+    onSavePreset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val ext = DarkroomTheme.colors
+    var mask by remember { mutableStateOf(RecipePasteMask()) }
+    val displayName = sidecar.name.ifBlank { stringResource(R.string.studio_recipe_unnamed) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = cs.surface,
+        title = { Text(stringResource(R.string.studio_recipe_import_dialog_title, displayName)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val src = sidecar.sourceClip
+                val metaParts = buildList {
+                    add("v${sidecar.schemaVersion}")
+                    sidecar.cubeMeta?.let { add("${it.gridSize}³ ${it.space}") }
+                    if (src != null && src.displayName.isNotBlank()) add(src.displayName)
+                }
+                Text(
+                    text = metaParts.joinToString(" · "),
+                    style = MonoSpecStyle,
+                    color = cs.onSurfaceVariant,
+                )
+                if (lutMatch == LutMatchStatus.MATCHED) {
+                    StatusBadge(stringResource(R.string.studio_recipe_lut_matched), BadgeTone.DONE)
+                } else if (lutMatch == LutMatchStatus.MISSING_OR_DIFFERENT) {
+                    val lutLabel = sidecar.lut?.title ?: "LUT"
+                    Text(
+                        text = stringResource(R.string.studio_recipe_lut_mismatch, lutLabel),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.tertiary,
+                    )
+                }
+                StudioSectionLabel(stringResource(R.string.studio_recipe_select_attrs))
+                RecipeMaskSelector(mask = mask, onChange = { mask = it })
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = onSavePreset,
+                        shape = RoundedCornerShape(8.dp),
+                        color = cs.surfaceVariant,
+                        border = BorderStroke(1.dp, ext.hairline),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.studio_recipe_save_as_preset),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = cs.onSurface,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                    if (batchCount > 1) {
+                        Surface(
+                            onClick = { if (!mask.isEmpty) onApplyAll(mask) },
+                            enabled = !mask.isEmpty,
+                            shape = RoundedCornerShape(8.dp),
+                            color = ext.primarySoft,
+                            border = BorderStroke(1.dp, ext.primaryBorder),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.studio_recipe_apply_all_btn, batchCount),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = cs.primary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onApplyCurrent(mask) },
+                enabled = !mask.isEmpty,
+            ) {
+                Text(stringResource(R.string.studio_recipe_apply_current_btn), color = cs.primary)
             }
         },
         dismissButton = {

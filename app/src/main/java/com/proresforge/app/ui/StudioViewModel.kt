@@ -21,8 +21,16 @@ import com.proresforge.app.data.EditHistoryStack
 import com.proresforge.app.data.EditRecipe
 import com.proresforge.app.data.GradePreset
 import com.proresforge.app.data.GradePresetStore
+import com.proresforge.app.data.LutMatchStatus
 import com.proresforge.app.data.MediaFacts
 import com.proresforge.app.data.MediaProbe
+import com.proresforge.app.data.OutputDir
+import com.proresforge.app.data.RecipeLutRef
+import com.proresforge.app.data.RecipePasteMask
+import com.proresforge.app.data.RecipeSidecar
+import com.proresforge.app.data.RecipeSidecarCodec
+import com.proresforge.app.data.RecipeSidecarExporter
+import com.proresforge.app.data.RecipeSourceClip
 import com.proresforge.app.data.SpeedMode
 import com.proresforge.app.data.StagedLut
 import com.proresforge.app.engine.AppLog
@@ -84,6 +92,11 @@ data class StudioUiState(
     val audioWaveform: FloatArray? = null,
     val isOpening: Boolean = false,
     val isExportingCube: Boolean = false,
+    val isExportingSidecar: Boolean = false,
+    val clipboardRecipe: EditRecipe? = null,
+    val clipboardSourceName: String = "",
+    val pendingImportedSidecar: RecipeSidecar? = null,
+    val pendingImportedLutMatch: LutMatchStatus = LutMatchStatus.NONE,
     val toastMessage: String? = null,
     val toastSeq: Long = 0L,
 ) {
@@ -815,6 +828,182 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    // ------------------------------------------------------------------ Recipe Sidecar 导出/导入 & 跨片段复制粘贴
+
+    fun exportRecipeSidecarPair(
+        outputDir: OutputDir,
+        targetTreeUri: Uri?,
+        title: String,
+        gridSize: Int,
+        space: CubeExportSpace,
+        mergeBaseLut: Boolean,
+        lut: StagedLut?,
+        lutIntensity: Float,
+    ) {
+        val recipe = _state.value.recipe
+        val srcClip = buildCurrentSourceClip()
+        val cleanTitle = title.trim().ifEmpty { "ProResForge_Look" }
+        viewModelScope.launch {
+            _state.update { it.copy(isExportingCube = true, isExportingSidecar = true) }
+            val result = RecipeSidecarExporter.exportPairToDir(
+                resolver = context.contentResolver,
+                outputDir = outputDir,
+                targetTreeUri = targetTreeUri,
+                title = cleanTitle,
+                gridSize = gridSize,
+                space = space,
+                mergeBaseLut = mergeBaseLut,
+                baseLutPath = lut?.path,
+                lutTitle = lut?.title,
+                lutSize = lut?.size,
+                lutIntensity = lutIntensity,
+                recipe = recipe,
+                sourceClip = srcClip,
+                appVersion = appVersionName(),
+            )
+            _state.update { it.copy(isExportingCube = false, isExportingSidecar = false) }
+            result.onSuccess { pair ->
+                postToast(context.getString(R.string.studio_sidecar_export_ok, pair.cubeName, pair.jsonName))
+            }.onFailure { err ->
+                postToast(context.getString(R.string.studio_sidecar_export_fail, err.message ?: "error"))
+            }
+        }
+    }
+
+    fun exportRecipeJsonOnly(
+        outUri: Uri,
+        title: String,
+        lut: StagedLut?,
+        lutIntensity: Float,
+    ) {
+        val recipe = _state.value.recipe
+        val srcClip = buildCurrentSourceClip()
+        val cleanTitle = title.trim().ifEmpty { "ProResForge_Look" }
+        viewModelScope.launch {
+            _state.update { it.copy(isExportingSidecar = true) }
+            val lutRef = if (lut != null) {
+                RecipeLutRef(
+                    title = lut.title,
+                    size = lut.size,
+                    intensity = lutIntensity.coerceIn(0f, 1f),
+                    sha256 = withContext(Dispatchers.IO) { RecipeSidecarExporter.sha256OfFile(lut.path) },
+                )
+            } else {
+                null
+            }
+            val sidecar = RecipeSidecar(
+                schemaVersion = RecipeSidecar.CURRENT_SCHEMA_VERSION,
+                appVersion = appVersionName(),
+                createdAt = System.currentTimeMillis(),
+                name = cleanTitle,
+                lut = lutRef,
+                sourceClip = srcClip,
+                recipe = recipe,
+            )
+            val result = RecipeSidecarExporter.exportJsonToUri(context.contentResolver, outUri, sidecar)
+            _state.update { it.copy(isExportingSidecar = false) }
+            result.onSuccess {
+                postToast(context.getString(R.string.studio_recipe_json_export_ok, cleanTitle))
+            }.onFailure { err ->
+                postToast(context.getString(R.string.studio_recipe_json_export_fail, err.message ?: "error"))
+            }
+        }
+    }
+
+    fun importRecipeJson(uri: Uri, activeLutPath: String?) {
+        viewModelScope.launch {
+            val res = RecipeSidecarExporter.readSidecarFromUri(context.contentResolver, uri)
+            res.onSuccess { sidecar ->
+                val activeSha = withContext(Dispatchers.IO) { RecipeSidecarExporter.sha256OfFile(activeLutPath) }
+                val match = RecipeSidecarCodec.checkLutMatch(sidecar.lut, activeSha)
+                _state.update {
+                    it.copy(
+                        pendingImportedSidecar = sidecar,
+                        pendingImportedLutMatch = match,
+                    )
+                }
+            }.onFailure { err ->
+                postToast(context.getString(R.string.studio_recipe_import_fail, err.message ?: "error"))
+            }
+        }
+    }
+
+    fun dismissImportedSidecar() {
+        _state.update {
+            it.copy(
+                pendingImportedSidecar = null,
+                pendingImportedLutMatch = LutMatchStatus.NONE,
+            )
+        }
+    }
+
+    fun applyImportedSidecarToCurrent(mask: RecipePasteMask) {
+        val sidecar = _state.value.pendingImportedSidecar ?: return
+        if (mask.isEmpty) {
+            dismissImportedSidecar()
+            return
+        }
+        commitRecipe { current -> mask.apply(current, sidecar.recipe) }
+        val display = sidecar.name.ifBlank { context.getString(R.string.studio_recipe_unnamed) }
+        dismissImportedSidecar()
+        postToast(context.getString(R.string.studio_recipe_applied_current, display))
+    }
+
+    fun saveImportedSidecarAsPreset(name: String) {
+        val sidecar = _state.value.pendingImportedSidecar ?: return
+        val cleanName = name.trim().ifEmpty { sidecar.name }.ifEmpty { "Imported Preset" }
+        viewModelScope.launch {
+            val saved = presetStore.saveUserPreset(
+                name = cleanName,
+                grade = sidecar.recipe.grade,
+                lutName = sidecar.lut?.title,
+                lutPath = null,
+                lutIntensity = sidecar.lut?.intensity ?: 1f,
+            )
+            dismissImportedSidecar()
+            postToast(context.getString(R.string.studio_preset_saved, saved.name))
+        }
+    }
+
+    fun copyActiveRecipe() {
+        val st = _state.value
+        if (st.activeUri == null) return
+        _state.update {
+            it.copy(
+                clipboardRecipe = st.recipe,
+                clipboardSourceName = st.activeName,
+            )
+        }
+        postToast(context.getString(R.string.studio_recipe_copied, st.activeName))
+    }
+
+    fun pasteClipboardRecipe(mask: RecipePasteMask) {
+        val copied = _state.value.clipboardRecipe ?: return
+        if (mask.isEmpty) return
+        commitRecipe { current -> mask.apply(current, copied) }
+        postToast(context.getString(R.string.studio_recipe_pasted))
+    }
+
+    private fun buildCurrentSourceClip(): RecipeSourceClip? {
+        val st = _state.value
+        val facts = st.facts ?: return null
+        return RecipeSourceClip(
+            displayName = st.activeName,
+            codec = facts.codec,
+            width = facts.width,
+            height = facts.height,
+            fps = st.fps,
+            isRaw = st.isRawSource,
+            dngMap = lastDngMap.name,
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appVersionName(): String =
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty()
 
     fun consumeToast() {
         _state.update { it.copy(toastMessage = null) }

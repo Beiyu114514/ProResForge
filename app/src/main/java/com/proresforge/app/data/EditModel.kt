@@ -516,6 +516,29 @@ data class ClipEdit(
         if (abs(db) < 0.05f && fi == 0 && fo == 0) return null
         return String.format(Locale.US, "%.2f,%d,%d", db, fi, fo)
     }
+
+    /** 边界清洗（用于外部 JSON 配方导入与跨片段合并，防止 NaN / 越界值进入渲染或转码管线）。 */
+    fun sanitized(): ClipEdit {
+        val safeStart = trimStartUs.coerceAtLeast(0L)
+        val safeEnd = if (trimEndUs <= 0L || trimEndUs <= safeStart) -1L else trimEndUs
+        val normCrop = crop.normalized()
+        return copy(
+            trimStartUs = safeStart,
+            trimEndUs = safeEnd,
+            crop = CropRect(
+                x = if (normCrop.x.isFinite()) normCrop.x else 0f,
+                y = if (normCrop.y.isFinite()) normCrop.y else 0f,
+                w = if (normCrop.w.isFinite()) normCrop.w else 1f,
+                h = if (normCrop.h.isFinite()) normCrop.h else 1f,
+            ).normalized(),
+            extraRotateDeg = normalizedRotateDeg,
+            straightenDeg = if (straightenDeg.isFinite()) straightenDeg.coerceIn(-45f, 45f) else 0f,
+            speed = if (speed.isFinite()) speed.coerceIn(0.25f, 4f) else 1f,
+            audioGainDb = if (audioGainDb.isFinite()) audioGainDb.coerceIn(-24f, 12f) else 0f,
+            fadeInMs = fadeInMs.coerceIn(0, 15_000),
+            fadeOutMs = fadeOutMs.coerceIn(0, 15_000),
+        )
+    }
 }
 
 /** 单片段完整编辑 + 调色配方（不可变；可序列化入 HistoryItem 与批量同步）。 */

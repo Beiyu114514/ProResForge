@@ -594,6 +594,23 @@ class HomeViewModel internal constructor(
         postMessage(context.getString(R.string.studio_sync_batch_done, st.files.size))
     }
 
+    /** 按属性掩码 [mask] 将指定配方应用到本批全部素材（含当前检视片段）。 */
+    fun applyRecipeToAll(sourceRecipe: com.proresforge.app.data.EditRecipe, mask: com.proresforge.app.data.RecipePasteMask) {
+        val st = _state.value
+        if (st.files.isEmpty() || mask.isEmpty) return
+        val updated = HashMap<Uri, EditRecipe>(st.editRecipes)
+        for (file in st.files) {
+            val base = updated[file.uri] ?: EditRecipe()
+            val merged = mask.apply(base, sourceRecipe)
+            if (merged.isIdentity) updated.remove(file.uri) else updated[file.uri] = merged
+        }
+        _state.update { it.copy(editRecipes = updated) }
+        postMessage(context.getString(R.string.studio_recipe_applied_all, st.files.size))
+    }
+
+    /** 供 Studio 边车导出共享同一 OutputDir 实例（保持 treeUri 与 pendingNames 去重一致）。 */
+    val sharedOutputDir: OutputDir get() = outputDir
+
     // ---------- 输出目录 ----------
 
     fun onOutputDirPicked(uri: Uri) {
