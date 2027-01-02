@@ -958,7 +958,7 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   **禁止静默降级为 8-bit**,必须返回 `false` 交给上层显式决策。
 - `EglWindowBridge`: 绑定 `EGL_RECORDABLE_ANDROID(0x3142)`,在每次 `eglSwapBuffers` 前调用
   `eglPresentationTimeANDROID(pts_ns)` 注入精确 PTS。
-- JNI 契约(§2)与 27 个 `spec` 键(§3)保持**零变化**;与 Vulkan Compute Dispatch 主循环联调
+- JNI 契约(§2)与 36 个 `spec` 键(§3)以 `scripts/check-contracts.sh` 核对为准;与 Vulkan Compute Dispatch 主循环联调
   归入后续 M3.5。
 
 ### 11.4 零拷贝策略接缝与 `HwMuxBridge`(M3.4)
@@ -977,8 +977,8 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   经纯 C ABI 头文件 `app/src/main/cpp/prf_dng_rs.h` 接入 `native-lib.cpp`、`preview.cpp` 与 `transcode.cpp`。
 - **架构收敛**:`LibRaw` 与 `dngzip.cpp` 已彻底退役;CMakeLists.txt 精简为 4 个 `.cpp`
   (`native-lib.cpp`/`preview.cpp`/`transcode.cpp`/`hw_encoder.cpp`),强制链接 `libprf_dng_engine.a`
-  (`PRF_REQUIRE_RUST_DNG_ENGINE=ON`, `PRF_HAS_RUST_DNG_ENGINE=1`),同时保持 7 个 FFmpeg 运行时 `.so`、
-  6 个 JNI 函数(§2)与 27 个 `spec` 键(§3)完全不变。
+  (`PRF_REQUIRE_RUST_DNG_ENGINE=ON`, `PRF_HAS_RUST_DNG_ENGINE=1`),同时保持 7 个 FFmpeg 运行时 `.so`,
+  当前包含 10 个 JNI 函数与 36 个 `spec` 键(含 Studio 调色/剪辑/tonemap/fx/audio_map)。
 
 ### 12.2 纯 Rust ZIP64 (`dngzip.rs`) + Bayer CFA & LinearRaw 条带融合
 - **纯 Rust ZIP64 读取器**(`dngzip.rs`, `prf_rs_dngzip_*`):借用 POSIX `fd` 通过 `FileExt::read_at`
@@ -1032,8 +1032,8 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - **全链路接入(零契约新增)**:
   - `native-lib.cpp`(`nativeInfo`)与 `preview.cpp`(`nativePreview`)先探 8 字节 `"MOTION "\x03` 魔数,
     分别走 `prf_rs_mcraw_open_fd` 探测与 `prf_rs_decode_mcraw_gbrp16` 半尺寸单帧预览;
-  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(仍为 27 个
-    spec 键、4 个 `.cpp`、6 个 JNI 函数),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
+  - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(现有 36 个
+    spec 键、4 个 `.cpp`、10 个 JNI 函数; `nativeInfo` 新增 `audio_tracks` 描述多音轨信息),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
     以及经 Rust `GBRP16LE` → `AVFilterGraph` 的完整 RAW 滤镜回退(如 `.3dl` LUT,保持 RGB 域套
     LUT、`out_color_matrix=bt2020(nc)` 与无冗余 `fps`),Kotlin 侧 `HomeViewModel` / `SpecBuilder`
     / `HomeScreen` 将 `.mcraw` 纳入探测白名单与 RAW 参数卡,并保留 `ORIG` 原帧率档位。
