@@ -61,6 +61,7 @@ EXPECTED_ELF_MACH=""
 case "${ABI}" in
     arm64-v8a)   EXPECTED_ELF_MACH="AArch64" ;;
     armeabi-v7a) EXPECTED_ELF_MACH="ARM" ;;
+    x86_64)      EXPECTED_ELF_MACH="Advanced Micro Devices X86-64" ;;
 esac
 READELF_BIN=""
 if [[ -n "${NDK_BIN}" && -x "${NDK_BIN}/llvm-readelf" ]]; then

@@ -25,8 +25,10 @@ cat > "$TMP/host_tests.cpp" <<'CPP'
 
 #include "dngframeq.h"
 #include "dngzip.h"
+#include "pf_color_ref.h"
 #include "pf_filtergraph.h"
 #include "pf_tuning.h"
+#include "strspec.h"
 
 struct FakeAvFrame {
     int id = -1;
@@ -270,6 +272,157 @@ static void test_filtergraph() {
     std::printf("[ok] pf_filtergraph (+ studio edit parsers & audio/video graphs)\n");
 }
 
+static void test_strspec_version() {
+    using namespace proresforge;
+    Spec s;
+    // 当前协议版本显式写出 / 缺省 / 空值 均接受
+    assert(s.parse("specver=1\nvcodec=libx264\n"));
+    assert(s.get(SpecKeys::kVideoCodec) == "libx264");
+    assert(s.parse("vcodec=libx264\n"));
+    assert(s.parse("specver=\nvcodec=x\n"));
+    assert(s.parse(nullptr));
+    // 未知版本 / 非法值整份拒绝,且不残留半份解析结果
+    assert(!s.parse("specver=2\nvcodec=libx264\n"));
+    assert(!s.parse("specver=0\n"));
+    assert(!s.parse("specver=abc\n"));
+    assert(!s.parse("specver=1x\n"));
+    assert(s.items().empty());
+    // 生成物一致性:协议版本常量 + kAll 首位 specver
+    assert(SpecKeys::kProtocolVersion == 1);
+    const size_t nkeys = sizeof(SpecKeys::kAll) / sizeof(SpecKeys::kAll[0]);
+    assert(nkeys == 37);
+    assert(std::string(SpecKeys::kAll[0]) == "specver");
+    std::string allspec = "specver=1\n";
+    for (size_t i = 1; i < nkeys; ++i) {
+        allspec += std::string(SpecKeys::kAll[i]) + "=v" + std::to_string(i) + "\n";
+    }
+    assert(s.parse(allspec));
+    assert(s.get(SpecKeys::kSpecVersion) == "1");
+    for (size_t i = 1; i < nkeys; ++i) {
+        assert(s.get(SpecKeys::kAll[i]) == "v" + std::to_string(i));
+    }
+}
+
+static void test_malformed_parser_inputs() {
+    using namespace proresforge;
+    // 确定性 xorshift64* PRNG:随机/畸形输入下解析器只能返回结果或错误,不得崩溃/越界(UBSan/ASan)
+    uint64_t st = 0x9E3779B97F4A7C15ULL;
+    auto next = [&st]() -> uint64_t {
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        return st * 0x2545F4914F6CDD1DULL;
+    };
+    auto rand_str = [&](size_t maxlen) {
+        static const char alphabet[] = "abcXYZ0123456789=,;.:-+_ \t\n\r()[]{}\x01\x7f\xff";
+        const size_t alen = sizeof(alphabet) - 1;
+        const size_t n = (size_t)(next() % (maxlen + 1));
+        std::string out;
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) out.push_back(alphabet[next() % alen]);
+        return out;
+    };
+    auto mutate = [&](std::string s) {
+        const int ops = 1 + (int)(next() % 6);
+        for (int k = 0; k < ops; ++k) {
+            if (s.empty()) {
+                s.push_back((char)(next() & 0xff));
+                continue;
+            }
+            const size_t i = (size_t)(next() % s.size());
+            switch (next() % 6) {
+                case 0: s[i] = (char)(next() & 0xff); break;
+                case 1: s.resize(i); break;
+                case 2: s.insert(s.begin() + (long)i, (char)(next() & 0xff)); break;
+                case 3: s[i] = "=,;:\n"[next() % 5]; break;
+                case 4: s[i] = '\0'; break;
+                default: {
+                    const size_t j = (size_t)(next() % s.size());
+                    s.push_back(s[j]);
+                    break;
+                }
+            }
+        }
+        return s;
+    };
+
+    // 1) spec k=v 解析器
+    const char *spec_seeds[] = {
+        "specver=1\nvcodec=libx264\nw=1920\nh=1080\ngrade=v1,0,0,0,0,0.435,0,0,0,0,0,0\n",
+        "specver=2\nvcodec=h264_mediacodec\naudio=copy\n",
+        "specver=\n\n=,==\n\n",
+    };
+    for (int i = 0; i < 2000; ++i) {
+        std::string in = (i % 3 == 0) ? rand_str(96)
+                        : mutate(spec_seeds[(size_t)(next() % 3)]);
+        Spec sp;
+        const bool ok = sp.parse(in);
+        if (!ok) {
+            assert(sp.items().empty());
+        } else {
+            for (const auto &kv : sp.items()) assert(!kv.first.empty());
+            const std::string v = sp.get(SpecKeys::kVideoCodec);
+            (void)v;
+            (void)sp.get_i(SpecKeys::kWidth, 0LL);
+            (void)sp.get_d(SpecKeys::kLutIntensity, 1.0);
+        }
+    }
+
+    // 2) ColorGrade 解析 + 评估
+    const std::string grade_seeds[] = {
+        "v1,0.75,24.0,-12.0,28.0,0.435,-42.0,30.0,12.0,-10.0,18.0,25.0",
+        "v2,0.25,0,0,12,0.435,0,0,0,0,0,0,-0.15,0.02,0.18,0.05,0.06,0,-0.04,0.1,0.2,0.05,-0.12,0.08;"
+        "L=0:0.04,0.25:0.2,0.75:0.82,1:0.96;R=0:0,0.5:0.56,1:1;B=0:0.03,0.5:0.46,1:0.98",
+    };
+    for (int i = 0; i < 1500; ++i) {
+        const std::string in = (i % 3 == 0) ? rand_str(128)
+                               : mutate(grade_seeds[(size_t)(next() % 2)]);
+        PrimaryGradeRef gr{};
+        if (ref_parse_grade_spec(in, gr)) {
+            const Rgb3f out = ref_eval_full_grade_pixel(
+                {0.3f, 0.6f, 0.9f}, gr, GradeInputSpaceRef::kAppleLog, nullptr, 0.0f);
+            assert(std::isfinite(out.r) && std::isfinite(out.g) && std::isfinite(out.b));
+            assert(out.r >= 0.0f && out.r <= 1.0f && out.g >= 0.0f && out.g <= 1.0f &&
+                   out.b >= 0.0f && out.b <= 1.0f);
+        }
+    }
+
+    // 3) .cube 3D LUT 解析 + 四面体求值
+    const std::string lut_seed =
+        "LUT_3D_SIZE 2\nDOMAIN_MIN 0.2 0.2 0.2\nDOMAIN_MAX 0.6 0.6 0.6\n"
+        "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    for (int i = 0; i < 1500; ++i) {
+        const std::string in = (i % 3 == 0) ? rand_str(160) : mutate(lut_seed);
+        CubeLut3D lut;
+        std::string err;
+        if (parse_cube_lut_text(in, lut, err)) {
+            const Rgb3f out = ref_lut3d_tetrahedral({0.37f, 0.61f, 0.19f}, lut);
+            assert(std::isfinite(out.r) && std::isfinite(out.g) && std::isfinite(out.b));
+        }
+    }
+
+    // 4) Studio 剪辑/调色扩展参数解析器(pf_filtergraph.h)
+    const char *edit_seeds[] = {
+        "1000,2000", "0.1,0.2,0.5,0.6", "90,1,0,12.5", "1.5,conform", "3.0,retime",
+        "-6.0,200,400", "1,2,3,4,5,6,7,8,9,10,-1,many", "hable", "-0.3,0.4,0.5", "0.1,2,15,30",
+    };
+    for (int i = 0; i < 2000; ++i) {
+        const std::string in = (i % 3 == 0) ? rand_str(64)
+                               : mutate(edit_seeds[(size_t)(next() % 10)]);
+        const PfTrim t = pf_parse_trim(in);
+        const PfCrop c = pf_parse_crop(in);
+        const PfXform x = pf_parse_xform(in);
+        const PfSpeed s = pf_parse_speed(in);
+        const PfAudioGain ag = pf_parse_audio_gain(in);
+        const PfFx fx = pf_parse_fx(in);
+        (void)pf_parse_tonemap_hable(in);
+        const std::vector<int> amap = pf_parse_audio_map(in);
+        assert(std::isfinite(t.start_us) && std::isfinite(c.w) && std::isfinite(x.straighten_deg));
+        assert(std::isfinite(s.factor) && std::isfinite(ag.gain_db) && std::isfinite(fx.grain));
+        assert(amap.size() <= 64); // 解析器本身应有界(契约上限 16 由上层截断)
+    }
+}
+
 static void test_queues() {
     proresforge::DngFrameQueue dq;
     proresforge::DngFrame ds;
@@ -319,6 +472,8 @@ int main() {
     test_apple_log_lut();
     test_tuning();
     test_filtergraph();
+    test_strspec_version();
+    test_malformed_parser_inputs();
     test_queues();
     return 0;
 }

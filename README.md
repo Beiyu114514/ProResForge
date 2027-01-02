@@ -9,11 +9,23 @@
 **实时 60fps 剪辑调色**，并转码为 **H.264 / H.265 / VP9 / ProRes 母版**；支持把一级调色与 **3D LUT（`.cube` / `.3dl`）**
 烘焙进画面或导出为通用 `.cube` 文件（33³ / 65³）。
 
-| 首页(选文件/格式) | 任务页(进度/取消) | 历史页(分享/许可) |
+当前应用底部为 4 个 Tab（Compose Material3 暗房主题，默认中文 / 英文 `values-en`）：
+
+| Tab | 主要能力 |
+|---|---|
+| 转码 | 多选文件 / RAW 探测、输出格式与质量、缩放 / 帧率、LUT（前后对比缩略图）、音频、输出目录、开始入队 |
+| 剪辑（Studio） | GLES 3.0 60fps 实时预览、RAW 线性显影、ColorGrade v2（Lift/Gamma/Gain 色轮 + 曲线）、HDR→SDR Hable、FilmFx、3D LUT / 预设 / `.cube` + `.recipe.json` 边车、裁剪 / 构图 / 变速 / 音频波形淡入淡出、示波器 / False Color / 斑马纹 / A/B 对比 |
+| 任务 | 前台服务队列进度、单个 / 整队取消、清除已完成；进程被杀后未完成任务自动恢复（`pending_jobs.json`） |
+| 历史 | 打开 / 分享 / 重试、复用完整剪辑与调色配方、开源许可与隐私说明 |
+
+<details>
+<summary>早期 3 Tab 界面截图（历史存档，不含「剪辑」Tab；新版 4 Tab 截图待真机补拍）</summary>
+
+| 首页 | 任务页 | 历史页 |
 |:---:|:---:|:---:|
 | ![Home](docs/store-media/01-home.png) | ![Jobs](docs/store-media/02-jobs.png) | ![History](docs/store-media/03-history.png) |
 
-> 注：上方商店截图仍为早期 3 Tab 界面，后续发版时将补充第 4 个「剪辑（Studio）」Tab 截图。
+</details>
 
 - 硬件编码优先(`h264_mediacodec` / `hevc_mediacodec`),软件兜底(`libx264` / `libx265`)
 - **剪辑与调色工作台（Studio Tab）**：GLES 3.0 实时 60fps 预览（普通视频走 MediaCodec 零拷贝 OES；`.mcraw` / DNG ZIP / ProRes 走常驻 RGBA16F 会话）
@@ -68,7 +80,7 @@
 │   │     └── AudioWaveformExtractor (纯 Kotlin MediaExtractor/MediaCodec 128 桶峰值)     │
 │   └── TranscodeService(前台服务,foregroundServiceType=mediaProcessing)                 │
 │         ├── contentResolver.openFileDescriptor(...).detachFd()   ← 零拷贝 IO            │
-│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 36 个 spec 键)               │
+│         ├── FFmpeg JNI(libffmpeg-transcode.so, 10 个入口 / 37 个 spec 键)               │
 │         │     nativeRun / nativeInfo / nativePreview / nativeCancel / Studio* / BakeLut │
 │         └── JobStore(kotlinx.serialization, filesDir/jobs.json, 含 editRecipe)          │
 └───────────────────────────────────────────────────────────────────────────────────────┘
@@ -134,8 +146,23 @@ bash scripts/check-contracts.sh
 ```
 
 代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(10 个)、
-CMake 源清单(4 个 `.cpp`,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
-ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+CMake 源清单(11 个 `.cpp`,含 transcode 按职责拆分的子单元,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
+ProRes profile「按名取」有无回潮、spec 键(37 个,含 `specver` 与 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+
+### 3.5 测试与 CI 门禁
+
+- **纯 JVM 单测**：`./gradlew :app:testDebugUnitTest`（`app/src/test`，覆盖 data/engine/studio 逻辑）
+- **宿主 C++/着色器门禁**：`scripts/test-host-cpp.sh`、`test-gpu-parity.sh`、`test-hw-encoder.sh`、`test-m34-bridge.sh`（ASan/UBSan）
+- **Rust 引擎**：`cd crates/prf-dng-engine && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --release`
+- **跨语言色彩 golden 向量**：`testdata/golden/color_vectors.json` 由 `bash scripts/gen-golden-vectors.sh` 从唯一参考实现 `pf_color_ref.h`（与 GLSL 预览逐式一致）生成；C++ 宿主门禁 `test-gpu-parity.sh` 与 Rust 测试 `tests/golden_vectors.rs` 消费同一份文件，CI 用 `--check` 阻止向量过期
+- **spec 协议与单一清单**：`spec/spec_keys.json` 是 spec 键名的唯一真源，`python3 scripts/gen-spec-keys.py` 生成 `strspec.h` 的 `SpecKeys`/`kAll`、Kotlin `engine/SpecKeys.kt` 与 `docs/INTERFACES.md` §3 表；Kotlin 首行写 `specver=1`，native `Spec::parse` 拒绝未知/非法版本（转码返回 2）；`--check` 由 `check-contracts.sh` 调用
+- **解析器鲁棒性**：`cargo test` 自动运行 `crates/prf-dng-engine/tests/parser_robustness.rs`（确定性变异语料覆盖 grade/curve/.cube/LJpeg/mcraw JSON/mcraw type7·6/uncompressed/tiff_dng/dngzip inflate+open/McrawReader）；宿主 `test-host-cpp.sh` 在 ASan/UBSan 下对 spec、grade、.cube 与 Studio 扩展参数解析器喂随机/畸形输入
+- **设备端端到端冒烟**：`app/src/androidTest/java/com/proresforge/app/NativeTranscodeSmokeTest.kt`
+  —— 用 1 秒样例 `smoke_1s.mp4` 在设备/模拟器上真实跑通 `nativeInfo` → `SpecBuilder.buildSpec` → `FFmpeg.nativeRun` → 输出 ISO BMFF/`nativeInfo` 复探 → 暂存文件清理；
+  在 x86_64 模拟器上执行：`./gradlew :app:connectedDebugAndroidTest -PprfEmulatorX8664=true`
+- **CI（`.github/workflows/ci.yml`）** 在 push/PR 上跑：契约自检、中英 strings parity、宿主 C++ ASan/UBSan、shellcheck/actionlint、SPIR-V 哈希校验、JVM 单测、Rust fmt/clippy/test（含 qemu-aarch64 NEON parity），以及
+  `android-native-smoke`（缓存或交叉编译 arm64-v8a + armeabi-v7a + x86_64 的 FFmpeg/Rust 预编译产物 → `:app:assembleDebug :app:assembleDebugAndroidTest -PprfEmulatorX8664=true` 真正编译 CMake native 并打包 APK → x86_64 KVM 模拟器运行 instrumentation 冒烟）。
+  其中 `-PprfEmulatorX8664=true` 只把本次构建的 ABI 过滤切到 `x86_64`，发布构建仍固定 `arm64-v8a + armeabi-v7a`。
 
 ## 4. 使用
 
@@ -153,13 +180,20 @@ ProResForge/
 ├─ build.gradle.kts · settings.gradle.kts · gradle.properties
 ├─ gradle/                        # wrapper(版本随 AGP 升级同步)
 ├─ docs/
-│  ├─ INTERFACES.md               # 跨模块接口契约(JNI/spec/数据类)
-│  └─ store-media/                # 应用界面截图
+│  ├─ INTERFACES.md               # 跨模块接口契约(现行;历史实现已拆出)
+│  ├─ EXPERIMENTAL.md             # 实验特性/预留接缝状态表(默认关闭/待接入)
+│  ├─ history/                    # 历史架构归档(原 §10 LibRaw/dngzip.cpp 管线与实测复盘)
+│  ├─ RELEASE-SIGNING.md          # 发布签名说明
+│  └─ store-media/                # 应用界面截图(早期 3 Tab 存档)
 ├─ sample-luts/                   # identity/teal-orange/golden-hour 示例 LUT
+├─ spec/spec_keys.json            # spec 键单一清单(键名/C++ 名/类型/说明/协议版本)
+├─ testdata/golden/               # 跨语言色彩 golden 向量(C++ 参考实现生成,Rust/C++ 共消费)
 ├─ scripts/
 │  ├─ build-ffmpeg-android.sh     # NDK 交叉编译 FFmpeg 6.1 + x264/x265/vpx
 │  ├─ build-rust-android.sh       # NDK 交叉编译 Rust 引擎 (libprf_dng_engine.a)
 │  ├─ check-contracts.sh          # 契约自检:JNI 数/源清单/runtime 库/spec 键 vs INTERFACES
+│  ├─ gen-golden-vectors.sh       # 生成/校验 testdata/golden/color_vectors.json(--check 门禁)
+│  ├─ gen-spec-keys.py            # 从 spec/spec_keys.json 生成 strspec.h/SpecKeys.kt/契约 §3 表
 │  ├─ gen_sample_luts.py          # 重新生成示例 LUT
 │  ├─ applelog-curve-check.sh     # Apple Log 曲线核对
 │  ├─ transcode_harness.cpp · probe_harness.cpp   # native 侧本地测试桩(已入库)
@@ -169,20 +203,25 @@ ProResForge/
    └─ src/main/
       ├─ AndroidManifest.xml
       ├─ cpp/
-      │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
+      │  ├─ CMakeLists.txt        # 11 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
       │  ├─ native-lib.cpp        # JNI 入口(10 个函数,契约 §2,含 Studio 会话句柄表)
-      │  ├─ transcode.cpp/.h      # 转码管线 + 裁剪/构图/变速/调色/音频 DSP + Hable/FilmFx + 多轨 amap
+      │  ├─ transcode.cpp/.h      # run_transcode 主流程 + 取消状态/小工具/DNG 并行定参
+      │  ├─ transcode_internal.h  # 拆分单元共享内部类型与声明
+      │  ├─ transcode_io.cpp · transcode_faststart.cpp   # fd/内存 AVIO · MP4/MOV moov 前置
+      │  ├─ transcode_encoder.cpp · transcode_filter.cpp # 编码器 fallback · filtergraph/Hable/FilmFx
+      │  ├─ transcode_pipe.cpp · transcode_audio.cpp · transcode_raw.cpp # 视频管线 · 音频管线 · Rust RAW 辅助
       │  ├─ preview.cpp/.h        # JPEG 抽帧预览 + Studio 常驻 RGBA16F 解码会话
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
-      │  ├─ strspec.h             # spec k=v 解析 + 36 键清单(契约 §3)
+      │  ├─ strspec.h             # spec k=v 解析 + 37 键清单(生成自 spec/spec_keys.json)
       │  ├─ pf_filtergraph.h      # 视频/音频滤镜图与剪辑参数解析(header-only)
       │  ├─ pf_color_ref.h        # 色彩与 ColorGrade v1/v2 + Hable Tonemap/FilmFx 参考实现(与 Rust/GLSL 对齐)
       │  ├─ dngzip.h · prf_dng_rs.h # Header-only Rust ZIP64/RAW/LUT/Grade/ProRes C ABI
       │  ├─ dngframeq.h           # 跨线程帧队列
       │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
       │                             #   版本 pin/BUILDINFO 见 prebuilt/README.md
+      ├─ androidTest/             # 设备端端到端冒烟(NativeTranscodeSmokeTest + 1 秒样例 mp4)
       ├─ java/com/proresforge/app/
-      │  ├─ MainActivity.kt · ui/(Home/Studio/Jobs/History/ViewModel/theme)
+      │  ├─ MainActivity.kt · ui/(Home/Studio*/Jobs/History/ViewModel/theme)
       │  ├─ studio/{StudioGlRenderer,HwVideoPlayer,NativeRawPlayer,ScopeCalculator,AudioWaveformExtractor}.kt
       │  ├─ engine/{FFmpeg,SpecBuilder,JobBus,TranscodeService,Notifications}.kt
       │  └─ data/{model,EditModel,RecipeSidecar,FormatCatalog,MediaProbe,LutFile,JobStore,OutputDir,SettingsStore}.kt
@@ -210,8 +249,8 @@ ProResForge/
 
 - 4K 422 HQ(≈880Mbps)ProRes 解码是纯 CPU,老机器解 4K 可能不足 15fps → 优先硬编+中画质
 - `hevc_mediacodec` 10bit 仅部分 SoC 支持;不支持的设备回退 `libx265`(慢,但正确)
-- 队列只存在于内存(JobBus):进程被杀后未完成任务不恢复,但已完成的记录已写入历史;
-  通知栏/任务页可单个或整队取消
+- **队列恢复(P2)**:非终态任务(QUEUED/RUNNING)快照持久化到 `filesDir/pending_jobs.json`,进程被杀后下次启动自动恢复为 QUEUED 并拉起转码服务重跑(RUNNING 的半成品输出以 `rwt` 截断重写,失败/取消照常删除残文件);输入 URI 在选文件时持久化读权限。若 LUT 暂存文件已被系统清理,恢复后的任务按「LUT 无效」失败并清理输出。用户主动取消/正常停止仍会把剩余排队任务标为 CANCELLED 并写入历史;通知栏/任务页可单个或整队取消
+- **实验 / 预留特性**(GPU 零拷贝 `PRF_ENABLE_GPU_ZERO_COPY`、M3.5 Vulkan Dispatch、`HwSurfaceEncoder` / `HwMuxBridge`、x86_64 模拟器构建)默认关闭或未接入主路径,状态表见 [`docs/EXPERIMENTAL.md`](docs/EXPERIMENTAL.md)
 - **RAW 序列(`.mcraw` / DNG 序列 zip)已由内置 Rust NEON 条带融合引擎承担**:
   早期的 LibRaw + `dngzip.cpp` + `prores_ks` 管线已全面退役并移除(`crates/prf-dng-engine`
   负责纯 Rust ZIP64/DEFLATE、`.mcraw` 直读、Bayer CFA & LinearRaw 解码、Apple Log OETF、

@@ -59,8 +59,15 @@ endif()
 set(NATIVE_SOURCES
     native-lib.cpp
     preview.cpp
-    transcode.cpp
     hw_encoder.cpp
+    transcode.cpp
+    transcode_io.cpp
+    transcode_faststart.cpp
+    transcode_encoder.cpp
+    transcode_filter.cpp
+    transcode_pipe.cpp
+    transcode_audio.cpp
+    transcode_raw.cpp
 )
 
 add_library(ffmpeg-transcode SHARED ${NATIVE_SOURCES})

@@ -4,6 +4,7 @@
 // 依赖契约 §8.2 的 data/engine API(签名逐字匹配,未改名)。
 package com.proresforge.app.ui
 
+import android.content.Intent
 import android.app.Application
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -297,6 +298,15 @@ class HomeViewModel internal constructor(
         probeJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                // P2 队列恢复:持久化输入 URI 的读权限,进程被杀后恢复 pending_jobs.json
+                // 里的任务仍可重新打开输入(部分 provider 不支持持久化授权,忽略失败)。
+                uniqueUris.forEach { uri ->
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
                 _state.update {
                     if (isCurrentProbe(generation)) it.copy(isProbing = true) else it
                 }

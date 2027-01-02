@@ -101,25 +101,27 @@ object SpecBuilder {
 
         // ---- GOP:2 秒(§3.2);profile 由 native 按 pixfmt 推导,不输出 ----
         val sb = StringBuilder(512)
+        // 协议版本首行(契约 §3 specver):native Spec::parse 校验,未知版本整份拒绝。
+        sb.append(SpecKeys.SPEC_VERSION).append('=').append(SpecKeys.PROTOCOL_VERSION).append('\n')
         // tenBit 仅对 H265 实际生效(H264 不支持,ProRes 恒 10bit 由 pixfmt 承载)
         val pixFmt = if (spec.format == OutFormat.H265 && spec.tenBit) "yuv420p10le" else fmt.pixFmt
-        sb.append("vcodec=").append(fmt.vcodec).append('\n')
-        sb.append("pixfmt=").append(pixFmt).append('\n')
-        sb.append("w=").append(outWH.first).append('\n')
-        sb.append("h=").append(outWH.second).append('\n')
-        sb.append("fpsnum=").append(fps.first).append('\n')
-        sb.append("fpsden=").append(fps.second).append('\n')
-        sb.append("rc=").append(rc).append('\n')
-        sb.append("crf=").append(crf).append('\n')
-        sb.append("bitrate=").append(bitrate).append('\n')
-        sb.append("gop=").append(GOP_SEC).append('\n')
-        sb.append("scale=lanczos\n")
-        sb.append("rotate=auto\n")
+        sb.append(SpecKeys.VIDEO_CODEC).append('=').append(fmt.vcodec).append('\n')
+        sb.append(SpecKeys.PIX_FMT).append('=').append(pixFmt).append('\n')
+        sb.append(SpecKeys.WIDTH).append('=').append(outWH.first).append('\n')
+        sb.append(SpecKeys.HEIGHT).append('=').append(outWH.second).append('\n')
+        sb.append(SpecKeys.FPS_NUM).append('=').append(fps.first).append('\n')
+        sb.append(SpecKeys.FPS_DEN).append('=').append(fps.second).append('\n')
+        sb.append(SpecKeys.RATE_CONTROL).append('=').append(rc).append('\n')
+        sb.append(SpecKeys.CRF).append('=').append(crf).append('\n')
+        sb.append(SpecKeys.BITRATE).append('=').append(bitrate).append('\n')
+        sb.append(SpecKeys.GOP_SECONDS).append('=').append(GOP_SEC).append('\n')
+        sb.append(SpecKeys.SCALE_FLAGS).append("=lanczos\n")
+        sb.append(SpecKeys.ROTATE).append("=auto\n")
         if (!isProres) {
             // H.264/H.265/VP9 一律打 bt709 标签(§3.1);ProRes 省略(空值 = 不写标签)
-            sb.append("cspace=bt709\n")
-            sb.append("cprim=bt709\n")
-            sb.append("ctrc=bt709\n")
+            sb.append(SpecKeys.COLOR_SPACE).append("=bt709\n")
+            sb.append(SpecKeys.COLOR_PRIMARIES).append("=bt709\n")
+            sb.append(SpecKeys.COLOR_TRC).append("=bt709\n")
         }
         // audio=copy/aac/drop. Studio 静音覆盖为 drop；ZIP/mcraw 内存在音频时沿用用户选择。
         val audioMode = when {
@@ -128,8 +130,8 @@ object SpecBuilder {
             spec.audio == AudioMode.AAC -> "aac"
             else -> "drop"
         }
-        sb.append("audio=").append(audioMode).append('\n')
-        sb.append("faststart=").append(if (isVp9) 0 else if (spec.faststart) 1 else 0).append('\n')
+        sb.append(SpecKeys.AUDIO).append('=').append(audioMode).append('\n')
+        sb.append(SpecKeys.FAST_START).append('=').append(if (isVp9) 0 else if (spec.faststart) 1 else 0).append('\n')
         val lutPath = spec.lutPath
         if (!lutPath.isNullOrEmpty()) {
             require(
@@ -138,8 +140,8 @@ object SpecBuilder {
             ) {
                 "Invalid lutPath: must be an absolute path without CR/LF/NUL characters"
             }
-            sb.append("lut=").append(lutPath).append('\n')
-            sb.append("lutint=").append(formatLutIntensity(spec.lutIntensity)).append('\n')
+            sb.append(SpecKeys.LUT).append('=').append(lutPath).append('\n')
+            sb.append(SpecKeys.LUT_INTENSITY).append('=').append(formatLutIntensity(spec.lutIntensity)).append('\n')
         }
         if (facts.isDngZip) {
             // DNG 序列 zip 或 MotionCam .mcraw: native 跳过视频 avformat,走原生 RAW 管线;
@@ -149,26 +151,26 @@ object SpecBuilder {
                 facts.isMcraw -> "mcraw"
                 else -> "dngzip"
             }
-            sb.append("src=").append(srcTag).append('\n')
-            sb.append("dngq=").append(spec.dngQuality.specValue()).append('\n')
-            sb.append("dngcolor=").append(spec.dngColor.specValue()).append('\n')
-            sb.append("dngmap=").append(spec.dngMap.specValue()).append('\n')
+            sb.append(SpecKeys.SOURCE).append('=').append(srcTag).append('\n')
+            sb.append(SpecKeys.DNG_QUALITY).append('=').append(spec.dngQuality.specValue()).append('\n')
+            sb.append(SpecKeys.DNG_COLOR).append('=').append(spec.dngColor.specValue()).append('\n')
+            sb.append(SpecKeys.DNG_MAP).append('=').append(spec.dngMap.specValue()).append('\n')
             // 仅在热控/外部策略需要限流时显式写出 dngthreads(契约 §3:0=自动)
             if (dngThreadsOverride > 0) {
-                sb.append("dngthreads=").append(dngThreadsOverride).append('\n')
+                sb.append(SpecKeys.DNG_THREADS).append('=').append(dngThreadsOverride).append('\n')
             }
         }
         // Studio 剪辑与调色扩展键（仅非默认时输出，与既有测试与契约 100% 兼容）
-        edit.trimSpecValue()?.let { sb.append("trim=").append(it).append('\n') }
-        edit.cropSpecValue()?.let { sb.append("crop=").append(it).append('\n') }
-        edit.xformSpecValue()?.let { sb.append("xform=").append(it).append('\n') }
-        edit.speedSpecValue()?.let { sb.append("speed=").append(it).append('\n') }
-        grade.toSpecValue()?.let { sb.append("grade=").append(it).append('\n') }
-        edit.audioGainSpecValue()?.let { sb.append("again=").append(it).append('\n') }
-        edit.tonemapSpecValue()?.let { sb.append("tonemap=").append(it).append('\n') }
-        edit.fxSpecValue()?.let { sb.append("fx=").append(it).append('\n') }
+        edit.trimSpecValue()?.let { sb.append(SpecKeys.TRIM).append('=').append(it).append('\n') }
+        edit.cropSpecValue()?.let { sb.append(SpecKeys.CROP).append('=').append(it).append('\n') }
+        edit.xformSpecValue()?.let { sb.append(SpecKeys.TRANSFORM).append('=').append(it).append('\n') }
+        edit.speedSpecValue()?.let { sb.append(SpecKeys.SPEED).append('=').append(it).append('\n') }
+        grade.toSpecValue()?.let { sb.append(SpecKeys.GRADE).append('=').append(it).append('\n') }
+        edit.audioGainSpecValue()?.let { sb.append(SpecKeys.AUDIO_GAIN).append('=').append(it).append('\n') }
+        edit.tonemapSpecValue()?.let { sb.append(SpecKeys.TONEMAP).append('=').append(it).append('\n') }
+        edit.fxSpecValue()?.let { sb.append(SpecKeys.FX).append('=').append(it).append('\n') }
         if (audioMode != "drop") {
-            edit.audioMapSpecValue()?.let { sb.append("amap=").append(it).append('\n') }
+            edit.audioMapSpecValue()?.let { sb.append(SpecKeys.AUDIO_MAP).append('=').append(it).append('\n') }
         }
         // title 行省略(§3 未要求写入容器标题)
         return sb.toString()

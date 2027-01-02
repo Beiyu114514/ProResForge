@@ -28,6 +28,19 @@ for f in "$nativelib" "$cmake" "$iface" "$gradle" "$strspec" "$proguard"; do
 done
 
 # ---------------------------------------------------------------------------
+# 0) spec 键单一清单:strspec.h / SpecKeys.kt / INTERFACES §3 必须与 spec/spec_keys.json 一致
+# ---------------------------------------------------------------------------
+if [[ -f spec/spec_keys.json ]]; then
+    if python3 scripts/gen-spec-keys.py --check >/dev/null 2>&1; then
+        ok "spec 键生成物(strspec.h / SpecKeys.kt / INTERFACES §3)与 spec/spec_keys.json 一致"
+    else
+        bad "spec 键生成物过期: 运行 python3 scripts/gen-spec-keys.py"
+    fi
+else
+    bad "缺少 spec/spec_keys.json(spec 键单一清单)"
+fi
+
+# ---------------------------------------------------------------------------
 # 1) JNI 入口:native-lib.cpp 的定义数与 INTERFACES 列举数一致(历史上 4→5→6→10 漏过多次)
 # ---------------------------------------------------------------------------
 jni_names=$(grep -o 'Java_com_proresforge_app_engine_FFmpeg_[A-Za-z0-9_]*' "$nativelib" | sort -u)
@@ -73,10 +86,14 @@ if [[ -z "$missing" ]]; then
 else
     bad "INTERFACES.md 未提到 CMake 源文件:$missing"
 fi
-if grep -q '4 个' "$iface"; then
-    ok "INTERFACES.md 声明 4 个 .cpp"
+# 拆分后的源清单不写死个数:CMake NATIVE_SOURCES 的条目数必须等于 INTERFACES §1
+# 声明的「CPP 源文件共 N 个」。
+cmake_src_count=$(echo "$cmake_srcs" | wc -w)
+declared_cpp=$(grep -oE 'CPP 源文件共 [0-9]+ 个' "$iface" | grep -oE '[0-9]+' | head -1)
+if [[ -n "$declared_cpp" && "$declared_cpp" -eq "$cmake_src_count" ]]; then
+    ok "INTERFACES.md 声明 $declared_cpp 个 .cpp,与 CMake 源清单一致"
 else
-    bad "INTERFACES.md 的 .cpp 计数不是 4(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+    bad "INTERFACES.md 的 .cpp 计数(${declared_cpp:-未声明})与 CMake 源清单($cmake_src_count 个:$cmake_srcs)不一致"
 fi
 # minSdk=24 保护: 禁止在 target_link_libraries 行静态链接 API 26+ 媒体/图形库
 if grep -v '^[[:space:]]*#' "$cmake" | grep 'target_link_libraries' | grep -qE '\b(mediandk|vulkan|EGL|GLESv[23])\b'; then

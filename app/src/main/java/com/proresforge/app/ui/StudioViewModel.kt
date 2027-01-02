@@ -118,13 +118,13 @@ data class StudioUiState(
  */
 class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val context: Application = app
+    internal val context: Application = app
     private val mediaProbe = MediaProbe(app)
-    private val presetStore = GradePresetStore(app)
+    internal val presetStore = GradePresetStore(app)
 
     val presets: StateFlow<List<GradePreset>> = presetStore.presets
 
-    private val _state = MutableStateFlow(StudioUiState())
+    internal val _state = MutableStateFlow(StudioUiState())
     val state: StateFlow<StudioUiState> = _state.asStateFlow()
 
     val renderer: StudioGlRenderer
@@ -135,9 +135,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var oesSurface: Surface? = null
     @Volatile private var usingHwBackend = false
 
-    private val historyByUri = HashMap<Uri, EditHistoryStack>()
-    private var dragBeforeSnapshot: EditRecipe? = null
-    private var externalRecipeSink: ((Uri, EditRecipe) -> Unit)? = null
+    internal val historyByUri = HashMap<Uri, EditHistoryStack>()
+    internal var dragBeforeSnapshot: EditRecipe? = null
+    internal var externalRecipeSink: ((Uri, EditRecipe) -> Unit)? = null
 
     private data class DngKey(
         val quality: DngQuality,
@@ -146,9 +146,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     @Volatile private var lastDngKey: DngKey? = null
-    @Volatile private var lastDngMap: DngMap = DngMap.NONE
+    @Volatile internal var lastDngMap: DngMap = DngMap.NONE
     @Volatile private var lastDngFallbackFps: Double = 25.0
-    private var lastLutPath: String? = null
+    internal var lastLutPath: String? = null
     private var lastLutIntensity: Float = 1f
     @Volatile private var pendingOpenUri: Uri? = null
     @Volatile private var pendingOpenFacts: MediaFacts? = null
@@ -596,515 +596,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         seekToUs(st.positionUs + deltaFrames * stepUs, upgradeHiRes = true)
     }
 
-    // ------------------------------------------------------------------ 调色 & 剪辑配方更新
-
-    fun beginSliderDrag() {
-        if (dragBeforeSnapshot == null) {
-            dragBeforeSnapshot = _state.value.recipe
-        }
-    }
-
-    fun previewGrade(transform: (ColorGrade) -> ColorGrade) {
-        val uri = _state.value.activeUri ?: return
-        val stack = historyByUri.getOrPut(uri) { EditHistoryStack(_state.value.recipe) }
-        val next = _state.value.recipe.copy(grade = transform(_state.value.recipe.grade).sanitized())
-        stack.preview(next)
-        _state.update { it.copy(recipe = next) }
-        pushRenderParams()
-    }
-
-    fun previewClip(transform: (ClipEdit) -> ClipEdit) {
-        val uri = _state.value.activeUri ?: return
-        val stack = historyByUri.getOrPut(uri) { EditHistoryStack(_state.value.recipe) }
-        val next = _state.value.recipe.copy(clip = transform(_state.value.recipe.clip))
-        stack.preview(next)
-        _state.update { it.copy(recipe = next) }
-        syncPlayerPlaybackParams(next)
-        pushRenderParams()
-    }
-
-    fun commitSliderDrag() {
-        val uri = _state.value.activeUri ?: return
-        val before = dragBeforeSnapshot ?: return
-        dragBeforeSnapshot = null
-        val after = _state.value.recipe
-        val stack = historyByUri.getOrPut(uri) { EditHistoryStack(before) }
-        stack.commitFromSnapshot(before, after)
-        _state.update {
-            it.copy(
-                recipe = stack.current,
-                canUndo = stack.canUndo,
-                canRedo = stack.canRedo,
-            )
-        }
-        externalRecipeSink?.invoke(uri, stack.current)
-        syncPlayerPlaybackParams(stack.current)
-        pushRenderParams()
-    }
-
-    fun commitGrade(transform: (ColorGrade) -> ColorGrade) {
-        commitRecipe { it.copy(grade = transform(it.grade).sanitized()) }
-    }
-
-    fun commitClip(transform: (ClipEdit) -> ClipEdit) {
-        commitRecipe { it.copy(clip = transform(it.clip)) }
-    }
-
-    private fun commitRecipe(transform: (EditRecipe) -> EditRecipe) {
-        val uri = _state.value.activeUri ?: return
-        dragBeforeSnapshot = null
-        val stack = historyByUri.getOrPut(uri) { EditHistoryStack(_state.value.recipe) }
-        val next = transform(stack.current)
-        stack.commit(next)
-        _state.update {
-            it.copy(
-                recipe = stack.current,
-                canUndo = stack.canUndo,
-                canRedo = stack.canRedo,
-            )
-        }
-        externalRecipeSink?.invoke(uri, stack.current)
-        syncPlayerPlaybackParams(stack.current)
-        pushRenderParams()
-    }
-
-    fun undo() {
-        val uri = _state.value.activeUri ?: return
-        val stack = historyByUri[uri] ?: return
-        if (!stack.canUndo) return
-        val prev = stack.undo()
-        _state.update {
-            it.copy(recipe = prev, canUndo = stack.canUndo, canRedo = stack.canRedo)
-        }
-        externalRecipeSink?.invoke(uri, prev)
-        syncPlayerPlaybackParams(prev)
-        pushRenderParams()
-    }
-
-    fun redo() {
-        val uri = _state.value.activeUri ?: return
-        val stack = historyByUri[uri] ?: return
-        if (!stack.canRedo) return
-        val next = stack.redo()
-        _state.update {
-            it.copy(recipe = next, canUndo = stack.canUndo, canRedo = stack.canRedo)
-        }
-        externalRecipeSink?.invoke(uri, next)
-        syncPlayerPlaybackParams(next)
-        pushRenderParams()
-    }
-
-    fun resetGrade() {
-        commitGrade { ColorGrade() }
-    }
-
-    fun resetFraming() {
-        commitClip {
-            it.copy(
-                crop = CropRect(),
-                aspectPreset = AspectPreset.FREE,
-                extraRotateDeg = 0,
-                flipH = false,
-                flipV = false,
-                straightenDeg = 0f,
-            )
-        }
-        _state.update { it.copy(previewCrop = false) }
-        pushRenderParams()
-    }
-
-    fun setTrimInAtPlayhead() {
-        val st = _state.value
-        val cur = st.positionUs
-        val end = effectiveTrimEndUs(st)
-        val clampedIn = cur.coerceIn(0L, (end - MIN_TRIM_GAP_US).coerceAtLeast(0L))
-        commitClip { it.copy(trimStartUs = clampedIn) }
-    }
-
-    fun setTrimOutAtPlayhead() {
-        val st = _state.value
-        val cur = st.positionUs
-        val start = st.recipe.clip.trimStartUs
-        val dur = st.durationUs
-        val clampedOut = cur.coerceIn((start + MIN_TRIM_GAP_US).coerceAtMost(dur), dur)
-        val storedOut = if (dur > 0L && clampedOut >= dur - 20_000L) -1L else clampedOut
-        commitClip { it.copy(trimEndUs = storedOut) }
-    }
-
-    fun clearTrim() {
-        commitClip { it.copy(trimStartUs = 0L, trimEndUs = -1L) }
-    }
-
-    fun setAspectPreset(preset: AspectPreset) {
-        val st = _state.value
-        val facts = st.facts
-        val ratio = preset.ratio
-        if (ratio == null || facts == null) {
-            commitClip { it.copy(aspectPreset = preset, crop = if (preset == AspectPreset.FREE) it.crop else CropRect()) }
-            return
-        }
-        val totalRot = (((facts.rotation + st.recipe.clip.normalizedRotateDeg) % 360) + 360) % 360
-        val rotSwap = (totalRot == 90 || totalRot == 270)
-        val dispW = (if (rotSwap) facts.height else facts.width).toFloat().coerceAtLeast(1f)
-        val dispH = (if (rotSwap) facts.width else facts.height).toFloat().coerceAtLeast(1f)
-        val centered = CropRect.centeredForAspect(dispW / dispH, ratio)
-        commitClip { it.copy(aspectPreset = preset, crop = centered) }
-    }
-
-    fun rotate90() {
-        commitClip { it.copy(extraRotateDeg = (it.normalizedRotateDeg + 90) % 360) }
-    }
-
-    fun toggleFlipH() {
-        commitClip { it.copy(flipH = !it.flipH) }
-    }
-
-    fun toggleFlipV() {
-        commitClip { it.copy(flipV = !it.flipV) }
-    }
-
-    fun setSpeed(speed: Float) {
-        commitClip { it.copy(speed = speed.coerceIn(0.25f, 4f)) }
-    }
-
-    fun setSpeedMode(mode: SpeedMode) {
-        commitClip { it.copy(speedMode = mode) }
-    }
-
-    // ------------------------------------------------------------------ 视口与工具切换
-
-    fun setToolTab(tab: StudioToolTab) {
-        _state.update {
-            it.copy(
-                activeTab = tab,
-                previewCrop = if (tab == StudioToolTab.CROP) false else true,
-            )
-        }
-        pushRenderParams()
-    }
-
-    fun cycleScopeMode() {
-        val next = when (_state.value.scopeMode) {
-            ScopeMode.OFF -> ScopeMode.HISTOGRAM
-            ScopeMode.HISTOGRAM -> ScopeMode.WAVEFORM
-            ScopeMode.WAVEFORM -> ScopeMode.RGB_PARADE
-            ScopeMode.RGB_PARADE -> ScopeMode.VECTORSCOPE
-            ScopeMode.VECTORSCOPE -> ScopeMode.OFF
-        }
-        _state.update { it.copy(scopeMode = next) }
-        pushRenderParams()
-    }
-
-    fun toggleZebra() {
-        _state.update { it.copy(zebraEnabled = !it.zebraEnabled, falseColorEnabled = if (!it.zebraEnabled) false else it.falseColorEnabled) }
-        pushRenderParams()
-    }
-
-    fun toggleFalseColor() {
-        _state.update { it.copy(falseColorEnabled = !it.falseColorEnabled, zebraEnabled = if (!it.falseColorEnabled) false else it.zebraEnabled) }
-        pushRenderParams()
-    }
-
-    fun toggleSplitCompare() {
-        _state.update { it.copy(splitCompare = !it.splitCompare) }
-        pushRenderParams()
-    }
-
-    fun setSplitX(x: Float) {
-        _state.update { it.copy(splitX = x.coerceIn(0.06f, 0.94f)) }
-        pushRenderParams()
-    }
-
-    fun setBypassGrade(bypass: Boolean) {
-        if (_state.value.bypassGrade == bypass) return
-        _state.update { it.copy(bypassGrade = bypass) }
-        pushRenderParams()
-    }
-
-    fun togglePreviewCrop() {
-        _state.update { it.copy(previewCrop = !it.previewCrop) }
-        pushRenderParams()
-    }
-
-    // ------------------------------------------------------------------ 调色预设 & 导出 .cube
-
-    fun applyPreset(
-        preset: GradePreset,
-        onRestoreLut: ((lutPath: String?, lutName: String?, intensity: Float, onResult: (PresetLutStatus) -> Unit) -> Unit)? = null,
-    ) {
-        commitGrade { preset.grade }
-        val hasLutRef = !preset.lutName.isNullOrBlank() || !preset.lutPath.isNullOrBlank()
-        if (!hasLutRef || onRestoreLut == null) {
-            postToast(context.getString(R.string.studio_preset_applied, preset.name))
-            return
-        }
-        onRestoreLut(preset.lutPath, preset.lutName, preset.lutIntensity) { status ->
-            val msg = when (status) {
-                PresetLutStatus.AVAILABLE -> context.getString(
-                    R.string.studio_preset_applied_with_lut,
-                    preset.name,
-                    preset.lutName ?: "LUT",
-                )
-                PresetLutStatus.MISSING -> context.getString(
-                    R.string.studio_preset_applied_lut_missing,
-                    preset.name,
-                    preset.lutName ?: "LUT",
-                )
-                PresetLutStatus.NONE -> context.getString(R.string.studio_preset_applied, preset.name)
-            }
-            postToast(msg)
-        }
-    }
-
-    fun saveUserPreset(name: String, lutName: String?, lutPath: String?, lutIntensity: Float) {
-        val grade = _state.value.recipe.grade
-        viewModelScope.launch {
-            runCatching { presetStore.saveUserPreset(name, grade, lutName, lutPath, lutIntensity) }
-                .onSuccess { saved -> postToast(context.getString(R.string.studio_preset_saved, saved.name)) }
-                .onFailure { AppLog.w(TAG, "保存预设失败: ${it.message}") }
-        }
-    }
-
-    fun deleteUserPreset(preset: GradePreset, onDeleted: (() -> Unit)? = null) {
-        if (preset.builtIn) return
-        viewModelScope.launch {
-            val ok = presetStore.deleteUserPreset(preset.id)
-            if (ok) {
-                onDeleted?.invoke()
-                postToast(context.getString(R.string.studio_preset_deleted, preset.name))
-            } else {
-                AppLog.w(TAG, "删除预设写盘失败: ${preset.id}")
-            }
-        }
-    }
-
-    fun exportCubeLut(
-        outUri: Uri,
-        title: String,
-        gridSize: Int,
-        space: CubeExportSpace,
-        mergeBaseLut: Boolean,
-        baseLutPath: String?,
-        lutIntensity: Float,
-    ) {
-        val grade = _state.value.recipe.grade
-        val cleanTitle = title.trim().ifEmpty { "ProResForge_Grade" }
-        viewModelScope.launch {
-            _state.update { it.copy(isExportingCube = true) }
-            val result = CubeLutExporter.exportToUri(
-                resolver = context.contentResolver,
-                outUri = outUri,
-                grade = grade,
-                baseLutPath = if (mergeBaseLut) baseLutPath else null,
-                lutIntensity = if (mergeBaseLut) lutIntensity else 1f,
-                space = space,
-                gridSize = gridSize,
-                title = cleanTitle,
-            )
-            _state.update { it.copy(isExportingCube = false) }
-            result.onSuccess {
-                postToast(context.getString(R.string.studio_cube_export_ok, cleanTitle))
-            }.onFailure { err ->
-                postToast(context.getString(R.string.studio_cube_export_fail, err.message ?: "error"))
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ Recipe Sidecar 导出/导入 & 跨片段复制粘贴
-
-    fun exportRecipeSidecarPair(
-        outputDir: OutputDir,
-        targetTreeUri: Uri?,
-        title: String,
-        gridSize: Int,
-        space: CubeExportSpace,
-        mergeBaseLut: Boolean,
-        lut: StagedLut?,
-        lutIntensity: Float,
-    ) {
-        val recipe = _state.value.recipe
-        val srcClip = buildCurrentSourceClip()
-        val cleanTitle = title.trim().ifEmpty { "ProResForge_Look" }
-        viewModelScope.launch {
-            _state.update { it.copy(isExportingCube = true, isExportingSidecar = true) }
-            val result = RecipeSidecarExporter.exportPairToDir(
-                resolver = context.contentResolver,
-                outputDir = outputDir,
-                targetTreeUri = targetTreeUri,
-                title = cleanTitle,
-                gridSize = gridSize,
-                space = space,
-                mergeBaseLut = mergeBaseLut,
-                baseLutPath = lut?.path,
-                lutTitle = lut?.title,
-                lutSize = lut?.size,
-                lutIntensity = lutIntensity,
-                recipe = recipe,
-                sourceClip = srcClip,
-                appVersion = appVersionName(),
-            )
-            _state.update { it.copy(isExportingCube = false, isExportingSidecar = false) }
-            result.onSuccess { pair ->
-                postToast(context.getString(R.string.studio_sidecar_export_ok, pair.cubeName, pair.jsonName))
-            }.onFailure { err ->
-                postToast(context.getString(R.string.studio_sidecar_export_fail, err.message ?: "error"))
-            }
-        }
-    }
-
-    fun exportRecipeJsonOnly(
-        outUri: Uri,
-        title: String,
-        lut: StagedLut?,
-        lutIntensity: Float,
-    ) {
-        val recipe = _state.value.recipe
-        val srcClip = buildCurrentSourceClip()
-        val cleanTitle = title.trim().ifEmpty { "ProResForge_Look" }
-        viewModelScope.launch {
-            _state.update { it.copy(isExportingSidecar = true) }
-            val lutRef = if (lut != null) {
-                RecipeLutRef(
-                    title = lut.title,
-                    size = lut.size,
-                    intensity = lutIntensity.coerceIn(0f, 1f),
-                    sha256 = withContext(Dispatchers.IO) { RecipeSidecarExporter.sha256OfFile(lut.path) },
-                )
-            } else {
-                null
-            }
-            val sidecar = RecipeSidecar(
-                schemaVersion = RecipeSidecar.CURRENT_SCHEMA_VERSION,
-                appVersion = appVersionName(),
-                createdAt = System.currentTimeMillis(),
-                name = cleanTitle,
-                lut = lutRef,
-                sourceClip = srcClip,
-                recipe = recipe,
-            )
-            val result = RecipeSidecarExporter.exportJsonToUri(context.contentResolver, outUri, sidecar)
-            _state.update { it.copy(isExportingSidecar = false) }
-            result.onSuccess {
-                postToast(context.getString(R.string.studio_recipe_json_export_ok, cleanTitle))
-            }.onFailure { err ->
-                postToast(context.getString(R.string.studio_recipe_json_export_fail, err.message ?: "error"))
-            }
-        }
-    }
-
-    fun importRecipeJson(uri: Uri, activeLutPath: String?) {
-        viewModelScope.launch {
-            val res = RecipeSidecarExporter.readSidecarFromUri(context.contentResolver, uri)
-            res.onSuccess { sidecar ->
-                val activeSha = withContext(Dispatchers.IO) { RecipeSidecarExporter.sha256OfFile(activeLutPath) }
-                val match = RecipeSidecarCodec.checkLutMatch(sidecar.lut, activeSha)
-                _state.update {
-                    it.copy(
-                        pendingImportedSidecar = sidecar,
-                        pendingImportedLutMatch = match,
-                    )
-                }
-            }.onFailure { err ->
-                postToast(context.getString(R.string.studio_recipe_import_fail, err.message ?: "error"))
-            }
-        }
-    }
-
-    fun dismissImportedSidecar() {
-        _state.update {
-            it.copy(
-                pendingImportedSidecar = null,
-                pendingImportedLutMatch = LutMatchStatus.NONE,
-            )
-        }
-    }
-
-    fun applyImportedSidecarToCurrent(mask: RecipePasteMask) {
-        val sidecar = _state.value.pendingImportedSidecar ?: return
-        if (mask.isEmpty) {
-            dismissImportedSidecar()
-            return
-        }
-        commitRecipe { current -> mask.apply(current, sidecar.recipe) }
-        val display = sidecar.name.ifBlank { context.getString(R.string.studio_recipe_unnamed) }
-        dismissImportedSidecar()
-        postToast(context.getString(R.string.studio_recipe_applied_current, display))
-    }
-
-    fun saveImportedSidecarAsPreset(name: String) {
-        val st = _state.value
-        val sidecar = st.pendingImportedSidecar ?: return
-        val cleanName = name.trim().ifEmpty { sidecar.name }.ifEmpty { "Imported Preset" }
-        val matchedLutPath = if (st.pendingImportedLutMatch == LutMatchStatus.MATCHED) {
-            lastLutPath?.takeIf(String::isNotBlank)
-        } else {
-            null
-        }
-        val effectiveLutName = if (matchedLutPath != null) sidecar.lut?.title else null
-        viewModelScope.launch {
-            runCatching {
-                presetStore.saveUserPreset(
-                    name = cleanName,
-                    grade = sidecar.recipe.grade,
-                    lutName = effectiveLutName,
-                    lutPath = matchedLutPath,
-                    lutIntensity = sidecar.lut?.intensity ?: 1f,
-                )
-            }.onSuccess { saved ->
-                dismissImportedSidecar()
-                postToast(context.getString(R.string.studio_preset_saved, saved.name))
-            }.onFailure {
-                AppLog.w(TAG, "导入边车另存预设失败: ${it.message}")
-            }
-        }
-    }
-
-    fun copyActiveRecipe() {
-        val st = _state.value
-        if (st.activeUri == null) return
-        _state.update {
-            it.copy(
-                clipboardRecipe = st.recipe,
-                clipboardSourceName = st.activeName,
-            )
-        }
-        postToast(context.getString(R.string.studio_recipe_copied, st.activeName))
-    }
-
-    fun pasteClipboardRecipe(mask: RecipePasteMask) {
-        val copied = _state.value.clipboardRecipe ?: return
-        if (mask.isEmpty) return
-        commitRecipe { current -> mask.apply(current, copied) }
-        postToast(context.getString(R.string.studio_recipe_pasted))
-    }
-
-    private fun buildCurrentSourceClip(): RecipeSourceClip? {
-        val st = _state.value
-        val facts = st.facts ?: return null
-        return RecipeSourceClip(
-            displayName = st.activeName,
-            codec = facts.codec,
-            width = facts.width,
-            height = facts.height,
-            fps = st.fps,
-            isRaw = st.isRawSource,
-            dngMap = lastDngMap.name,
-        )
-    }
-
-    @Suppress("DEPRECATION")
-    private fun appVersionName(): String =
-        runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty()
-
-    fun consumeToast() {
-        _state.update { it.copy(toastMessage = null) }
-    }
 
     // ------------------------------------------------------------------ 内部同步与资源清理
 
-    private fun pushRenderParams() {
+    internal fun pushRenderParams() {
         val st = _state.value
         val showCropWindow = st.activeTab != StudioToolTab.CROP || st.previewCrop
         renderer.updateParams(
@@ -1130,7 +625,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun syncPlayerPlaybackParams(recipe: EditRecipe) {
+    internal fun syncPlayerPlaybackParams(recipe: EditRecipe) {
         hwPlayer.setTrimRange(recipe.clip.trimStartUs, recipe.clip.trimEndUs)
         hwPlayer.setSpeed(recipe.clip.speed)
         hwPlayer.setAudioAdjust(
@@ -1150,7 +645,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         usingHwBackend = false
     }
 
-    private fun postToast(msg: String) {
+    internal fun postToast(msg: String) {
         _state.update {
             it.copy(toastMessage = msg, toastSeq = toastCounter.incrementAndGet())
         }
@@ -1172,11 +667,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        private const val TAG = "StudioVM"
+        internal const val TAG = "StudioVM"
         private const val FILMSTRIP_COUNT = 8
         private const val FILMSTRIP_THUMB_W = 160
         private const val MAX_FILMSTRIP_CACHE = 4
-        private const val MIN_TRIM_GAP_US = 200_000L
+        internal const val MIN_TRIM_GAP_US = 200_000L
 
         private fun isProRes(facts: MediaFacts): Boolean =
             facts.codec.contains("prores", ignoreCase = true)

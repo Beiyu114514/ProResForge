@@ -99,7 +99,7 @@ class MediaProbe(private val context: Context) {
     }
 
     /** "k=v;k=v" 点分串 → MediaFacts;缺关键信息返回 null。 */
-    private fun parseInfo(info: String): MediaFacts? {
+    internal fun parseInfo(info: String): MediaFacts? {
         if (info.isBlank()) return null
         val map = HashMap<String, String>()
         info.split(';').forEach { seg ->

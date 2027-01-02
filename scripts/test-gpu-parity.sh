@@ -85,12 +85,15 @@ grep -q "未找到 spirv-val" "$no_val_log" || {
 echo "[ok] compile-shaders.sh --out / --require-spirv-val / --check (stub e2e)"
 
 cat > "$TMP/gpu_parity_test.cpp" <<'CPP'
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -434,6 +437,146 @@ static void test_tonemap_hable_and_film_fx() {
     std::printf("[ok] Hable tonemap (PQ/HLG->SDR) & FilmFx (vignette/grain/sharpen) parity checks passed\n");
 }
 
+// ---------------------------------------------------------------------------
+// 跨语言 golden 向量回放（testdata/golden/color_vectors.json）
+// 向量由 scripts/gen-golden-vectors.sh 从本参考实现生成；Rust 引擎测试
+// crates/prf-dng-engine/tests/golden_vectors.rs 消费同一份文件。这里逐条回放，
+// 保证参考实现（pf_color_ref.h）本身不回退，并给 GLSL 预览提供传递一致性基线。
+// ---------------------------------------------------------------------------
+static std::string gv_str(const std::string &line, const std::string &key) {
+    const std::string pat = "\"" + key + "\":\"";
+    const size_t s = line.find(pat);
+    if (s == std::string::npos) return "";
+    const size_t b = s + pat.size();
+    const size_t e = line.find('"', b);
+    return line.substr(b, e - b);
+}
+
+static bool gv_num(const std::string &line, const std::string &key, double &out) {
+    const std::string pat = "\"" + key + "\":";
+    size_t s = line.find(pat);
+    if (s == std::string::npos) return false;
+    s += pat.size();
+    const char *cs = line.c_str() + s;
+    char *end = nullptr;
+    out = std::strtod(cs, &end);
+    return end != cs;
+}
+
+static std::vector<double> gv_arr(const std::string &line, const std::string &key) {
+    std::vector<double> out;
+    const std::string pat = "\"" + key + "\":[";
+    const size_t s = line.find(pat);
+    if (s == std::string::npos) return out;
+    const size_t b = s + pat.size();
+    const size_t e = line.find(']', b);
+    std::stringstream ss(line.substr(b, e - b));
+    std::string item;
+    while (std::getline(ss, item, ',')) out.push_back(std::strtod(item.c_str(), nullptr));
+    return out;
+}
+
+static proresforge::Rgb3f gv_rgb(const std::vector<double> &v) {
+    assert(v.size() == 3);
+    return {static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2])};
+}
+
+static double gv_rgb_diff(const proresforge::Rgb3f &got, const std::vector<double> &want) {
+    assert(want.size() == 3);
+    return std::max({std::fabs(got.r - want[0]), std::fabs(got.g - want[1]),
+                     std::fabs(got.b - want[2])});
+}
+
+static void test_golden_vectors(const std::string &root) {
+    using namespace proresforge;
+    const std::string text = read_file(root + "/testdata/golden/color_vectors.json");
+    std::istringstream iss(text);
+    std::string line;
+    std::map<std::string, CubeLut3D> luts;
+    auto load_lut = [&](const std::string &name) -> const CubeLut3D & {
+        auto it = luts.find(name);
+        if (it != luts.end()) return it->second;
+        CubeLut3D lut;
+        std::string err;
+        assert(parse_cube_lut_text(read_file(root + "/sample-luts/" + name), lut, err));
+        return luts.emplace(name, lut).first->second;
+    };
+
+    int total = 0;
+    std::map<std::string, int> counts;
+    std::map<std::string, double> max_diff;
+    while (std::getline(iss, line)) {
+        if (line.find("\"kind\":") == std::string::npos) continue;
+        const std::string kind = gv_str(line, "kind");
+        counts[kind]++;
+        total++;
+        double d = 0.0;
+        if (kind == "apple_log") {
+            const Rgb3f in = gv_rgb(gv_arr(line, "in"));
+            d = gv_rgb_diff(ref_apple_log_oetf(in), gv_arr(line, "out"));
+        } else if (kind == "grade") {
+            double sp = 0.0, li = 0.0;
+            assert(gv_num(line, "space", sp));
+            gv_num(line, "lutint", li);
+            PrimaryGradeRef gr{};
+            assert(ref_parse_grade_spec(gv_str(line, "grade"), gr));
+            const std::string lut_name = gv_str(line, "lut");
+            const CubeLut3D *lut = lut_name.empty() ? nullptr : &load_lut(lut_name);
+            const Rgb3f in = gv_rgb(gv_arr(line, "in"));
+            const Rgb3f got = ref_eval_full_grade_pixel(
+                in, gr, static_cast<GradeInputSpaceRef>(static_cast<int>(sp)), lut,
+                static_cast<float>(li));
+            d = gv_rgb_diff(got, gv_arr(line, "out"));
+        } else if (kind == "lut") {
+            const CubeLut3D &lut = load_lut(gv_str(line, "lut"));
+            const Rgb3f in = gv_rgb(gv_arr(line, "in"));
+            d = gv_rgb_diff(ref_lut3d_tetrahedral(in, lut), gv_arr(line, "out"));
+        } else if (kind == "hable") {
+            double trc = 0.0;
+            assert(gv_num(line, "trc", trc));
+            const Rgb3f in = gv_rgb(gv_arr(line, "in"));
+            const Rgb3f got = ref_tonemap_hable_rgb(in, static_cast<HdrTransferRef>(static_cast<int>(trc)));
+            d = gv_rgb_diff(got, gv_arr(line, "out"));
+        } else if (kind == "vignette") {
+            double amount = 0.0;
+            assert(gv_num(line, "amount", amount));
+            const auto uv = gv_arr(line, "uv");
+            const auto want = gv_arr(line, "out");
+            assert(uv.size() == 2 && want.size() == 1);
+            d = std::fabs(ref_vignette_gain(static_cast<float>(uv[0]), static_cast<float>(uv[1]),
+                                            static_cast<float>(amount)) - want[0]);
+        } else if (kind == "grain") {
+            double x = 0, y = 0, frame = 0, luma = 0, amount = 0;
+            assert(gv_num(line, "x", x) && gv_num(line, "y", y) && gv_num(line, "frame", frame) &&
+                   gv_num(line, "luma", luma) && gv_num(line, "amount", amount));
+            const auto want = gv_arr(line, "out");
+            assert(want.size() == 1);
+            d = std::fabs(ref_grain_delta(static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                                          static_cast<uint32_t>(frame), static_cast<float>(luma),
+                                          static_cast<float>(amount)) - want[0]);
+        } else if (kind == "sharpen") {
+            double c = 0, l = 0, r = 0, u = 0, dn = 0, a = 0;
+            assert(gv_num(line, "center", c) && gv_num(line, "left", l) && gv_num(line, "right", r) &&
+                   gv_num(line, "up", u) && gv_num(line, "down", dn) && gv_num(line, "amount", a));
+            const auto want = gv_arr(line, "out");
+            assert(want.size() == 1);
+            d = std::fabs(ref_sharpen_luma(static_cast<float>(c), static_cast<float>(l),
+                                           static_cast<float>(r), static_cast<float>(u),
+                                           static_cast<float>(dn), static_cast<float>(a)) - want[0]);
+        } else {
+            std::fprintf(stderr, "unknown golden vector kind: %s\n", kind.c_str());
+            assert(false);
+        }
+        max_diff[kind] = std::max(max_diff[kind], d);
+        assert(d <= 1e-6);
+    }
+    for (const char *k : {"apple_log", "grade", "lut", "hable", "vignette", "grain", "sharpen"}) {
+        assert(counts[k] > 0);
+        std::printf("[ok] golden[%s]: %d vectors, max_abs_diff=%.3e\n", k, counts[k], max_diff[k]);
+    }
+    assert(total >= 110);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_gpu_caps_smoke();
@@ -442,6 +585,7 @@ int main(int argc, char **argv) {
     test_sample_luts(argv[1]);
     test_primary_grade_and_composite_lut_parity(argv[1]);
     test_tonemap_hable_and_film_fx();
+    test_golden_vectors(argv[1]);
     return 0;
 }
 CPP

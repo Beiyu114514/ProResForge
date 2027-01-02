@@ -14,6 +14,9 @@ serializationJson = "1.7.3"
 coroutines = "1.9.0"
 # 纯 JVM 单元测试(JUnit4,app/src/test)
 junit = "4.13.2"
+# 设备端 instrumentation 冒烟测试(app/src/androidTest;CI emulator job)
+androidxTestRunner = "1.6.2"
+androidxTestExtJunit = "1.2.1"
 
 [libraries]
 # --- AndroidX 基础 ---
@@ -41,6 +44,10 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 
 # --- 单元测试(纯 JVM,app/src/test,不依赖 Android 设备)---
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+
+# --- 设备端 instrumentation 测试(app/src/androidTest)---
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
+androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExtJunit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

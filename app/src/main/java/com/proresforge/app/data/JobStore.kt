@@ -47,6 +47,16 @@ class JobStore internal constructor(private val file: File) {
     private val mutex = Mutex()
     private var loaded = false
 
+    // ---- 待执行队列持久化(P2 队列恢复):filesDir/pending_jobs.json ----
+    // 与历史文件 jobs.json 同目录不同文件:历史是追加型终态记录,待执行快照是可被
+    // 覆盖/清空的运行态数据,分开存避免互相影响格式与损坏恢复。
+    private val pendingFile = File(file.parentFile, PENDING_FILE_NAME)
+    private val pendingSerializer = ListSerializer(PendingJob.serializer())
+    private val pendingMutex = Mutex()
+    private val pendingLock = Any()
+    private var pendingLatest: List<PendingJob>? = null
+    private var pendingWorkerActive = false
+
     private val _history = MutableStateFlow<List<HistoryItem>>(emptyList())
 
     /** 历史列表(新的在前);Service 写完立刻可见,UI 直接 collect。 */
@@ -113,6 +123,81 @@ class JobStore internal constructor(private val file: File) {
         }
     }
 
+    // ------------------------------------------------------------------ 待执行队列持久化(P2)
+
+    /**
+     * 提交最新待执行快照并异步落盘(合并连续更新:同一时刻至多一个写 worker,
+     * 写盘期间到达的新快照只覆盖 [pendingLatest],由下一轮写出最新值)。
+     *
+     * 由 [com.proresforge.app.engine.JobBus] 的持久化监听在入队/开始/取消/恢复时调用;
+     * 本方法立即返回,不做 IO(调用线程可能是主线程)。
+     */
+    fun updatePending(items: List<PendingJob>) {
+        val startWorker: Boolean
+        synchronized(pendingLock) {
+            pendingLatest = items
+            startWorker = !pendingWorkerActive
+            if (startWorker) pendingWorkerActive = true
+        }
+        if (!startWorker) return
+        JobStoreIoScope.scope.launch {
+            while (true) {
+                val snapshot: List<PendingJob>
+                synchronized(pendingLock) {
+                    val next = pendingLatest
+                    if (next == null) {
+                        pendingWorkerActive = false
+                        return@launch
+                    }
+                    snapshot = next
+                    pendingLatest = null
+                }
+                pendingMutex.withLock { writePendingLocked(snapshot) }
+            }
+        }
+    }
+
+    /**
+     * 读取持久化的待执行任务(应用启动时的队列恢复入口)。
+     *
+     * - 文件不存在 / 损坏:返回空列表;损坏文件按 S-3 语义备份为
+     *   `pending_jobs.json.corrupt-<时间戳>` 并打日志,绝不静默丢弃证据;
+     * - 未知字段忽略,缺失字段用 [PendingJob] 默认值补全(向后兼容旧版文件)。
+     */
+    suspend fun loadPending(): List<PendingJob> = withContext(Dispatchers.IO) {
+        pendingMutex.withLock {
+            if (!pendingFile.isFile) return@withLock emptyList()
+            try {
+                json.decodeFromString(pendingSerializer, pendingFile.readText())
+            } catch (e: Exception) {
+                backupCorruptFile(e, pendingFile)
+                emptyList()
+            }
+        }
+    }
+
+    /** 落盘待执行快照(原子替换:tmp + rename,失败打日志并清理 tmp);调用方必须持有 [pendingMutex]。 */
+    private fun writePendingLocked(list: List<PendingJob>): Boolean {
+        val tmp = File(pendingFile.parentFile, pendingFile.name + ".tmp")
+        return try {
+            pendingFile.parentFile?.let { parent -> if (!parent.exists()) parent.mkdirs() }
+            tmp.writeText(json.encodeToString(pendingSerializer, list))
+            if (tmp.renameTo(pendingFile)) {
+                true
+            } else if (pendingFile.exists() && pendingFile.delete() && tmp.renameTo(pendingFile)) {
+                true
+            } else {
+                AppLog.e(TAG, "${pendingFile.name} 落盘失败: renameTo 返回 false")
+                runCatching { if (tmp.exists()) tmp.delete() }
+                false
+            }
+        } catch (e: Exception) {
+            AppLog.e(TAG, "${pendingFile.name} 落盘失败: ${e.javaClass.simpleName}: ${e.message}", e)
+            runCatching { if (tmp.exists()) tmp.delete() }
+            false
+        }
+    }
+
     // ------------------------------------------------------------------ 内部实现
 
     /** 读盘;调用方必须已持有 [mutex]。 */
@@ -131,17 +216,17 @@ class JobStore internal constructor(private val file: File) {
         _history.value = parsed.sortedByDescending { it.ts }.take(MAX_ITEMS)
     }
 
-    /** 坏档备份:jobs.json → jobs.json.corrupt-<时间戳>;备份失败也只记日志,不抛。 */
-    private fun backupCorruptFile(cause: Exception) {
+    /** 坏档备份:target → target.corrupt-<时间戳>;备份失败也只记日志,不抛。 */
+    private fun backupCorruptFile(cause: Exception, target: File = file) {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val backup = File(file.parentFile, "${file.name}.corrupt-$stamp")
-        val copied = runCatching { file.copyTo(backup, overwrite = true).isFile }
+        val backup = File(target.parentFile, "${target.name}.corrupt-$stamp")
+        val copied = runCatching { target.copyTo(backup, overwrite = true).isFile }
             .getOrDefault(false)
         AppLog.w(
             TAG,
-            "jobs.json 解析失败(${cause.javaClass.simpleName}: ${cause.message});" +
+            "${target.name} 解析失败(${cause.javaClass.simpleName}: ${cause.message});" +
                 (if (copied) "已备份到 ${backup.name}" else "备份失败(不阻塞使用)") +
-                ",从空历史重建"
+                ",从空列表重建"
         )
     }
 
@@ -175,6 +260,9 @@ class JobStore internal constructor(private val file: File) {
 
         /** 历史上限(契约 §8.2)。 */
         const val MAX_ITEMS: Int = 200
+
+        /** 待执行队列快照文件名(与 jobs.json 同目录)。 */
+        const val PENDING_FILE_NAME: String = "pending_jobs.json"
 
         @Volatile
         private var instance: JobStore? = null
