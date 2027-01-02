@@ -335,6 +335,86 @@ int32_t prf_rs_dngzip_read_audio_into(const PrfRsDngZip *zip,
                                       size_t *out_len,
                                       char *err_buf, size_t err_cap);
 
+// ===========================================================================
+// 一级调色、复合 3D LUT 烘焙、标准 .cube 导出与 Studio RGBA16F 线性 RAW 解码
+// ===========================================================================
+
+enum PrfRsGradeInputSpace {
+    PRF_RS_GRADE_SPACE_WORKING   = 0,  // 仅 Stage 2 Primary + Stage 3 LUT（RAW 导出，Stage 1 已在线性域执行）
+    PRF_RS_GRADE_SPACE_SRGB      = 1,  // 普通 Rec.709/sRGB 视频（gamma 2.2 线性化 EV/WB + Primary + LUT）
+    PRF_RS_GRADE_SPACE_APPLE_LOG = 2,  // Apple Log 空间（精确反 Apple Log EV/WB + Primary + LUT）
+};
+
+typedef struct PrfRsGrade {
+    float exposure_ev;
+    float temperature;
+    float tint;
+    float contrast;
+    float pivot;
+    float highlights;
+    float shadows;
+    float whites;
+    float blacks;
+    float saturation;
+    float vibrance;
+} PrfRsGrade;
+
+/** 解析版本化调色串 ("v1,ev,temp,tint,contrast,pivot,hi,sh,wh,bl,sat,vib")。 */
+int32_t prf_rs_grade_parse(const char *grade_spec,
+                           PrfRsGrade *out_grade,
+                           char *err_buf, size_t err_cap);
+
+/** 为已创建的 RAW 会话附加或清空一级调色（Stage 1 乘入线性矩阵，Stage 2+3 自动烘焙为 65^3 复合 LUT）。 */
+int32_t prf_rs_session_set_grade(PrfRsSession *sess,
+                                 const char *grade_spec,
+                                 char *err_buf, size_t err_cap);
+
+/** 创建融合了一级调色 + 可选 .cube 基础 LUT 的普通视频 NEON YUV 处理会话。 */
+PrfRsLut *prf_rs_lut_create_graded(const char *grade_spec,
+                                   const char *base_lut_path,
+                                   float lut_intensity,
+                                   int32_t input_space,
+                                   uint32_t threads,
+                                   char *err_buf, size_t err_cap);
+
+/** 将调色与可选基础 LUT 烘焙为标准 Adobe/DaVinci .cube 文件直写借用 out_fd（不关闭 fd）。 */
+int32_t prf_rs_bake_cube_lut_to_fd(const char *grade_spec,
+                                   const char *base_lut_path,
+                                   float lut_intensity,
+                                   int32_t input_space,
+                                   uint32_t grid_size,
+                                   const char *title,
+                                   int32_t out_fd,
+                                   char *err_buf, size_t err_cap);
+
+/** 将调色与可选基础 LUT 烘焙为内存 UTF-8 .cube 缓冲；需用 prf_rs_free_bytes 释放。 */
+int32_t prf_rs_bake_cube_lut_alloc(const char *grade_spec,
+                                   const char *base_lut_path,
+                                   float lut_intensity,
+                                   int32_t input_space,
+                                   uint32_t grid_size,
+                                   const char *title,
+                                   uint8_t **out_ptr, size_t *out_len,
+                                   char *err_buf, size_t err_cap);
+
+/** DNG 单帧 → 未裁剪线性 RGBA16F（8 字节/像素，保留高光余量），供 Studio GLES 3.0 实时调色使用。 */
+int32_t prf_rs_decode_dng_rgba16f(PrfRsSession *sess,
+                                  const uint8_t *dng_bytes, size_t dng_len,
+                                  int32_t force_half_size,
+                                  uint32_t max_w,
+                                  uint8_t *dst_rgba16f, size_t dst_cap,
+                                  PrfRsFrameMeta *out_meta,
+                                  char *err_buf, size_t err_cap);
+
+/** `.mcraw` 单帧 blob → 未裁剪线性 RGBA16F（8 字节/像素），供 Studio GLES 3.0 实时调色使用。 */
+int32_t prf_rs_decode_mcraw_rgba16f(PrfRsSession *sess, const PrfRsMcraw *mc,
+                                    const uint8_t *blob, size_t blob_len,
+                                    int32_t force_half_size,
+                                    uint32_t max_w,
+                                    uint8_t *dst_rgba16f, size_t dst_cap,
+                                    PrfRsFrameMeta *out_meta,
+                                    char *err_buf, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

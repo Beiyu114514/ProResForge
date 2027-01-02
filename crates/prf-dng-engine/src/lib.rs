@@ -17,6 +17,7 @@ pub mod dngzip;
 pub mod error;
 pub mod fdct;
 pub mod ffi;
+pub mod grade;
 pub mod ljpeg;
 pub mod mcraw;
 pub mod mcraw_codec;
@@ -30,6 +31,7 @@ pub use color::{apple_log_lut16, CubeLut3D, DngColorMode, DngMap, LensShadingMap
 pub use demosaic::DngQuality;
 pub use dngzip::{is_zip_magic, DngZipEntry, DngZipReader};
 pub use error::{EngineError, Result};
+pub use grade::{format_cube_lut, ColorGrade, GradeInputSpace};
 pub use mcraw::{is_mcraw_magic, McrawProbeInfo, McrawReader};
 pub use pipeline::{FrameMeta, PipelineConfig, StripFusedSession, YuvPixFmt};
 pub use prores::{ProresColorTags, ProresProfile};

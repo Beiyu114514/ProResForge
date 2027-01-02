@@ -459,6 +459,65 @@ impl CubeLut3D {
         })
     }
 
+    /// Construct a `CubeLut3D` directly from in-memory `[0, 1]` domain entries
+    /// (R varies fastest: `idx = r + g*N + b*N*N`). Builds the compact `u16x4` table on AArch64.
+    pub fn from_entries(size: usize, entries: Vec<[f32; 3]>) -> Result<Self> {
+        if !(2..=256).contains(&size) {
+            return Err(EngineError::invalid("LUT_3D_SIZE out of range 2..=256"));
+        }
+        let expect = size
+            .checked_mul(size)
+            .and_then(|v| v.checked_mul(size))
+            .ok_or_else(|| EngineError::invalid("LUT_3D_SIZE overflow"))?;
+        if entries.len() != expect {
+            return Err(EngineError::invalid(format!(
+                "LUT entries len {} != {expect}",
+                entries.len()
+            )));
+        }
+        let domain_min = [0.0f32; 3];
+        let domain_max = [1.0f32; 3];
+        let nm1 = (size - 1) as f32;
+        let inv_span = [nm1, nm1, nm1];
+        #[cfg(target_arch = "aarch64")]
+        let entries_u16 = {
+            let all_unit = entries.iter().all(|e| {
+                e[0] >= 0.0
+                    && e[0] <= 1.0
+                    && e[1] >= 0.0
+                    && e[1] <= 1.0
+                    && e[2] >= 0.0
+                    && e[2] <= 1.0
+            });
+            if all_unit {
+                Some(
+                    entries
+                        .iter()
+                        .map(|e| {
+                            [
+                                (e[0] * 65535.0 + 0.5) as u16,
+                                (e[1] * 65535.0 + 0.5) as u16,
+                                (e[2] * 65535.0 + 0.5) as u16,
+                                0u16,
+                            ]
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        };
+        Ok(Self {
+            size,
+            domain_min,
+            domain_max,
+            inv_span,
+            entries,
+            #[cfg(target_arch = "aarch64")]
+            entries_u16,
+        })
+    }
+
     /// Exact 6-simplex tetrahedral interpolation matching `pf_color_ref.h`.
     #[inline(always)]
     pub fn eval_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
@@ -896,6 +955,42 @@ impl FrameColorParams {
             cam_to_target,
             yuv_kr_kg_kb,
             apply_apple_log: dng_map == DngMap::AppleLog,
+        }
+    }
+
+    /// Apply Stage 1 linear exposure & white balance scales `[sr, sg, sb]` directly into
+    /// `cam_to_target` rows (zero extra per-pixel math; preserves linear highlight headroom
+    /// prior to clamping and Apple Log OETF).
+    #[inline]
+    pub fn with_linear_pre(mut self, scales: [f32; 3]) -> Self {
+        for row in 0..3 {
+            let s = scales[row];
+            self.cam_to_target[row * 3] *= s;
+            self.cam_to_target[row * 3 + 1] *= s;
+            self.cam_to_target[row * 3 + 2] *= s;
+        }
+        self
+    }
+
+    /// Transform a row of demosaiced camera linear RGB into unclipped (`>= 0.0`) target linear RGB
+    /// (`sRGB` or `Rec.2020`) packed as IEEE-754 binary16 `RGBA16F` (`[r, g, b, 1.0]`, 8 bytes/px)
+    /// for GLES 3.0 Studio real-time grading (retaining linear highlight headroom > 1.0).
+    #[inline]
+    pub fn pack_linear_rgba16f_row(&self, cam_rgb_row: &[[f32; 3]], dst_rgba16f: &mut [u8]) {
+        use crate::grade::f32_to_f16;
+        let w = cam_rgb_row.len();
+        assert!(dst_rgba16f.len() >= w * 8);
+        let m = &self.cam_to_target;
+        const ONE_F16: [u8; 2] = 0x3C00u16.to_le_bytes(); // 1.0 in IEEE binary16
+        for (x, &px) in cam_rgb_row.iter().enumerate() {
+            let r = (m[0] * px[0] + m[1] * px[1] + m[2] * px[2]).max(0.0);
+            let g = (m[3] * px[0] + m[4] * px[1] + m[5] * px[2]).max(0.0);
+            let b = (m[6] * px[0] + m[7] * px[1] + m[8] * px[2]).max(0.0);
+            let off = x * 8;
+            dst_rgba16f[off..off + 2].copy_from_slice(&f32_to_f16(r).to_le_bytes());
+            dst_rgba16f[off + 2..off + 4].copy_from_slice(&f32_to_f16(g).to_le_bytes());
+            dst_rgba16f[off + 4..off + 6].copy_from_slice(&f32_to_f16(b).to_le_bytes());
+            dst_rgba16f[off + 6..off + 8].copy_from_slice(&ONE_F16);
         }
     }
 

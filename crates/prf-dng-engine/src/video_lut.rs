@@ -12,6 +12,7 @@
 
 use crate::color::CubeLut3D;
 use crate::error::{EngineError, Result};
+use crate::grade::{ColorGrade, GradeInputSpace};
 use crate::pipeline::YuvPixFmt;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -169,6 +170,33 @@ impl VideoLutSession {
     pub fn from_file(path: &str, intensity: f32, threads: usize) -> Result<Self> {
         let lut = CubeLut3D::from_file_cached(path)?;
         Self::new(lut, intensity, threads)
+    }
+
+    /// Build a parallel NEON YUV grading session from a `ColorGrade` and optional base `.cube` LUT.
+    /// When `grade` is identity, delegates straight to the cached base LUT; otherwise bakes a single
+    /// 65^3 composite LUT so primary grading + 3D LUT run in one zero-extra-cost NEON pass.
+    pub fn from_grade(
+        grade: &ColorGrade,
+        base_lut_path: Option<&str>,
+        lut_intensity: f32,
+        input_space: GradeInputSpace,
+        threads: usize,
+    ) -> Result<Self> {
+        let base_lut = match base_lut_path {
+            Some(p) if !p.is_empty() => Some(CubeLut3D::from_file_cached(p)?),
+            _ => None,
+        };
+        if grade.is_identity() {
+            let Some(lut) = base_lut else {
+                return Err(EngineError::invalid(
+                    "Neither color grade nor base LUT was provided",
+                ));
+            };
+            return Self::new(lut, lut_intensity, threads);
+        }
+        let baked =
+            grade.bake_composite_lut(65, input_space, base_lut.as_deref(), lut_intensity)?;
+        Self::new(Arc::new(baked), 1.0, threads)
     }
 
     pub fn new(lut: Arc<CubeLut3D>, intensity: f32, threads: usize) -> Result<Self> {

@@ -22,6 +22,7 @@ use crate::demosaic::{
     normalize_bayer_row_padded_shaded, DngQuality,
 };
 use crate::error::{EngineError, Result};
+use crate::grade::{ColorGrade, GradeInputSpace};
 use crate::ljpeg::{unpack_dng_bayer, unpack_dng_linear_rgb};
 use crate::mcraw::McrawReader;
 use crate::prores::{
@@ -104,6 +105,9 @@ pub struct FrameMeta {
 /// Reusable strip-fused engine session owning its rayon pool handle and frame buffers.
 pub struct StripFusedSession {
     cfg: PipelineConfig,
+    base_lut: Option<Arc<CubeLut3D>>,
+    base_lut_intensity: f32,
+    grade: ColorGrade,
     pool: Arc<rayon::ThreadPool>,
     bayer_buf: Vec<u16>,
     raw_scratch: Vec<u16>,
@@ -162,14 +166,76 @@ impl StripFusedSession {
             )
         };
 
+        let base_lut = cfg.lut.clone();
+        let base_lut_intensity = cfg.lut_intensity;
         Ok(Self {
             cfg,
+            base_lut,
+            base_lut_intensity,
+            grade: ColorGrade::default(),
             pool,
             bayer_buf: Vec::new(),
             raw_scratch: Vec::new(),
             row_outputs: Vec::new(),
             out_buf: Vec::new(),
         })
+    }
+
+    /// Attach (or clear) a primary `ColorGrade` on this session.
+    /// Stage 1 (linear EV/Temp/Tint) multiplies `cam_to_target` before Apple Log OETF;
+    /// Stage 2 (working-space primary) + optional base `.cube` LUT are fused into one
+    /// 65^3 composite `CubeLut3D` so per-frame NEON throughput stays unchanged.
+    pub fn set_grade(&mut self, grade: ColorGrade) -> Result<()> {
+        let g = grade.sanitized();
+        if g.has_primary() {
+            let baked = g.bake_composite_lut(
+                65,
+                GradeInputSpace::WorkingOnly,
+                self.base_lut.as_deref(),
+                self.base_lut_intensity,
+            )?;
+            self.cfg.lut = Some(Arc::new(baked));
+            self.cfg.lut_intensity = 1.0;
+        } else {
+            self.cfg.lut = self.base_lut.clone();
+            self.cfg.lut_intensity = self.base_lut_intensity;
+        }
+        self.grade = g;
+        Ok(())
+    }
+
+    /// Compute Studio linear `RGBA16F` output dimensions `(out_w, out_h)` (both even).
+    /// Bounds the **long edge** by `max_w` (when `max_w > 0`) so portrait & 4:3 RAW clips
+    /// stay safely inside caller-allocated DirectByteBuffer capacity.
+    pub fn rgba16f_dims(
+        &self,
+        raw_w: u32,
+        raw_h: u32,
+        force_half_size: bool,
+        max_w: u32,
+    ) -> (u32, u32) {
+        let half = force_half_size || self.cfg.dng_quality == DngQuality::Fast;
+        let (dec_w, dec_h) = if half {
+            ((raw_w / 2).max(2), (raw_h / 2).max(2))
+        } else {
+            (raw_w.max(2), raw_h.max(2))
+        };
+        let long_edge = dec_w.max(dec_h);
+        if max_w > 0 && long_edge > max_w {
+            if dec_w >= dec_h {
+                let ow = (max_w & !1).clamp(2, 8192);
+                let oh = ((((dec_h as u64 * ow as u64) / dec_w.max(1) as u64) as u32) & !1)
+                    .clamp(2, 8192);
+                (ow, oh)
+            } else {
+                let oh = (max_w & !1).clamp(2, 8192);
+                let ow = ((((dec_w as u64 * oh as u64) / dec_h.max(1) as u64) as u32) & !1)
+                    .clamp(2, 8192);
+                (ow, oh)
+            }
+        } else {
+            ((dec_w & !1).clamp(2, 8192), (dec_h & !1).clamp(2, 8192))
+        }
     }
 
     fn resolve_dims(&self, meta: &DngMetadata) -> Result<(u32, u32, u32, u32)> {
@@ -307,9 +373,17 @@ impl StripFusedSession {
 
         // 2. Compute per-frame white balance, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix
         //    inside our dedicated thread pool so `dngthreads`/thermal limits are respected.
-        let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
-        });
+        let color_params = self
+            .pool
+            .install(|| {
+                FrameColorParams::from_dng(
+                    meta,
+                    &self.bayer_buf,
+                    self.cfg.dng_color,
+                    self.cfg.dng_map,
+                )
+            })
+            .with_linear_pre(self.grade.linear_pre_scales());
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
         } else {
@@ -693,9 +767,17 @@ impl StripFusedSession {
         }
 
         // 2. Per-frame WB, LibRaw `adjust_maximum`, & Camera -> Target 3x3 matrix.
-        let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
-        });
+        let color_params = self
+            .pool
+            .install(|| {
+                FrameColorParams::from_dng(
+                    meta,
+                    &self.bayer_buf,
+                    self.cfg.dng_color,
+                    self.cfg.dng_map,
+                )
+            })
+            .with_linear_pre(self.grade.linear_pre_scales());
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
         } else {
@@ -1018,9 +1100,17 @@ impl StripFusedSession {
             ));
         }
 
-        let color_params = self.pool.install(|| {
-            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
-        });
+        let color_params = self
+            .pool
+            .install(|| {
+                FrameColorParams::from_dng(
+                    meta,
+                    &self.bayer_buf,
+                    self.cfg.dng_color,
+                    self.cfg.dng_map,
+                )
+            })
+            .with_linear_pre(self.grade.linear_pre_scales());
         let apple_lut = if color_params.apply_apple_log {
             Some(apple_log_lut16())
         } else {
@@ -1211,6 +1301,281 @@ impl StripFusedSession {
                                     b_row,
                                     r_row,
                                 );
+                            }
+                        },
+                    );
+            });
+        }
+
+        Ok(FrameMeta {
+            raw_w: meta.crop_w,
+            raw_h: meta.crop_h,
+            out_w: out_w_u32,
+            out_h: out_h_u32,
+            fourcc: self.cfg.prores_profile.fourcc(),
+            color: self.color_tags(),
+        })
+    }
+
+    /// Decode one raw DNG frame into unclipped target-space linear `RGBA16F` (`8 bytes/px`)
+    /// for GLES 3.0 Studio real-time grading (skips Stage 1/2/3 & Apple Log so the GPU shader
+    /// can evaluate EV/WB, Apple Log, Primary Grade, and 3D LUT interactively at 60fps).
+    pub fn decode_dng_to_rgba16f(
+        &mut self,
+        dng_bytes: &[u8],
+        force_half_size: bool,
+        max_w: u32,
+        dst_rgba16f: &mut [u8],
+        stride_bytes: usize,
+    ) -> Result<FrameMeta> {
+        let meta = parse_dng(dng_bytes)?;
+        validate_dng_payload(dng_bytes, &meta)?;
+        let raw_buf = &mut self.bayer_buf;
+        let raw_scratch = &mut self.raw_scratch;
+        self.pool.install(|| {
+            if meta.is_linear_raw() {
+                unpack_dng_linear_rgb(dng_bytes, &meta, raw_buf, raw_scratch)
+            } else {
+                unpack_dng_bayer(dng_bytes, &meta, raw_buf, raw_scratch)
+            }
+        })?;
+        self.decode_loaded_bayer_to_rgba16f(
+            &meta,
+            force_half_size,
+            max_w,
+            dst_rgba16f,
+            stride_bytes,
+        )
+    }
+
+    /// Decode one MotionCam `.mcraw` frame blob into unclipped target-space linear `RGBA16F`
+    /// (`8 bytes/px`) for GLES 3.0 Studio real-time grading.
+    pub fn decode_mcraw_blob_to_rgba16f(
+        &mut self,
+        mc: &McrawReader,
+        blob: &[u8],
+        force_half_size: bool,
+        max_w: u32,
+        dst_rgba16f: &mut [u8],
+        stride_bytes: usize,
+    ) -> Result<FrameMeta> {
+        let bayer_buf = &mut self.bayer_buf;
+        let meta = self
+            .pool
+            .install(|| mc.decode_frame_blob(blob, bayer_buf))?;
+        self.decode_loaded_bayer_to_rgba16f(
+            &meta,
+            force_half_size,
+            max_w,
+            dst_rgba16f,
+            stride_bytes,
+        )
+    }
+
+    fn decode_loaded_bayer_to_rgba16f(
+        &mut self,
+        meta: &DngMetadata,
+        force_half_size: bool,
+        max_w: u32,
+        dst_rgba16f: &mut [u8],
+        stride_bytes: usize,
+    ) -> Result<FrameMeta> {
+        let quality = if force_half_size {
+            DngQuality::Fast
+        } else {
+            self.cfg.dng_quality
+        };
+        let half_size = quality == DngQuality::Fast;
+        let (dec_w, dec_h) = if half_size {
+            (
+                (meta.crop_w / 2).max(2) as usize,
+                (meta.crop_h / 2).max(2) as usize,
+            )
+        } else {
+            (meta.crop_w as usize, meta.crop_h as usize)
+        };
+        let (out_w_u32, out_h_u32) =
+            self.rgba16f_dims(meta.crop_w, meta.crop_h, force_half_size, max_w);
+        let out_w = out_w_u32 as usize;
+        let out_h = out_h_u32 as usize;
+        let min_stride = out_w
+            .checked_mul(8)
+            .ok_or_else(|| EngineError::invalid("RGBA16F row stride overflow"))?;
+        if stride_bytes < min_stride {
+            return Err(EngineError::invalid(
+                "Destination RGBA16F stride smaller than out_w * 8",
+            ));
+        }
+        let need_bytes = out_h
+            .checked_mul(stride_bytes)
+            .ok_or_else(|| EngineError::invalid("RGBA16F buffer size overflow"))?;
+        if dst_rgba16f.len() < need_bytes {
+            return Err(EngineError::invalid("Destination RGBA16F buffer too small"));
+        }
+
+        // Deliberately NO linear EV/WB pre-grade here: GLES 3.0 shader evaluates EV/WB live!
+        let color_params = self.pool.install(|| {
+            FrameColorParams::from_dng(meta, &self.bayer_buf, self.cfg.dng_color, self.cfg.dng_map)
+        });
+
+        let src_w = meta.crop_w as usize;
+        let src_h = meta.crop_h as usize;
+        let bayer = self.bayer_buf.as_slice();
+        let linear_raw = meta.is_linear_raw();
+        let cfa = meta.crop_cfa;
+        let shading = if self.cfg.apply_lens_shading && !linear_raw {
+            meta.lens_shading.as_ref()
+        } else {
+            None
+        };
+
+        let out_slice = &mut dst_rgba16f[..need_bytes];
+        if out_w == dec_w && out_h == dec_h {
+            self.pool.install(|| {
+                out_slice
+                    .par_chunks_mut(stride_bytes)
+                    .enumerate()
+                    .for_each_init(
+                        || {
+                            let padded = src_w + 4;
+                            (
+                                [
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                ],
+                                vec![[0.0f32; 3]; dec_w],
+                            )
+                        },
+                        |(bayer_rows, rgb_row), (row_y, dst_row)| {
+                            decode_any_row(
+                                bayer,
+                                linear_raw,
+                                src_w,
+                                src_h,
+                                row_y,
+                                quality,
+                                cfa,
+                                &color_params,
+                                shading,
+                                bayer_rows,
+                                rgb_row,
+                            );
+                            color_params.pack_linear_rgba16f_row(
+                                &rgb_row[..out_w],
+                                &mut dst_row[..min_stride],
+                            );
+                        },
+                    );
+            });
+        } else {
+            let scale_x = dec_w as f32 / out_w as f32;
+            let scale_y = dec_h as f32 / out_h as f32;
+            let strip_rows = 16usize;
+            self.pool.install(|| {
+                out_slice
+                    .par_chunks_mut(strip_rows * stride_bytes)
+                    .enumerate()
+                    .for_each_init(
+                        || {
+                            let padded = src_w + 4;
+                            (
+                                [
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                    vec![0.0f32; padded],
+                                ],
+                                vec![[0.0f32; 3]; dec_w],
+                                vec![[0.0f32; 3]; dec_w],
+                                vec![[0.0f32; 3]; out_w],
+                            )
+                        },
+                        |(bayer_rows, rgb_row0, rgb_row1, rgb_scaled), (band_idx, dst_band)| {
+                            let y_start = band_idx * strip_rows;
+                            let bh = (out_h - y_start).min(strip_rows);
+                            let mut cached_y0 = usize::MAX;
+                            let mut cached_y1 = usize::MAX;
+                            for r in 0..bh {
+                                let oy = y_start + r;
+                                let sy_f = ((oy as f32 + 0.5) * scale_y - 0.5)
+                                    .clamp(0.0, (dec_h - 1) as f32);
+                                let sy0 = sy_f.floor() as usize;
+                                let sy1 = (sy0 + 1).min(dec_h - 1);
+                                let wy = sy_f - sy0 as f32;
+
+                                if sy0 != cached_y0 {
+                                    if sy0 == cached_y1 {
+                                        std::mem::swap(rgb_row0, rgb_row1);
+                                        cached_y0 = sy0;
+                                        cached_y1 = usize::MAX;
+                                    } else {
+                                        decode_any_row(
+                                            bayer,
+                                            linear_raw,
+                                            src_w,
+                                            src_h,
+                                            sy0,
+                                            quality,
+                                            cfa,
+                                            &color_params,
+                                            shading,
+                                            bayer_rows,
+                                            rgb_row0,
+                                        );
+                                        cached_y0 = sy0;
+                                    }
+                                }
+                                if sy1 != cached_y1 {
+                                    if sy1 == sy0 {
+                                        rgb_row1.copy_from_slice(rgb_row0);
+                                    } else {
+                                        decode_any_row(
+                                            bayer,
+                                            linear_raw,
+                                            src_w,
+                                            src_h,
+                                            sy1,
+                                            quality,
+                                            cfa,
+                                            &color_params,
+                                            shading,
+                                            bayer_rows,
+                                            rgb_row1,
+                                        );
+                                    }
+                                    cached_y1 = sy1;
+                                }
+
+                                let one_m_wy = 1.0 - wy;
+                                for (ox, dst_px) in rgb_scaled[..out_w].iter_mut().enumerate() {
+                                    let sx_f = ((ox as f32 + 0.5) * scale_x - 0.5)
+                                        .clamp(0.0, (dec_w - 1) as f32);
+                                    let sx0 = sx_f.floor() as usize;
+                                    let sx1 = (sx0 + 1).min(dec_w - 1);
+                                    let wx = sx_f - sx0 as f32;
+                                    let one_m_wx = 1.0 - wx;
+                                    let p00 = rgb_row0[sx0];
+                                    let p10 = rgb_row0[sx1];
+                                    let p01 = rgb_row1[sx0];
+                                    let p11 = rgb_row1[sx1];
+                                    let w00 = one_m_wx * one_m_wy;
+                                    let w10 = wx * one_m_wy;
+                                    let w01 = one_m_wx * wy;
+                                    let w11 = wx * wy;
+                                    *dst_px = [
+                                        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                                        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                                        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                                    ];
+                                }
+
+                                let dst_row =
+                                    &mut dst_band[r * stride_bytes..r * stride_bytes + min_stride];
+                                color_params.pack_linear_rgba16f_row(&rgb_scaled[..out_w], dst_row);
                             }
                         },
                     );
