@@ -143,7 +143,7 @@ Java_com_proresforge_app_engine_FFmpeg_nativeBakeCubeLut(JNIEnv*, jobject, jstri
 | `crop` | str | Studio 构图裁切:`x,y,w,h`(归一化 `0..1`,旋转后显示坐标系,导出自动偶数对齐) |
 | `xform` | str | Studio 几何变换:`extraRotateDeg,flipH,flipV,straightenDeg`(旋转 0/90/180/270,拉直 -45..+45) |
 | `speed` | str | Studio 变速:`factor,retime|conform`(`0.25..4.0`;`conform` 保留全部 RAW 帧改写输出帧率) |
-| `grade` | str | Studio 一级调色:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib`(RAW 在线性域前置 EV/WB,其余烘焙入复合 65³ LUT) |
+| `grade` | str | Studio 调色配方:`v1,ev,temp,tint,contrast,pivot,highlights,shadows,whites,blacks,sat,vib` 或向后兼容 `v2,<11项>,lift(4),gamma(4),gain(4)[;L=x:y,...][;R=...][;G=...][;B=...]`(三向色轮与单调三次 Hermite 曲线;RAW 线性前置 EV/WB,其余烘焙入复合 65³ LUT) |
 | `again` | str | Studio 音频微调:`gainDb,fadeInMs,fadeOutMs`(`-24..+12 dB`,启用时自动由 copy 切至 AAC) |
 
 ### 3.2 编码器 fallback 链(C 端按序尝试 avcodec_find_encoder_by_name,全失败返回 2)

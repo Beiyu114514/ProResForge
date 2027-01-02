@@ -278,6 +278,82 @@ enum class GradeInputSpaceRef : int {
     kAppleLog    = 2,
 };
 
+struct WheelRef {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    float y = 0.0f;
+
+    bool is_identity() const {
+        return std::fabs(r) <= 1e-5f && std::fabs(g) <= 1e-5f &&
+               std::fabs(b) <= 1e-5f && std::fabs(y) <= 1e-5f;
+    }
+};
+
+struct ToneCurveRef {
+    std::vector<std::pair<float, float>> points = {{0.0f, 0.0f}, {1.0f, 1.0f}};
+
+    bool is_identity() const {
+        return points.size() == 2 &&
+               std::fabs(points[0].first) <= 1e-4f &&
+               std::fabs(points[0].second) <= 1e-4f &&
+               std::fabs(points[1].first - 1.0f) <= 1e-4f &&
+               std::fabs(points[1].second - 1.0f) <= 1e-4f;
+    }
+
+    std::vector<float> sample_table_256() const {
+        std::vector<float> lut(256, 0.0f);
+        if (is_identity() || points.size() < 2) {
+            for (size_t i = 0; i < 256; ++i) lut[i] = static_cast<float>(i) / 255.0f;
+            return lut;
+        }
+        const size_t n = points.size();
+        std::vector<float> deltas(n - 1, 0.0f);
+        for (size_t i = 0; i < n - 1; ++i) {
+            const float dx = std::max(points[i + 1].first - points[i].first, 1e-6f);
+            deltas[i] = (points[i + 1].second - points[i].second) / dx;
+        }
+        std::vector<float> m(n, 0.0f);
+        m[0] = deltas[0];
+        m[n - 1] = deltas[n - 2];
+        for (size_t i = 1; i < n - 1; ++i) {
+            m[i] = (deltas[i - 1] * deltas[i] <= 0.0f) ? 0.0f : 0.5f * (deltas[i - 1] + deltas[i]);
+        }
+        for (size_t i = 0; i < n - 1; ++i) {
+            if (std::fabs(deltas[i]) < 1e-6f) {
+                m[i] = 0.0f;
+                m[i + 1] = 0.0f;
+            } else {
+                const float a = m[i] / deltas[i];
+                const float b = m[i + 1] / deltas[i];
+                const float s2 = a * a + b * b;
+                if (s2 > 9.0f) {
+                    const float tau = 3.0f / std::sqrt(s2);
+                    m[i] = tau * a * deltas[i];
+                    m[i + 1] = tau * b * deltas[i];
+                }
+            }
+        }
+        size_t seg = 0;
+        for (size_t i = 0; i < 256; ++i) {
+            const float x = static_cast<float>(i) / 255.0f;
+            if (x <= points[0].first) { lut[i] = std::clamp(points[0].second, 0.0f, 1.0f); continue; }
+            if (x >= points[n - 1].first) { lut[i] = std::clamp(points[n - 1].second, 0.0f, 1.0f); continue; }
+            while (seg + 1 < n - 1 && x > points[seg + 1].first) ++seg;
+            const float h = std::max(points[seg + 1].first - points[seg].first, 1e-6f);
+            const float t = std::clamp((x - points[seg].first) / h, 0.0f, 1.0f);
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            const float y = (2.0f * t3 - 3.0f * t2 + 1.0f) * points[seg].second +
+                            (t3 - 2.0f * t2 + t) * h * m[seg] +
+                            (-2.0f * t3 + 3.0f * t2) * points[seg + 1].second +
+                            (t3 - t2) * h * m[seg + 1];
+            lut[i] = std::clamp(y, 0.0f, 1.0f);
+        }
+        return lut;
+    }
+};
+
 struct PrimaryGradeRef {
     float exposure_ev = 0.0f;
     float temperature = 0.0f;
@@ -290,11 +366,25 @@ struct PrimaryGradeRef {
     float blacks      = 0.0f;
     float saturation  = 0.0f;
     float vibrance    = 0.0f;
+    WheelRef lift;
+    WheelRef gamma;
+    WheelRef gain;
+    ToneCurveRef curve_master;
+    ToneCurveRef curve_r;
+    ToneCurveRef curve_g;
+    ToneCurveRef curve_b;
 
     bool has_linear_pre() const {
         return std::fabs(exposure_ev) > 1e-6f ||
                std::fabs(temperature) > 1e-6f ||
                std::fabs(tint) > 1e-6f;
+    }
+    bool has_wheels() const {
+        return !lift.is_identity() || !gamma.is_identity() || !gain.is_identity();
+    }
+    bool has_curves() const {
+        return !curve_master.is_identity() || !curve_r.is_identity() ||
+               !curve_g.is_identity() || !curve_b.is_identity();
     }
     bool has_primary() const {
         return std::fabs(contrast) > 1e-6f ||
@@ -303,10 +393,41 @@ struct PrimaryGradeRef {
                std::fabs(whites) > 1e-6f ||
                std::fabs(blacks) > 1e-6f ||
                std::fabs(saturation) > 1e-6f ||
-               std::fabs(vibrance) > 1e-6f;
+               std::fabs(vibrance) > 1e-6f ||
+               has_wheels() ||
+               has_curves();
     }
     bool is_identity() const { return !has_linear_pre() && !has_primary(); }
 };
+
+inline bool ref_parse_curve_points(const std::string &raw, ToneCurveRef &out) {
+    out = ToneCurveRef{};
+    if (raw.empty()) return true;
+    std::vector<std::pair<float, float>> pts;
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        const size_t comma = raw.find(',', pos);
+        const std::string tok = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+        const size_t colon = tok.find(':');
+        if (colon == std::string::npos) return false;
+        const std::string xs = tok.substr(0, colon);
+        const std::string ys = tok.substr(colon + 1);
+        char *ex = nullptr, *ey = nullptr;
+        const float x = std::strtof(xs.c_str(), &ex);
+        const float y = std::strtof(ys.c_str(), &ey);
+        if (ex == xs.c_str() || *ex != '\0' || ey == ys.c_str() || *ey != '\0' ||
+            !std::isfinite(x) || !std::isfinite(y)) return false;
+        const float xc = std::clamp(x, 0.0f, 1.0f);
+        const float yc = std::clamp(y, 0.0f, 1.0f);
+        if (!pts.empty() && xc <= pts.back().first + 1e-4f) return false;
+        pts.push_back({xc, yc});
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (pts.size() < 2 || pts.size() > 8) return false;
+    out.points = std::move(pts);
+    return true;
+}
 
 inline bool ref_parse_grade_spec(const std::string &spec, PrimaryGradeRef &out) {
     out = PrimaryGradeRef{};
@@ -314,20 +435,42 @@ inline bool ref_parse_grade_spec(const std::string &spec, PrimaryGradeRef &out) 
     if (first == std::string::npos) return true;
     const size_t last = spec.find_last_not_of(" \t\r\n");
     std::string s = spec.substr(first, last - first + 1);
+
+    std::vector<std::string> sections;
+    {
+        size_t pos = 0;
+        while (true) {
+            const size_t semi = s.find(';', pos);
+            if (semi == std::string::npos) {
+                sections.push_back(s.substr(pos));
+                break;
+            }
+            sections.push_back(s.substr(pos, semi - pos));
+            pos = semi + 1;
+        }
+    }
+
+    const std::string &head = sections[0];
     std::vector<std::string> parts;
     size_t pos = 0;
     while (true) {
-        const size_t comma = s.find(',', pos);
+        const size_t comma = head.find(',', pos);
         if (comma == std::string::npos) {
-            parts.push_back(s.substr(pos));
+            parts.push_back(head.substr(pos));
             break;
         }
-        parts.push_back(s.substr(pos, comma - pos));
+        parts.push_back(head.substr(pos, comma - pos));
         pos = comma + 1;
     }
-    if (parts.size() != 12 || parts[0] != "v1") return false;
-    float v[11] = {};
-    for (int i = 0; i < 11; ++i) {
+    const bool is_v1 = (!parts.empty() && parts[0] == "v1");
+    const bool is_v2 = (!parts.empty() && parts[0] == "v2");
+    if ((!is_v1 && !is_v2) || (is_v1 && parts.size() != 12) || (is_v2 && parts.size() != 24)) {
+        return false;
+    }
+    if (is_v1 && sections.size() > 1) return false;
+    const int nvals = is_v2 ? 23 : 11;
+    float v[23] = {};
+    for (int i = 0; i < nvals; ++i) {
         char *end = nullptr;
         const float x = std::strtof(parts[i + 1].c_str(), &end);
         if (end == parts[i + 1].c_str() || *end != '\0' || !std::isfinite(x)) return false;
@@ -344,7 +487,34 @@ inline bool ref_parse_grade_spec(const std::string &spec, PrimaryGradeRef &out) 
     out.blacks      = std::clamp(v[8], -100.0f, 100.0f);
     out.saturation  = std::clamp(v[9], -100.0f, 100.0f);
     out.vibrance    = std::clamp(v[10], -100.0f, 100.0f);
+    if (is_v2) {
+        out.lift  = {std::clamp(v[11], -1.0f, 1.0f), std::clamp(v[12], -1.0f, 1.0f), std::clamp(v[13], -1.0f, 1.0f), std::clamp(v[14], -1.0f, 1.0f)};
+        out.gamma = {std::clamp(v[15], -1.0f, 1.0f), std::clamp(v[16], -1.0f, 1.0f), std::clamp(v[17], -1.0f, 1.0f), std::clamp(v[18], -1.0f, 1.0f)};
+        out.gain  = {std::clamp(v[19], -1.0f, 1.0f), std::clamp(v[20], -1.0f, 1.0f), std::clamp(v[21], -1.0f, 1.0f), std::clamp(v[22], -1.0f, 1.0f)};
+        for (size_t si = 1; si < sections.size(); ++si) {
+            const std::string &sec = sections[si];
+            if (sec.empty()) continue;
+            const size_t eq = sec.find('=');
+            if (eq == std::string::npos) return false;
+            const std::string key = sec.substr(0, eq);
+            const std::string val = sec.substr(eq + 1);
+            ToneCurveRef curve;
+            if (!ref_parse_curve_points(val, curve)) return false;
+            if (key == "L") out.curve_master = std::move(curve);
+            else if (key == "R") out.curve_r = std::move(curve);
+            else if (key == "G") out.curve_g = std::move(curve);
+            else if (key == "B") out.curve_b = std::move(curve);
+            else return false;
+        }
+    }
     return true;
+}
+
+inline float ref_sample_lut256(const std::vector<float> &lut, float x) {
+    const float f = std::clamp(x, 0.0f, 1.0f) * 255.0f;
+    const size_t i0 = std::min<size_t>(254u, static_cast<size_t>(std::floor(f)));
+    const float t = f - static_cast<float>(i0);
+    return std::clamp(lut[i0] + (lut[i0 + 1] - lut[i0]) * t, 0.0f, 1.0f);
 }
 
 inline float ref_inverse_apple_log_f32(float p) {
@@ -432,6 +602,31 @@ inline Rgb3f ref_apply_primary_grade(Rgb3f rgb, const PrimaryGradeRef &gr) {
             g = std::clamp(g * scale, 0.0f, 1.0f);
             b = std::clamp(b * scale, 0.0f, 1.0f);
         }
+    }
+
+    if (gr.has_wheels()) {
+        const float lr = (gr.lift.r + gr.lift.y) * 0.25f;
+        const float lg = (gr.lift.g + gr.lift.y) * 0.25f;
+        const float lb = (gr.lift.b + gr.lift.y) * 0.25f;
+        const float er = std::exp2(-(gr.gamma.r + gr.gamma.y) * 0.9f);
+        const float eg = std::exp2(-(gr.gamma.g + gr.gamma.y) * 0.9f);
+        const float eb = std::exp2(-(gr.gamma.b + gr.gamma.y) * 0.9f);
+        const float mr = std::max(0.0f, 1.0f + (gr.gain.r + gr.gain.y) * 0.65f);
+        const float mg = std::max(0.0f, 1.0f + (gr.gain.g + gr.gain.y) * 0.65f);
+        const float mb = std::max(0.0f, 1.0f + (gr.gain.b + gr.gain.y) * 0.65f);
+        r = std::clamp(std::pow(std::max(r * mr + lr * (1.0f - r), 0.0f), er), 0.0f, 1.0f);
+        g = std::clamp(std::pow(std::max(g * mg + lg * (1.0f - g), 0.0f), eg), 0.0f, 1.0f);
+        b = std::clamp(std::pow(std::max(b * mb + lb * (1.0f - b), 0.0f), eb), 0.0f, 1.0f);
+    }
+
+    if (gr.has_curves()) {
+        const auto m_lut = gr.curve_master.sample_table_256();
+        const auto r_lut = gr.curve_r.sample_table_256();
+        const auto g_lut = gr.curve_g.sample_table_256();
+        const auto b_lut = gr.curve_b.sample_table_256();
+        r = ref_sample_lut256(r_lut, ref_sample_lut256(m_lut, r));
+        g = ref_sample_lut256(g_lut, ref_sample_lut256(m_lut, g));
+        b = ref_sample_lut256(b_lut, ref_sample_lut256(m_lut, b));
     }
 
     const float sat = std::clamp(gr.saturation, -100.0f, 100.0f) * 0.01f;

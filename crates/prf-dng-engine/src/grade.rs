@@ -38,8 +38,214 @@ impl GradeInputSpace {
     }
 }
 
-/// Primary color grading recipe (versioned spec `v1` with 11 floats).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 3-way color wheel offset (Lift / Gamma / Gain).
+/// Each component is normalized to `[-1.0, +1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WheelValue {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub y: f32,
+}
+
+impl WheelValue {
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.r.abs() <= 1e-5 && self.g.abs() <= 1e-5 && self.b.abs() <= 1e-5 && self.y.abs() <= 1e-5
+    }
+
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| {
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            r: clean(self.r),
+            g: clean(self.g),
+            b: clean(self.b),
+            y: clean(self.y),
+        }
+    }
+}
+
+/// Monotone cubic Hermite (Fritsch-Carlson) tone curve with 2..=8 control points in `[0, 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToneCurve {
+    pub points: Vec<[f32; 2]>,
+}
+
+impl Default for ToneCurve {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl ToneCurve {
+    pub fn identity() -> Self {
+        Self {
+            points: vec![[0.0, 0.0], [1.0, 1.0]],
+        }
+    }
+
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.points.len() == 2
+            && (self.points[0][0] - 0.0).abs() <= 1e-4
+            && (self.points[0][1] - 0.0).abs() <= 1e-4
+            && (self.points[1][0] - 1.0).abs() <= 1e-4
+            && (self.points[1][1] - 1.0).abs() <= 1e-4
+    }
+
+    /// Normalize/validate control points (2..=8, finite, clamped to `[0, 1]`, strictly increasing x).
+    pub fn parse_points(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Ok(Self::identity());
+        }
+        let mut pts: Vec<[f32; 2]> = Vec::new();
+        for tok in s.split(',') {
+            let pair: Vec<&str> = tok.trim().split(':').collect();
+            if pair.len() != 2 {
+                return Err(EngineError::invalid(format!(
+                    "Invalid curve point '{tok}' (expected x:y)"
+                )));
+            }
+            let x: f32 = pair[0]
+                .trim()
+                .parse()
+                .map_err(|_| EngineError::invalid(format!("Invalid curve x in '{tok}'")))?;
+            let y: f32 = pair[1]
+                .trim()
+                .parse()
+                .map_err(|_| EngineError::invalid(format!("Invalid curve y in '{tok}'")))?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(EngineError::invalid("Non-finite curve control point"));
+            }
+            let xc = x.clamp(0.0, 1.0);
+            let yc = y.clamp(0.0, 1.0);
+            if let Some(&prev) = pts.last() {
+                if xc <= prev[0] + 1e-4 {
+                    return Err(EngineError::invalid(
+                        "Curve control points must have strictly increasing x",
+                    ));
+                }
+            }
+            pts.push([xc, yc]);
+        }
+        if !(2..=8).contains(&pts.len()) {
+            return Err(EngineError::invalid(format!(
+                "Curve must have 2..=8 points, got {}",
+                pts.len()
+            )));
+        }
+        Ok(Self { points: pts })
+    }
+
+    pub fn format_points(&self) -> String {
+        self.points
+            .iter()
+            .map(|p| format!("{:.4}:{:.4}", p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Evaluate Fritsch-Carlson monotone cubic Hermite spline (zero overshoot / ringing).
+    pub fn sample_table_256(&self) -> [f32; 256] {
+        let mut lut = [0.0f32; 256];
+        if self.is_identity() || self.points.len() < 2 {
+            for (i, v) in lut.iter_mut().enumerate() {
+                *v = i as f32 / 255.0;
+            }
+            return lut;
+        }
+        let pts = &self.points;
+        let n = pts.len();
+        let mut deltas = vec![0.0f32; n - 1];
+        for i in 0..n - 1 {
+            let dx = (pts[i + 1][0] - pts[i][0]).max(1e-6);
+            deltas[i] = (pts[i + 1][1] - pts[i][1]) / dx;
+        }
+        let mut m = vec![0.0f32; n];
+        m[0] = deltas[0];
+        m[n - 1] = deltas[n - 2];
+        for i in 1..n - 1 {
+            if deltas[i - 1] * deltas[i] <= 0.0 {
+                m[i] = 0.0;
+            } else {
+                m[i] = 0.5 * (deltas[i - 1] + deltas[i]);
+            }
+        }
+        for i in 0..n - 1 {
+            if deltas[i].abs() < 1e-6 {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
+            } else {
+                let a = m[i] / deltas[i];
+                let b = m[i + 1] / deltas[i];
+                let s2 = a * a + b * b;
+                if s2 > 9.0 {
+                    let tau = 3.0 / s2.sqrt();
+                    m[i] = tau * a * deltas[i];
+                    m[i + 1] = tau * b * deltas[i];
+                }
+            }
+        }
+
+        let mut seg = 0usize;
+        for (i, out) in lut.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            if x <= pts[0][0] {
+                *out = pts[0][1].clamp(0.0, 1.0);
+                continue;
+            }
+            if x >= pts[n - 1][0] {
+                *out = pts[n - 1][1].clamp(0.0, 1.0);
+                continue;
+            }
+            while seg + 1 < n - 1 && x > pts[seg + 1][0] {
+                seg += 1;
+            }
+            let h = (pts[seg + 1][0] - pts[seg][0]).max(1e-6);
+            let t = ((x - pts[seg][0]) / h).clamp(0.0, 1.0);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            let y =
+                h00 * pts[seg][1] + h10 * h * m[seg] + h01 * pts[seg + 1][1] + h11 * h * m[seg + 1];
+            *out = y.clamp(0.0, 1.0);
+        }
+        lut
+    }
+}
+
+/// 4-channel working-space tone curves (`Master / Luma`, `R`, `G`, `B`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToneCurves {
+    pub master: ToneCurve,
+    pub red: ToneCurve,
+    pub green: ToneCurve,
+    pub blue: ToneCurve,
+}
+
+impl ToneCurves {
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.master.is_identity()
+            && self.red.is_identity()
+            && self.green.is_identity()
+            && self.blue.is_identity()
+    }
+}
+
+/// Primary + Secondary color grading recipe (supports `v1` 11-field and `v2` LGG + Curves).
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorGrade {
     /// Exposure adjustment in EV stops (`-4.0 .. +4.0`).
     pub exposure_ev: f32,
@@ -63,6 +269,14 @@ pub struct ColorGrade {
     pub saturation: f32,
     /// Skin-tone-protecting vibrance (`-100.0 .. +100.0`).
     pub vibrance: f32,
+    /// ColorGrade v2: Shadow Lift color wheel (`[-1, +1]`).
+    pub lift: WheelValue,
+    /// ColorGrade v2: Midtone Gamma color wheel (`[-1, +1]`).
+    pub gamma: WheelValue,
+    /// ColorGrade v2: Highlight Gain color wheel (`[-1, +1]`).
+    pub gain: WheelValue,
+    /// ColorGrade v2: Master/R/G/B monotone cubic Hermite curves.
+    pub curves: ToneCurves,
 }
 
 impl Default for ColorGrade {
@@ -79,6 +293,10 @@ impl Default for ColorGrade {
             blacks: 0.0,
             saturation: 0.0,
             vibrance: 0.0,
+            lift: WheelValue::default(),
+            gamma: WheelValue::default(),
+            gain: WheelValue::default(),
+            curves: ToneCurves::default(),
         }
     }
 }
@@ -90,7 +308,22 @@ impl ColorGrade {
         self.exposure_ev.abs() > 1e-6 || self.temperature.abs() > 1e-6 || self.tint.abs() > 1e-6
     }
 
-    /// True when Stage 2 (working-space primary grading) has any non-zero effect.
+    #[inline]
+    pub fn has_wheels(&self) -> bool {
+        !self.lift.is_identity() || !self.gamma.is_identity() || !self.gain.is_identity()
+    }
+
+    #[inline]
+    pub fn has_curves(&self) -> bool {
+        !self.curves.is_identity()
+    }
+
+    #[inline]
+    pub fn has_v2(&self) -> bool {
+        self.has_wheels() || self.has_curves()
+    }
+
+    /// True when Stage 2 (working-space primary + LGG + curves) has any non-zero effect.
     #[inline]
     pub fn has_primary(&self) -> bool {
         self.contrast.abs() > 1e-6
@@ -100,6 +333,7 @@ impl ColorGrade {
             || self.blacks.abs() > 1e-6
             || self.saturation.abs() > 1e-6
             || self.vibrance.abs() > 1e-6
+            || self.has_v2()
     }
 
     /// True when all grading adjustments are no-ops.
@@ -129,36 +363,50 @@ impl ColorGrade {
             blacks: clean(self.blacks, -100.0, 100.0, 0.0),
             saturation: clean(self.saturation, -100.0, 100.0, 0.0),
             vibrance: clean(self.vibrance, -100.0, 100.0, 0.0),
+            lift: self.lift.sanitized(),
+            gamma: self.gamma.sanitized(),
+            gain: self.gain.sanitized(),
+            curves: self.curves,
         }
     }
 
     /// Parse versioned spec string:
-    /// `v1,<ev>,<temp>,<tint>,<contrast>,<pivot>,<highlights>,<shadows>,<whites>,<blacks>,<sat>,<vib>`.
+    /// * `v1,<11 floats>`
+    /// * `v2,<11 floats>,<lift r,g,b,y>,<gamma r,g,b,y>,<gain r,g,b,y>[;L=...][;R=...][;G=...][;B=...]`
+    ///
     /// Empty string parses as identity default.
     pub fn parse_spec(spec: &str) -> Result<Self> {
         let s = spec.trim();
         if s.is_empty() {
             return Ok(Self::default());
         }
-        let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
-        if parts.len() != 12 || parts[0] != "v1" {
+        let mut sections = s.split(';');
+        let head = sections.next().unwrap_or("").trim();
+        let parts: Vec<&str> = head.split(',').map(|p| p.trim()).collect();
+        let is_v1 = parts.first() == Some(&"v1");
+        let is_v2 = parts.first() == Some(&"v2");
+        if (!is_v1 && !is_v2) || (is_v1 && parts.len() != 12) || (is_v2 && parts.len() != 24) {
             return Err(EngineError::invalid(format!(
-                "Invalid grade spec (expected v1 + 11 floats): '{s}'"
+                "Invalid grade spec (expected v1+11 or v2+23 floats): '{s}'"
             )));
         }
-        let mut vals = [0.0f32; 11];
-        for (i, tok) in parts[1..].iter().enumerate() {
+        let parse_f32 = |idx: usize, tok: &str| -> Result<f32> {
             let v: f32 = tok.parse().map_err(|_| {
-                EngineError::invalid(format!("Invalid float at grade field {i}: '{tok}'"))
+                EngineError::invalid(format!("Invalid float at grade field {idx}: '{tok}'"))
             })?;
             if !v.is_finite() {
                 return Err(EngineError::invalid(format!(
-                    "Non-finite float at grade field {i}"
+                    "Non-finite float at grade field {idx}"
                 )));
             }
-            vals[i] = v;
+            Ok(v)
+        };
+        let mut vals = [0.0f32; 23];
+        let count = if is_v2 { 23 } else { 11 };
+        for i in 0..count {
+            vals[i] = parse_f32(i, parts[i + 1])?;
         }
-        Ok(Self {
+        let mut g = Self {
             exposure_ev: vals[0],
             temperature: vals[1],
             tint: vals[2],
@@ -170,15 +418,90 @@ impl ColorGrade {
             blacks: vals[8],
             saturation: vals[9],
             vibrance: vals[10],
+            lift: if is_v2 {
+                WheelValue {
+                    r: vals[11],
+                    g: vals[12],
+                    b: vals[13],
+                    y: vals[14],
+                }
+            } else {
+                WheelValue::default()
+            },
+            gamma: if is_v2 {
+                WheelValue {
+                    r: vals[15],
+                    g: vals[16],
+                    b: vals[17],
+                    y: vals[18],
+                }
+            } else {
+                WheelValue::default()
+            },
+            gain: if is_v2 {
+                WheelValue {
+                    r: vals[19],
+                    g: vals[20],
+                    b: vals[21],
+                    y: vals[22],
+                }
+            } else {
+                WheelValue::default()
+            },
+            curves: ToneCurves::default(),
+        };
+        if is_v1 && sections.next().is_some() {
+            return Err(EngineError::invalid(
+                "v1 grade spec must not contain curves",
+            ));
         }
-        .sanitized())
+        if is_v2 {
+            for sec in sections {
+                let sec = sec.trim();
+                if sec.is_empty() {
+                    continue;
+                }
+                let (k, v) = sec.split_once('=').ok_or_else(|| {
+                    EngineError::invalid(format!("Invalid grade curve section '{sec}'"))
+                })?;
+                let curve = ToneCurve::parse_points(v)?;
+                match k.trim() {
+                    "L" => g.curves.master = curve,
+                    "R" => g.curves.red = curve,
+                    "G" => g.curves.green = curve,
+                    "B" => g.curves.blue = curve,
+                    other => {
+                        return Err(EngineError::invalid(format!(
+                            "Unknown grade curve channel '{other}'"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(g.sanitized())
     }
 
-    /// Serialize into canonical `v1,...` spec string.
+    /// Serialize into canonical `v1,...` (when LGG/curves are identity) or `v2,...`.
     pub fn to_spec(&self) -> String {
-        let g = self.sanitized();
-        format!(
-            "v1,{:.4},{:.2},{:.2},{:.2},{:.4},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+        let g = self.clone().sanitized();
+        if !g.has_v2() {
+            return format!(
+                "v1,{:.4},{:.2},{:.2},{:.2},{:.4},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                g.exposure_ev,
+                g.temperature,
+                g.tint,
+                g.contrast,
+                g.pivot,
+                g.highlights,
+                g.shadows,
+                g.whites,
+                g.blacks,
+                g.saturation,
+                g.vibrance
+            );
+        }
+        let mut out = format!(
+            "v2,{:.4},{:.2},{:.2},{:.2},{:.4},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
             g.exposure_ev,
             g.temperature,
             g.tint,
@@ -189,8 +512,24 @@ impl ColorGrade {
             g.whites,
             g.blacks,
             g.saturation,
-            g.vibrance
-        )
+            g.vibrance,
+            g.lift.r, g.lift.g, g.lift.b, g.lift.y,
+            g.gamma.r, g.gamma.g, g.gamma.b, g.gamma.y,
+            g.gain.r, g.gain.g, g.gain.b, g.gain.y,
+        );
+        if !g.curves.master.is_identity() {
+            let _ = write!(out, ";L={}", g.curves.master.format_points());
+        }
+        if !g.curves.red.is_identity() {
+            let _ = write!(out, ";R={}", g.curves.red.format_points());
+        }
+        if !g.curves.green.is_identity() {
+            let _ = write!(out, ";G={}", g.curves.green.format_points());
+        }
+        if !g.curves.blue.is_identity() {
+            let _ = write!(out, ";B={}", g.curves.blue.format_points());
+        }
+        out
     }
 
     /// Luminance-normalized linear white balance multipliers `[R, G, B]` for `(temperature, tint)`.
@@ -270,6 +609,48 @@ impl ColorGrade {
                 g = (g * scale).clamp(0.0, 1.0);
                 b = (b * scale).clamp(0.0, 1.0);
             }
+        }
+
+        // 3b. ColorGrade v2: Lift / Gamma / Gain (white-point anchored lift).
+        if self.has_wheels() {
+            let l_rgb = [
+                (self.lift.r + self.lift.y) * 0.25,
+                (self.lift.g + self.lift.y) * 0.25,
+                (self.lift.b + self.lift.y) * 0.25,
+            ];
+            let g_exp = [
+                (-(self.gamma.r + self.gamma.y) * 0.9).exp2(),
+                (-(self.gamma.g + self.gamma.y) * 0.9).exp2(),
+                (-(self.gamma.b + self.gamma.y) * 0.9).exp2(),
+            ];
+            let gn_mul = [
+                (1.0 + (self.gain.r + self.gain.y) * 0.65).max(0.0),
+                (1.0 + (self.gain.g + self.gain.y) * 0.65).max(0.0),
+                (1.0 + (self.gain.b + self.gain.y) * 0.65).max(0.0),
+            ];
+            r = (r * gn_mul[0] + l_rgb[0] * (1.0 - r))
+                .max(0.0)
+                .powf(g_exp[0])
+                .clamp(0.0, 1.0);
+            g = (g * gn_mul[1] + l_rgb[1] * (1.0 - g))
+                .max(0.0)
+                .powf(g_exp[1])
+                .clamp(0.0, 1.0);
+            b = (b * gn_mul[2] + l_rgb[2] * (1.0 - b))
+                .max(0.0)
+                .powf(g_exp[2])
+                .clamp(0.0, 1.0);
+        }
+
+        // 3c. ColorGrade v2: Monotone Cubic Hermite Tone Curves (Master -> R/G/B).
+        if self.has_curves() {
+            let m_lut = self.curves.master.sample_table_256();
+            let r_lut = self.curves.red.sample_table_256();
+            let g_lut = self.curves.green.sample_table_256();
+            let b_lut = self.curves.blue.sample_table_256();
+            r = sample_lut256_linear(&r_lut, sample_lut256_linear(&m_lut, r));
+            g = sample_lut256_linear(&g_lut, sample_lut256_linear(&m_lut, g));
+            b = sample_lut256_linear(&b_lut, sample_lut256_linear(&m_lut, b));
         }
 
         // 4. Saturation & skin-tone-protecting Vibrance.
@@ -380,7 +761,7 @@ impl ColorGrade {
                 "Invalid composite LUT grid_size={grid_size} (expected 2..=65)"
             )));
         }
-        let g = self.sanitized();
+        let g = self.clone().sanitized();
         let li = lut_intensity.clamp(0.0, 1.0);
         let n = grid_size;
         let inv = 1.0f32 / (n - 1) as f32;
@@ -406,6 +787,14 @@ impl ColorGrade {
 
         CubeLut3D::from_entries(n, entries)
     }
+}
+
+#[inline(always)]
+fn sample_lut256_linear(lut: &[f32; 256], x: f32) -> f32 {
+    let f = x.clamp(0.0, 1.0) * 255.0;
+    let i0 = (f.floor() as usize).min(254);
+    let t = f - i0 as f32;
+    (lut[i0] + (lut[i0 + 1] - lut[i0]) * t).clamp(0.0, 1.0)
 }
 
 #[inline(always)]
@@ -645,6 +1034,7 @@ mod tests {
             blacks: -12.0,
             saturation: 15.0,
             vibrance: 20.0,
+            ..Default::default()
         };
         let spec = g.to_spec();
         let parsed = ColorGrade::parse_spec(&spec).expect("parse valid spec");
@@ -739,6 +1129,7 @@ mod tests {
             blacks: -5.0,
             saturation: 12.0,
             vibrance: 18.0,
+            ..Default::default()
         };
 
         // 1. Bake 65^3 composite LUT and verify high PSNR against direct evaluation.
@@ -833,6 +1224,7 @@ mod tests {
             blacks: -4.0,
             saturation: 10.0,
             vibrance: 12.0,
+            ..Default::default()
         };
         let gspec_c = CString::new(grade.to_spec()).unwrap();
         let mut parsed = PrfRsGrade {
@@ -1036,6 +1428,90 @@ mod tests {
                 alog[i],
                 exp_alog[i]
             );
+        }
+    }
+
+    #[test]
+    fn v2_wheels_curves_roundtrip_and_golden_probe() {
+        let g = ColorGrade {
+            exposure_ev: 0.25,
+            contrast: 12.0,
+            pivot: 0.435,
+            lift: WheelValue {
+                r: -0.15,
+                g: 0.02,
+                b: 0.18,
+                y: 0.05,
+            },
+            gamma: WheelValue {
+                r: 0.06,
+                g: 0.0,
+                b: -0.04,
+                y: 0.10,
+            },
+            gain: WheelValue {
+                r: 0.20,
+                g: 0.05,
+                b: -0.12,
+                y: 0.08,
+            },
+            curves: ToneCurves {
+                master: ToneCurve {
+                    points: vec![[0.0, 0.04], [0.25, 0.20], [0.75, 0.82], [1.0, 0.96]],
+                },
+                red: ToneCurve {
+                    points: vec![[0.0, 0.0], [0.5, 0.56], [1.0, 1.0]],
+                },
+                green: ToneCurve::identity(),
+                blue: ToneCurve {
+                    points: vec![[0.0, 0.03], [0.5, 0.46], [1.0, 0.98]],
+                },
+            },
+            ..Default::default()
+        };
+
+        // Emits v2 and omits identity G curve
+        let spec = g.to_spec();
+        assert!(spec.starts_with("v2,"));
+        assert!(spec.contains(";L="));
+        assert!(spec.contains(";R="));
+        assert!(!spec.contains(";G="));
+        assert!(spec.contains(";B="));
+
+        let parsed = ColorGrade::parse_spec(&spec).expect("parse v2 spec");
+        assert!((parsed.lift.b - 0.18).abs() < 1e-4);
+        assert!((parsed.gamma.y - 0.10).abs() < 1e-4);
+        assert!((parsed.gain.r - 0.20).abs() < 1e-4);
+        assert_eq!(parsed.curves.master.points.len(), 4);
+        assert!(parsed.curves.green.is_identity());
+
+        // Strict rejection of malformed v2 specs
+        assert!(ColorGrade::parse_spec("v2,0,0,0,0,0.435,0,0,0,0,0,0").is_err());
+        assert!(ColorGrade::parse_spec(&format!("{spec};X=0:0,1:1")).is_err());
+        assert!(ColorGrade::parse_spec(&format!("{spec};G=0.5:0.5,0.2:0.2")).is_err());
+
+        // White-point anchor check for Lift alone
+        let lift_only = ColorGrade {
+            lift: WheelValue {
+                r: 0.4,
+                g: -0.2,
+                b: 0.6,
+                y: 0.1,
+            },
+            ..Default::default()
+        };
+        let white = lift_only.apply_primary([1.0, 1.0, 1.0]);
+        assert_eq!(white, [1.0, 1.0, 1.0]);
+
+        // Locked cross-layer golden vector (mirrored in scripts/test-gpu-parity.sh)
+        let probe = [0.42f32, 0.51f32, 0.33f32];
+        let out_srgb = g.apply_full(probe, GradeInputSpace::SrgbGamma, None, 0.0);
+        let out_alog = g.apply_full(probe, GradeInputSpace::AppleLog, None, 0.0);
+        let exp_srgb = [0.65056f32, 0.69573f32, 0.33634f32];
+        let exp_alog = [0.62623f32, 0.66554f32, 0.32583f32];
+        for i in 0..3 {
+            assert!((out_srgb[i] - exp_srgb[i]).abs() < 1e-4);
+            assert!((out_alog[i] - exp_alog[i]).abs() < 1e-4);
         }
     }
 

@@ -372,8 +372,32 @@ static void test_primary_grade_and_composite_lut_parity(const std::string &root)
     assert(std::fabs(out_alog.r - 0.45501f) < 1e-4f &&
            std::fabs(out_alog.g - 0.60441f) < 1e-4f &&
            std::fabs(out_alog.b - 0.26742f) < 1e-4f);
-    std::printf("[ok] cross-layer golden probe matches Rust grade.rs within 1e-4: srgb=(%.5f,%.5f,%.5f) applelog=(%.5f,%.5f,%.5f)\n",
-                out_srgb.r, out_srgb.g, out_srgb.b, out_alog.r, out_alog.g, out_alog.b);
+    // 6) ColorGrade v2: Lift/Gamma/Gain + Fritsch-Carlson curves cross-layer parity vs Rust
+    PrimaryGradeRef v2{};
+    const std::string v2_spec =
+        "v2,0.2500,0.00,0.00,12.00,0.4350,0.00,0.00,0.00,0.00,0.00,0.00,"
+        "-0.1500,0.0200,0.1800,0.0500,"
+        "0.0600,0.0000,-0.0400,0.1000,"
+        "0.2000,0.0500,-0.1200,0.0800;"
+        "L=0.0000:0.0400,0.2500:0.2000,0.7500:0.8200,1.0000:0.9600;"
+        "R=0.0000:0.0000,0.5000:0.5600,1.0000:1.0000;"
+        "B=0.0000:0.0300,0.5000:0.4600,1.0000:0.9800";
+    assert(ref_parse_grade_spec(v2_spec, v2));
+    assert(v2.has_wheels() && v2.has_curves());
+    assert(!ref_parse_grade_spec(v2_spec + ";X=0:0,1:1", v2));
+    assert(!ref_parse_grade_spec(v2_spec + ";G=0.5:0.5,0.2:0.2", v2));
+    assert(ref_parse_grade_spec(v2_spec, v2));
+
+    const Rgb3f v2_srgb = ref_eval_full_grade_pixel(probe, v2, GradeInputSpaceRef::kSrgbGamma, nullptr, 0.0f);
+    const Rgb3f v2_alog = ref_eval_full_grade_pixel(probe, v2, GradeInputSpaceRef::kAppleLog, nullptr, 0.0f);
+    assert(std::fabs(v2_srgb.r - 0.65056f) < 1e-4f &&
+           std::fabs(v2_srgb.g - 0.69573f) < 1e-4f &&
+           std::fabs(v2_srgb.b - 0.33634f) < 1e-4f);
+    assert(std::fabs(v2_alog.r - 0.62623f) < 1e-4f &&
+           std::fabs(v2_alog.g - 0.66554f) < 1e-4f &&
+           std::fabs(v2_alog.b - 0.32583f) < 1e-4f);
+    std::printf("[ok] ColorGrade v2 (LGG + curves) golden probe matches Rust grade.rs within 1e-4: srgb=(%.5f,%.5f,%.5f) applelog=(%.5f,%.5f,%.5f)\n",
+                v2_srgb.r, v2_srgb.g, v2_srgb.b, v2_alog.r, v2_alog.g, v2_alog.b);
 }
 
 int main(int argc, char **argv) {
