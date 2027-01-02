@@ -134,8 +134,20 @@ bash scripts/check-contracts.sh
 ```
 
 代码是契约的唯一真源:`docs/INTERFACES.md` 是它的投影。该脚本核对 JNI 入口数(10 个)、
-CMake 源清单(4 个 `.cpp`,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
+CMake 源清单(11 个 `.cpp`,含 transcode 按职责拆分的子单元,禁止静态链接 API 26+ 图形/媒体库)、FFmpeg 运行库清单(7 个,含 `postproc`)、
 ProRes profile「按名取」有无回潮、spec 键(36 个,含 Studio 扩展键 `trim`/`crop`/`xform`/`speed`/`grade`/`again`/`tonemap`/`fx`/`amap`)是否与 `strspec.h`/§3 表一致 —— 任一不符即退出码 1,防文档再次漂移。
+
+### 3.5 测试与 CI 门禁
+
+- **纯 JVM 单测**：`./gradlew :app:testDebugUnitTest`（`app/src/test`，覆盖 data/engine/studio 逻辑）
+- **宿主 C++/着色器门禁**：`scripts/test-host-cpp.sh`、`test-gpu-parity.sh`、`test-hw-encoder.sh`、`test-m34-bridge.sh`（ASan/UBSan）
+- **Rust 引擎**：`cd crates/prf-dng-engine && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --release`
+- **设备端端到端冒烟**：`app/src/androidTest/java/com/proresforge/app/NativeTranscodeSmokeTest.kt`
+  —— 用 1 秒样例 `smoke_1s.mp4` 在设备/模拟器上真实跑通 `nativeInfo` → `SpecBuilder.buildSpec` → `FFmpeg.nativeRun` → 输出 ISO BMFF/`nativeInfo` 复探 → 暂存文件清理；
+  在 x86_64 模拟器上执行：`./gradlew :app:connectedDebugAndroidTest -PprfEmulatorX8664=true`
+- **CI（`.github/workflows/ci.yml`）** 在 push/PR 上跑：契约自检、中英 strings parity、宿主 C++ ASan/UBSan、shellcheck/actionlint、SPIR-V 哈希校验、JVM 单测、Rust fmt/clippy/test（含 qemu-aarch64 NEON parity），以及
+  `android-native-smoke`（缓存或交叉编译 arm64-v8a + armeabi-v7a + x86_64 的 FFmpeg/Rust 预编译产物 → `:app:assembleDebug :app:assembleDebugAndroidTest -PprfEmulatorX8664=true` 真正编译 CMake native 并打包 APK → x86_64 KVM 模拟器运行 instrumentation 冒烟）。
+  其中 `-PprfEmulatorX8664=true` 只把本次构建的 ABI 过滤切到 `x86_64`，发布构建仍固定 `arm64-v8a + armeabi-v7a`。
 
 ## 4. 使用
 
@@ -169,9 +181,13 @@ ProResForge/
    └─ src/main/
       ├─ AndroidManifest.xml
       ├─ cpp/
-      │  ├─ CMakeLists.txt        # 4 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
+      │  ├─ CMakeLists.txt        # 11 .cpp + FFmpeg + Rust 静态引擎链接;详见契约 §6/§12
       │  ├─ native-lib.cpp        # JNI 入口(10 个函数,契约 §2,含 Studio 会话句柄表)
-      │  ├─ transcode.cpp/.h      # 转码管线 + 裁剪/构图/变速/调色/音频 DSP + Hable/FilmFx + 多轨 amap
+      │  ├─ transcode.cpp/.h      # run_transcode 主流程 + 取消状态/小工具/DNG 并行定参
+      │  ├─ transcode_internal.h  # 拆分单元共享内部类型与声明
+      │  ├─ transcode_io.cpp · transcode_faststart.cpp   # fd/内存 AVIO · MP4/MOV moov 前置
+      │  ├─ transcode_encoder.cpp · transcode_filter.cpp # 编码器 fallback · filtergraph/Hable/FilmFx
+      │  ├─ transcode_pipe.cpp · transcode_audio.cpp · transcode_raw.cpp # 视频管线 · 音频管线 · Rust RAW 辅助
       │  ├─ preview.cpp/.h        # JPEG 抽帧预览 + Studio 常驻 RGBA16F 解码会话
       │  ├─ hw_encoder.cpp/.h     # AMediaCodec Surface 硬件编码器(dlopen)
       │  ├─ strspec.h             # spec k=v 解析 + 36 键清单(契约 §3)
@@ -181,8 +197,9 @@ ProResForge/
       │  ├─ dngframeq.h           # 跨线程帧队列
       │  └─ prebuilt/             # FFmpeg + Rust 交叉编译产物(.gitignore 不入库)
       │                             #   版本 pin/BUILDINFO 见 prebuilt/README.md
+      ├─ androidTest/             # 设备端端到端冒烟(NativeTranscodeSmokeTest + 1 秒样例 mp4)
       ├─ java/com/proresforge/app/
-      │  ├─ MainActivity.kt · ui/(Home/Studio/Jobs/History/ViewModel/theme)
+      │  ├─ MainActivity.kt · ui/(Home/Studio*/Jobs/History/ViewModel/theme)
       │  ├─ studio/{StudioGlRenderer,HwVideoPlayer,NativeRawPlayer,ScopeCalculator,AudioWaveformExtractor}.kt
       │  ├─ engine/{FFmpeg,SpecBuilder,JobBus,TranscodeService,Notifications}.kt
       │  └─ data/{model,EditModel,RecipeSidecar,FormatCatalog,MediaProbe,LutFile,JobStore,OutputDir,SettingsStore}.kt

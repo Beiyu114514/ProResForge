@@ -73,10 +73,14 @@ if [[ -z "$missing" ]]; then
 else
     bad "INTERFACES.md 未提到 CMake 源文件:$missing"
 fi
-if grep -q '4 个' "$iface"; then
-    ok "INTERFACES.md 声明 4 个 .cpp"
+# 拆分后的源清单不写死个数:CMake NATIVE_SOURCES 的条目数必须等于 INTERFACES §1
+# 声明的「CPP 源文件共 N 个」。
+cmake_src_count=$(echo "$cmake_srcs" | wc -w)
+declared_cpp=$(grep -oE 'CPP 源文件共 [0-9]+ 个' "$iface" | grep -oE '[0-9]+' | head -1)
+if [[ -n "$declared_cpp" && "$declared_cpp" -eq "$cmake_src_count" ]]; then
+    ok "INTERFACES.md 声明 $declared_cpp 个 .cpp,与 CMake 源清单一致"
 else
-    bad "INTERFACES.md 的 .cpp 计数不是 4(当前: $(grep -c '\.[hc]pp' "$iface") 处提及)"
+    bad "INTERFACES.md 的 .cpp 计数(${declared_cpp:-未声明})与 CMake 源清单($cmake_src_count 个:$cmake_srcs)不一致"
 fi
 # minSdk=24 保护: 禁止在 target_link_libraries 行静态链接 API 26+ 媒体/图形库
 if grep -v '^[[:space:]]*#' "$cmake" | grep 'target_link_libraries' | grep -qE '\b(mediandk|vulkan|EGL|GLESv[23])\b'; then

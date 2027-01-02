@@ -40,7 +40,7 @@ val syncFfmpegJniLibs by tasks.registering(Sync::class) {
     })
     into(layout.buildDirectory.dir("generated/ffmpegJniLibs"))
     doFirst {
-        val abis = listOf("arm64-v8a", "armeabi-v7a")
+        val abis = prfActiveAbis
         val missing = abis.flatMap { abi ->
             ffmpegRuntimeLibs.filterNot { lib ->
                 project.file("src/main/cpp/prebuilt/$abi/lib/lib$lib.so").isFile
@@ -67,6 +67,15 @@ val syncFfmpegJniLibs by tasks.registering(Sync::class) {
 //   3. 把 PRF_* 宏与优化级别落到 app/build/native-flags-manifest.txt。
 // ---------------------------------------------------------------------------
 val PRF_NATIVE_ABIS = listOf("arm64-v8a", "armeabi-v7a")
+
+// CI 模拟器冒烟专用开关:-PprfEmulatorX8664=true(或环境变量 PRF_EMULATOR_X8664=1)
+// 把本次构建的 ABI 过滤切到 x86_64(需同时备好 prebuilt/x86_64 的 FFmpeg + Rust 静态库),
+// 以便在 Linux x86_64 KVM 模拟器上跑 instrumentation 冒烟测试。发布/常规构建绝不传该属性,
+// 仍固定为 arm64-v8a + armeabi-v7a。
+val prfEmulatorX8664: Boolean =
+    ((project.findProperty("prfEmulatorX8664") as String?) ?: System.getenv("PRF_EMULATOR_X8664") ?: "0")
+        .trim().lowercase() in setOf("1", "true")
+val prfActiveAbis: List<String> = if (prfEmulatorX8664) listOf("x86_64") else PRF_NATIVE_ABIS
 
 // release 块里一个都不许出现的 cmake 参数(会把 Release 打回 -O0/Debug,或直接覆盖
 // CMakeLists.txt 段D 归一化后的优化 flags)
@@ -313,11 +322,15 @@ android {
         versionCode = 11
         versionName = "1.2.0-beta.4"
 
-        // FFmpeg 预编译产物只有这两个 ABI(scripts/build-ffmpeg-android.sh 默认只编它们),
-        // 不加过滤 AGP 会尝试给 x86/x86_64 也配 CMake,CMakeLists 直接 FATAL_ERROR
+        // FFmpeg 预编译产物默认只编 arm64-v8a + armeabi-v7a(scripts/build-ffmpeg-android.sh),
+        // 不加过滤 AGP 会尝试给 x86/x86_64 也配 CMake,CMakeLists 直接 FATAL_ERROR;
+        // CI 模拟器冒烟传 -PprfEmulatorX8664=true 时 prfActiveAbis 仅为 x86_64。
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a"))
+            abiFilters.addAll(prfActiveAbis)
         }
+
+        // 设备端 instrumentation 冒烟测试(CI emulator job 运行;纯 JVM 单测不受影响)
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -457,6 +470,10 @@ dependencies {
 
     // --- 单元测试(纯 JVM:app/src/test,跑在本地 JVM 上,不需要设备/NDK)---
     testImplementation(libs.junit)
+
+    // --- 设备端 instrumentation 冒烟测试(app/src/androidTest;CI emulator job 运行)---
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
 }
 
 // 说明(2026-10-11 更新):release 签名已接入 —— signingConfigs["release"] 从根目录

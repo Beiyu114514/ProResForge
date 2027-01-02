@@ -3,7 +3,7 @@
 #   输出: app/src/main/cpp/prebuilt/<abi>/lib/libprf_dng_engine.a
 #
 # 用法:
-#   NDK=/path/to/android-ndk ./scripts/build-rust-android.sh [arm64|arm|all]
+#   NDK=/path/to/android-ndk ./scripts/build-rust-android.sh [arm64|arm|x8664|all]
 #
 # 环境变量:
 #   NDK / ANDROID_NDK_ROOT / ANDROID_NDK_HOME : Android NDK r27+ 路径
@@ -98,6 +98,15 @@ build_abi() {
             rustflags_env="CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS"
             extra_rustflags="-C target-feature=+neon,+vfp3"
             ;;
+        x86_64)
+            # 仅用于 CI 模拟器冒烟(Android x86_64 模拟器加载;发布 APK 不含 x86_64)
+            rust_triple="x86_64-linux-android"
+            clang_prefix="x86_64-linux-android${API_LEVEL}"
+            linker_env="CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+            ar_env="CARGO_TARGET_X86_64_LINUX_ANDROID_AR"
+            rustflags_env="CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS"
+            extra_rustflags=""
+            ;;
         *)
             echo "ERROR: 不支持的 ABI: ${abi}" >&2
             exit 1
@@ -155,12 +164,15 @@ case "$TARGET_ARG" in
     arm|armeabi-v7a)
         build_abi "armeabi-v7a"
         ;;
+    x8664|x86_64)
+        build_abi "x86_64"
+        ;;
     all)
         build_abi "arm64-v8a"
         build_abi "armeabi-v7a"
         ;;
     *)
-        echo "Usage: $0 [arm64|arm|all]" >&2
+        echo "Usage: $0 [arm64|arm|x8664|all]" >&2
         exit 1
         ;;
 esac

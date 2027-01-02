@@ -23,17 +23,23 @@ ProResForge/
   docs/, sample-luts/, README.md                             [lead]
 ```
 
-CPP 源文件固定为 4 个 `.cpp`: `native-lib.cpp`(JNI 入口)、
-`transcode.cpp`+`transcode.h`(转码管线)、`preview.cpp`+`preview.h`(抽帧预览)、
+CPP 源文件共 11 个 `.cpp`: `native-lib.cpp`(JNI 入口)、`preview.cpp`+`preview.h`(抽帧预览)、
 `hw_encoder.cpp`+`hw_encoder.h`+`hw_encoder_abi.h`(阶段 3
-M3.3 `AMediaCodec` InputSurface 硬件编码器与 EGL 精确 PTS 桥,全量 `dlopen`,见 §11);
+M3.3 `AMediaCodec` InputSurface 硬件编码器与 EGL 精确 PTS 桥,全量 `dlopen`,见 §11),
+以及按职责拆分的转码管线（共享内部头 `transcode_internal.h`,主流程 `run_transcode` 在 `transcode.cpp`）:
+`transcode.cpp`+`transcode.h`(主流程 / 取消状态 / 小工具 / DNG 并行定参)、
+`transcode_io.cpp`(fd 与内存 AVIOContext)、`transcode_faststart.cpp`(MP4/MOV moov 前置)、
+`transcode_encoder.cpp`(编码器家族 / fallback chain / 封装兼容)、
+`transcode_filter.cpp`(filtergraph 描述串 + Hable/FilmFx 帧处理)、
+`transcode_pipe.cpp`(视频解码→滤镜→编码→写盘)、`transcode_audio.cpp`(AAC / 多轨音频管线)、
+`transcode_raw.cpp`(Rust 条带融合引擎 RAW / mcraw / ProRes / LUT 辅助);
 另有 header-only 助手 `dngzip.h`(DNG 档位枚举 / `apple_log_lut16()` / Rust `prf_rs_dngzip_*` RAII 包装，
 原 `dngzip.cpp` 与 LibRaw 已彻底迁入 Rust 静态库 `crates/prf-dng-engine`，见 §10/§12)、
 `prf_dng_rs.h`(Rust 引擎 C ABI)、`dngframeq.h`(§10.7 预读帧队列)、`strspec.h`(spec k=v 解析)、
 `pf_tuning.h` / `pf_filtergraph.h` / `pf_encpump.h`(阶段 2 调参/滤镜/泵控)、
 `gpu_caps.h` / `gpu_pipeline.h` / `hw_mux_bridge.h` / `pf_color_ref.h`(阶段 3 M3.1–M3.4
 能力探测、零拷贝策略/复用桥与色彩参考实现)。
-CMakeLists.txt `NATIVE_SOURCES` 必须与上述 4 个 `.cpp` 一致(不静态链接 API 26+ 图形/媒体库)。
+CMakeLists.txt `NATIVE_SOURCES` 必须与上述 11 个 `.cpp` 一致(不静态链接 API 26+ 图形/媒体库)。
 
 ## 2. JNI 契约(签名逐字一致,改一处两边同步)
 
@@ -354,7 +360,7 @@ data class MediaFacts(/* 字段见上表;由 data/MediaProbe.parseInfo 从 nativ
    `clearPendingCancel` / `nativeOpenStudioSession` / `nativeReadStudioFrame` /
    `nativeCloseStudioSession` / `nativeBakeCubeLut`(`scripts/check-contracts.sh` 每次自动核对)
 2. `app/src/main/java/com/proresforge/app/engine/FFmpeg.kt` 的 external 声明与 §2 一致
-3. CMake 引用的源文件集合 == `native-lib.cpp transcode.cpp preview.cpp hw_encoder.cpp`,链接 prebuilt 同名 abi(7 个 FFmpeg `.so` + `libprf_dng_engine.a`,且不静态链接 `mediandk`/`vulkan`/`EGL`)
+3. CMake 引用的源文件集合 == 上述 11 个 `.cpp`(`native-lib.cpp` `preview.cpp` `hw_encoder.cpp` `transcode.cpp` 及 `transcode_*.cpp` 拆分单元),链接 prebuilt 同名 abi(7 个 FFmpeg `.so` + `libprf_dng_engine.a`,且不静态链接 `mediandk`/`vulkan`/`EGL`)
 4. Manifest service 全限定名 `.engine.TranscodeService` 与 Kotlin 类路径一致
 5. app/build.gradle.kts 的 externalNativeBuild 指向 `src/main/cpp/CMakeLists.txt`
 6. Kotlin 编译单元不引用不存在的类(所有跨文件引用以 §8 为准)
@@ -975,8 +981,9 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
 - 独立 Rust 静态库 crate `crates/prf-dng-engine`(编译产物 `libprf_dng_engine.a`,由
   `scripts/build-rust-android.sh` 交叉编译至 `app/src/main/cpp/prebuilt/<abi>/lib/`),
   经纯 C ABI 头文件 `app/src/main/cpp/prf_dng_rs.h` 接入 `native-lib.cpp`、`preview.cpp` 与 `transcode.cpp`。
-- **架构收敛**:`LibRaw` 与 `dngzip.cpp` 已彻底退役;CMakeLists.txt 精简为 4 个 `.cpp`
-  (`native-lib.cpp`/`preview.cpp`/`transcode.cpp`/`hw_encoder.cpp`),强制链接 `libprf_dng_engine.a`
+- **架构收敛**:`LibRaw` 与 `dngzip.cpp` 已彻底退役;CMakeLists.txt 保留 11 个自有 `.cpp`
+  (`native-lib.cpp`/`preview.cpp`/`hw_encoder.cpp` + `transcode.cpp` 及其 7 个按职责拆分的
+  `transcode_*.cpp` 子单元),强制链接 `libprf_dng_engine.a`
   (`PRF_REQUIRE_RUST_DNG_ENGINE=ON`, `PRF_HAS_RUST_DNG_ENGINE=1`),同时保持 7 个 FFmpeg 运行时 `.so`,
   当前包含 10 个 JNI 函数与 36 个 `spec` 键(含 Studio 调色/剪辑/tonemap/fx/audio_map)。
 
@@ -1033,7 +1040,7 @@ seq=0 拿 `zip_w/zip_h`(~0.4s/帧 @4096×3072 BALANCED),worker 随后又会从 s
   - `native-lib.cpp`(`nativeInfo`)与 `preview.cpp`(`nativePreview`)先探 8 字节 `"MOTION "\x03` 魔数,
     分别走 `prf_rs_mcraw_open_fd` 探测与 `prf_rs_decode_mcraw_gbrp16` 半尺寸单帧预览;
   - `transcode.cpp` 复用既有 `src` spec 键接收 `src=mcraw` / `src=mcraw_noshade`(现有 36 个
-    spec 键、4 个 `.cpp`、10 个 JNI 函数; `nativeInfo` 新增 `audio_tracks` 描述多音轨信息),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
+    spec 键、11 个 `.cpp`、10 个 JNI 函数; `nativeInfo` 新增 `audio_tracks` 描述多音轨信息),支持 ProRes 422/4444 直出、H.265/H.264/VP9 YUV 直出
     以及经 Rust `GBRP16LE` → `AVFilterGraph` 的完整 RAW 滤镜回退(如 `.3dl` LUT,保持 RGB 域套
     LUT、`out_color_matrix=bt2020(nc)` 与无冗余 `fps`),Kotlin 侧 `HomeViewModel` / `SpecBuilder`
     / `HomeScreen` 将 `.mcraw` 纳入探测白名单与 RAW 参数卡,并保留 `ORIG` 原帧率档位。
