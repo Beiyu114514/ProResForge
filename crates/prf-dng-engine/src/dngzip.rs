@@ -104,9 +104,15 @@ fn rd64(b: &[u8], off: usize) -> u64 {
 
 fn read_exact_at(file: &File, mut off: u64, mut dst: &mut [u8]) -> Result<()> {
     while !dst.is_empty() {
-        let n = file
-            .read_at(dst, off)
-            .map_err(|e| EngineError::invalid(format!("zip pread64 failed at {off}: {e}")))?;
+        let n = match file.read_at(dst, off) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(EngineError::invalid(format!(
+                    "zip pread64 failed at {off}: {e}"
+                )))
+            }
+        };
         if n == 0 {
             return Err(EngineError::invalid(format!(
                 "zip unexpected EOF at offset {off} ({} bytes remaining)",
@@ -375,7 +381,12 @@ impl DngZipReader {
         }
 
         // 3. Parse every Central Directory header strictly (no silent truncation!).
-        let mut cd = vec![0u8; cd_size as usize];
+        let cd_len = usize::try_from(cd_size)
+            .map_err(|_| EngineError::nomem("zip: central directory exceeds addressable memory"))?;
+        let mut cd = Vec::new();
+        cd.try_reserve_exact(cd_len)
+            .map_err(|_| EngineError::nomem("zip: out of memory allocating central directory"))?;
+        cd.resize(cd_len, 0);
         read_exact_at(file, cd_off, &mut cd)?;
 
         let mut primary: Vec<DngZipEntry> = Vec::new();
@@ -579,7 +590,10 @@ impl DngZipReader {
     /// Convenience allocating read of frame `idx`.
     pub fn read_frame(&self, idx: usize) -> Result<Vec<u8>> {
         let sz = self.frame_usize(idx)?;
-        let mut out = vec![0u8; sz];
+        let mut out = Vec::new();
+        out.try_reserve_exact(sz)
+            .map_err(|_| EngineError::nomem("zip: out of memory allocating frame buffer"))?;
+        out.resize(sz, 0);
         self.read_frame_into(idx, &mut out)?;
         Ok(out)
     }
@@ -596,7 +610,10 @@ impl DngZipReader {
     /// Convenience allocating read of `audio.wav`.
     pub fn read_audio(&self) -> Result<Vec<u8>> {
         let sz = self.audio_usize()?;
-        let mut out = vec![0u8; sz];
+        let mut out = Vec::new();
+        out.try_reserve_exact(sz)
+            .map_err(|_| EngineError::nomem("zip: out of memory allocating audio buffer"))?;
+        out.resize(sz, 0);
         self.read_audio_into(&mut out)?;
         Ok(out)
     }
@@ -926,7 +943,8 @@ impl<'a> DeflateBitReader<'a> {
     }
 
     fn from_file(file: &'a File, data_off: u64, csize: u64) -> Self {
-        let cap = (csize as usize).min(STREAM_BUF_BYTES);
+        // Clamp in u64 before narrowing to usize so 32-bit targets never truncate >=4 GiB to 0.
+        let cap = csize.min(STREAM_BUF_BYTES as u64) as usize;
         Self {
             src: BitSource::File {
                 file,
@@ -959,7 +977,10 @@ impl<'a> DeflateBitReader<'a> {
                 if *rem == 0 {
                     return Ok(false);
                 }
-                let want = (*rem as usize).min(buf.len());
+                let want = (*rem).min(buf.len() as u64) as usize;
+                if want == 0 {
+                    return Ok(false);
+                }
                 read_exact_at(file, *off, &mut buf[..want])?;
                 *off += want as u64;
                 *rem -= want as u64;

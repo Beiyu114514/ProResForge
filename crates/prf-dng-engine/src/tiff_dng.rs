@@ -9,6 +9,10 @@
 use crate::error::{EngineError, Result};
 
 pub(crate) const MAX_DIM: u32 = 16_384;
+/// Maximum decoded raw sample buffer budget (`256 Mi` `u16` samples = 512 MiB, matching
+/// the 512 MiB container cap in `dngzip.rs` and `mcraw.rs`). Covers 16384x16384 Bayer and
+/// up to ~85 MP 3-channel LinearRaw while preventing ~1.6 GiB OOM aborts from crafted headers.
+pub(crate) const MAX_RAW_SAMPLES: usize = 256 * 1024 * 1024;
 const MAX_IFD_ENTRIES: usize = 2048;
 const MAX_SUBIFDS: usize = 16;
 
@@ -348,6 +352,12 @@ fn read_f64_vec(r: Reader<'_>, e: IfdEntry) -> Result<Vec<f64>> {
                 )))
             }
         };
+        if !v.is_finite() {
+            return Err(EngineError::invalid(format!(
+                "TIFF tag {} contains non-finite value",
+                e.tag
+            )));
+        }
         out.push(v);
     }
     Ok(out)
@@ -617,7 +627,13 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
         let aa = read_u32_vec(r, aa_e)?;
         if aa.len() == 4 {
             let (top, left, bottom, right) = (aa[0], aa[1], aa[2], aa[3]);
-            if top < bottom && left < right && bottom <= raw_h && right <= raw_w {
+            if top < bottom
+                && left < right
+                && bottom <= raw_h
+                && right <= raw_w
+                && (right - left) >= 2
+                && (bottom - top) >= 2
+            {
                 active_x = left;
                 active_y = top;
                 active_w = right - left;
@@ -820,6 +836,16 @@ pub fn parse_dng(data: &[u8]) -> Result<DngMetadata> {
 pub fn validate_dng_payload(data: &[u8], meta: &DngMetadata) -> Result<()> {
     let raw_w = meta.raw_w as usize;
     let raw_h = meta.raw_h as usize;
+    let spp = meta.samples_per_pixel as usize;
+    let raw_samples = raw_w
+        .checked_mul(raw_h)
+        .and_then(|v| v.checked_mul(spp))
+        .ok_or_else(|| EngineError::nomem("DNG raw sample count overflow"))?;
+    if raw_samples > MAX_RAW_SAMPLES {
+        return Err(EngineError::nomem(format!(
+            "DNG raw sample buffer ({raw_w}x{raw_h}x{spp}) exceeds 512 MiB limit"
+        )));
+    }
     match &meta.layout {
         DataLayout::Strips {
             rows_per_strip,

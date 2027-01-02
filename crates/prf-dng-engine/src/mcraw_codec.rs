@@ -483,7 +483,19 @@ fn decode_t7_metadata(input: &[u8], mut offset: usize) -> Result<Vec<u16>> {
     if num_blocks > 32 * 1024 * 1024 {
         return Err(EngineError::invalid("mcraw metadata block count too large"));
     }
-    let mut out = vec![0u16; num_blocks];
+    let min_meta_bytes = num_blocks
+        .div_ceil(T7_ENCODING_BLOCK)
+        .checked_mul(T7_HEADER_LEN)
+        .ok_or_else(|| EngineError::invalid("mcraw metadata size overflow"))?;
+    if input.len().saturating_sub(offset) < min_meta_bytes {
+        return Err(EngineError::invalid(
+            "mcraw metadata truncated before declared block headers",
+        ));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(num_blocks)
+        .map_err(|_| EngineError::nomem("Out of memory allocating mcraw metadata"))?;
+    out.resize(num_blocks, 0);
     let mut blk = [0u16; T7_ENCODING_BLOCK];
     let mut i = 0usize;
     while i < num_blocks {
@@ -537,6 +549,121 @@ fn write_interleaved_pair(even: &[u16], odd: &[u16], ref_even: u16, ref_odd: u16
         } else {
             odd[k].wrapping_add(ref_odd)
         };
+    }
+}
+
+/// Pre-validate an `.mcraw` frame payload against declared dimensions BEFORE allocating
+/// the output Bayer buffer, so tiny crafted blobs with huge JSON dimensions cannot induce
+/// large allocations or OOM aborts.
+pub(crate) fn validate_mcraw_payload(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    row_stride: usize,
+    is_compressed: bool,
+    compression_type: u32,
+    pixel_format: &str,
+) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(EngineError::invalid("mcraw frame has zero dimensions"));
+    }
+    if !is_compressed {
+        let fmt = pixel_format.to_ascii_lowercase();
+        let min_row = match fmt.as_str() {
+            "raw16" | "" => width
+                .checked_mul(2)
+                .ok_or_else(|| EngineError::invalid("mcraw row stride overflow"))?,
+            "raw10" => width
+                .div_ceil(4)
+                .checked_mul(5)
+                .ok_or_else(|| EngineError::invalid("mcraw row stride overflow"))?,
+            "raw12" => width
+                .div_ceil(2)
+                .checked_mul(3)
+                .ok_or_else(|| EngineError::invalid("mcraw row stride overflow"))?,
+            other => {
+                return Err(EngineError::unsupported(format!(
+                    "mcraw unsupported uncompressed pixelFormat '{other}'"
+                )));
+            }
+        };
+        let stride = row_stride.max(min_row);
+        let need = stride
+            .checked_mul(height)
+            .ok_or_else(|| EngineError::invalid("mcraw uncompressed size overflow"))?;
+        if input.len() < need {
+            return Err(EngineError::invalid(
+                "mcraw uncompressed frame payload truncated",
+            ));
+        }
+        return Ok(());
+    }
+
+    match compression_type {
+        MOTIONCAM_COMPRESSION_CURRENT => {
+            if input.len() < T7_METADATA_OFFSET {
+                return Err(EngineError::invalid("mcraw type-7 payload < 16 bytes"));
+            }
+            let encoded_w = read_u32_le(input, 0)? as usize;
+            let encoded_h = read_u32_le(input, 4)? as usize;
+            let bits_offset = read_u32_le(input, 8)? as usize;
+            let refs_offset = read_u32_le(input, 12)? as usize;
+            if bits_offset > input.len()
+                || refs_offset > input.len()
+                || encoded_w == 0
+                || encoded_w % T7_ENCODING_BLOCK != 0
+                || encoded_w < width
+                || encoded_h == 0
+                || encoded_h % 4 != 0
+                || encoded_h < height
+            {
+                return Err(EngineError::invalid(format!(
+                    "mcraw type-7 invalid header: enc={encoded_w}x{encoded_h} raw={width}x{height} bits_off={bits_offset} refs_off={refs_offset} len={}",
+                    input.len()
+                )));
+            }
+            let blocks_per_band = encoded_w / T7_ENCODING_BLOCK;
+            let num_bands = encoded_h / 4;
+            let total_meta_entries = num_bands
+                .checked_mul(blocks_per_band)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngineError::invalid("mcraw type-7 block count overflow"))?;
+            let min_stream_bytes = 4usize
+                .checked_add(
+                    total_meta_entries
+                        .div_ceil(T7_ENCODING_BLOCK)
+                        .checked_mul(T7_HEADER_LEN)
+                        .ok_or_else(|| EngineError::invalid("mcraw type-7 metadata overflow"))?,
+                )
+                .ok_or_else(|| EngineError::invalid("mcraw type-7 metadata overflow"))?;
+            if input.len() - bits_offset < min_stream_bytes
+                || input.len() - refs_offset < min_stream_bytes
+            {
+                return Err(EngineError::invalid(
+                    "mcraw type-7 payload too small for declared dimensions",
+                ));
+            }
+            Ok(())
+        }
+        MOTIONCAM_COMPRESSION_LEGACY => {
+            if input.is_empty() {
+                return Err(EngineError::invalid("mcraw legacy frame empty"));
+            }
+            let pairs_per_row = width.div_ceil(T6_ENCODING_BLOCK);
+            let min_bytes = pairs_per_row
+                .checked_mul(height)
+                .and_then(|v| v.checked_mul(T6_HEADER_LEN * 2))
+                .ok_or_else(|| EngineError::invalid("mcraw legacy size overflow"))?;
+            if input.len() < min_bytes {
+                return Err(EngineError::invalid(
+                    "mcraw legacy payload too small for declared dimensions",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(EngineError::unsupported(format!(
+            "mcraw unsupported compressionType {other}"
+        ))),
     }
 }
 

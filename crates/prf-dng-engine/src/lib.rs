@@ -2080,4 +2080,337 @@ mod tests {
             .expect("valid UTF-8 version string");
         assert!(ver.contains("prf-dng-engine"));
     }
+
+    #[test]
+    fn demosaic_border_rows_preserve_cfa_parity_on_colored_field() {
+        use crate::color::FrameColorParams;
+        use crate::demosaic::{
+            demosaic_row_fine, demosaic_row_half_size, demosaic_row_malvar,
+            normalize_bayer_row_padded,
+        };
+        use crate::tiff_dng::CfaPattern;
+
+        let color = FrameColorParams {
+            black: [0.0; 4],
+            scale: [1.0 / 65535.0; 4],
+            cam_to_target: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            apply_apple_log: false,
+            yuv_kr_kg_kb: [0.2126, 0.7152, 0.0722],
+        };
+        // Non-gray constant color (R=0.8, G=0.4, B=0.2) exposes CFA parity errors immediately!
+        let target_rgb = [0.8f32, 0.4f32, 0.2f32];
+        for cfa in [
+            CfaPattern::RGGB,
+            CfaPattern::BGGR,
+            CfaPattern::GRBG,
+            CfaPattern::GBRG,
+        ] {
+            for &(w, h) in &[(8usize, 8usize), (6, 4), (4, 3), (4, 2)] {
+                let mut bayer = vec![0u16; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let ch = cfa.color_at(x, y) as usize;
+                        bayer[y * w + x] = (target_rgb[ch] * 65535.0).round() as u16;
+                    }
+                }
+                let mut rows = [
+                    vec![0.0f32; w + 4],
+                    vec![0.0f32; w + 4],
+                    vec![0.0f32; w + 4],
+                    vec![0.0f32; w + 4],
+                    vec![0.0f32; w + 4],
+                ];
+                let mut out_m = vec![[0.0f32; 3]; w];
+                let mut out_f = vec![[0.0f32; 3]; w];
+                for y in 0..h {
+                    for (k, buf) in rows.iter_mut().enumerate() {
+                        normalize_bayer_row_padded(
+                            &bayer,
+                            w,
+                            h,
+                            y as isize + k as isize - 2,
+                            &color,
+                            buf,
+                        );
+                    }
+                    demosaic_row_malvar(
+                        &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, cfa, &mut out_m,
+                    );
+                    demosaic_row_fine(
+                        &rows[0], &rows[1], &rows[2], &rows[3], &rows[4], w, y, cfa, &mut out_f,
+                    );
+                    for x in 0..w {
+                        for ch in 0..3 {
+                            assert!(
+                                (out_m[x][ch] - target_rgb[ch]).abs() < 1e-3,
+                                "Malvar border parity err cfa={:?} {w}x{h} ({x},{y}) ch={ch}: got {} want {}",
+                                cfa.0, out_m[x][ch], target_rgb[ch]
+                            );
+                            assert!(
+                                (out_f[x][ch] - target_rgb[ch]).abs() < 1e-3,
+                                "Fine border parity err cfa={:?} {w}x{h} ({x},{y}) ch={ch}: got {} want {}",
+                                cfa.0, out_f[x][ch], target_rgb[ch]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tiny crop_w = 2 or 3 half-size path must fill all dec_w=2 output columns (no stale pixels).
+        for tiny_w in [2usize, 3usize] {
+            let bayer = vec![32768u16; tiny_w * 2];
+            let mut out = [[-1.0f32; 3]; 2];
+            demosaic_row_half_size(&bayer, tiny_w, 2, 0, CfaPattern::RGGB, &color, &mut out);
+            for (x, px) in out.iter().enumerate() {
+                for (ch, &val) in px.iter().enumerate() {
+                    assert!(
+                        (val - 0.5).abs() < 1e-3,
+                        "tiny_w={tiny_w} col={x} ch={ch} unwritten/wrong: {val}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ljpeg_rejects_oversubscribed_dht_and_duplicate_or_unknown_sos_without_panic() {
+        use crate::ljpeg::decode_ljpeg_stream;
+
+        // 1. Oversubscribed DHT: 3 symbols of length 1 (canonical max is 2).
+        let mut bad_dht = vec![0xFF, 0xD8]; // SOI
+        bad_dht.extend_from_slice(&[0xFF, 0xC4, 0x00, 22, 0x00]); // DHT len=22, th=0
+        bad_dht.push(3); // 3 symbols of bit length 1 -> oversubscribed!
+        bad_dht.extend_from_slice(&[0u8; 15]);
+        bad_dht.extend_from_slice(&[0, 1, 2]);
+        bad_dht.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(
+            decode_ljpeg_stream(&bad_dht).is_err(),
+            "oversubscribed DHT must return Err, not panic"
+        );
+
+        // 2. Duplicate SOS component ID leaving slot 1 pointing to missing DHT 0.
+        let mut dup_sos = vec![0xFF, 0xD8];
+        // SOF3: precision=12, h=2, w=2, ncomp=2 (ids 1 and 2)
+        dup_sos.extend_from_slice(&[
+            0xFF, 0xC3, 0x00, 14, 12, 0, 2, 0, 2, 2, 1, 0x11, 0, 2, 0x11, 0,
+        ]);
+        // DHT for table id 1 ONLY (table 0 remains None!)
+        dup_sos.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x01]);
+        dup_sos.push(1); // 1 symbol of length 1
+        dup_sos.extend_from_slice(&[0u8; 15]);
+        dup_sos.push(0);
+        // SOS: ns=2, both entries reference cid=1 and td=1!
+        dup_sos.extend_from_slice(&[0xFF, 0xDA, 0x00, 10, 2, 1, 0x10, 1, 0x10, 1, 0, 0]);
+        dup_sos.extend_from_slice(&[0x00, 0x00, 0xFF, 0xD9]);
+        assert!(
+            decode_ljpeg_stream(&dup_sos).is_err(),
+            "duplicate SOS cid must return Err, not unwrap panic"
+        );
+
+        // 3. Unknown SOS component ID (cid=99 when SOF has 1 and 2).
+        let mut unk_sos = dup_sos.clone();
+        let sos_pos = unk_sos.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        unk_sos[sos_pos + 7] = 99;
+        assert!(
+            decode_ljpeg_stream(&unk_sos).is_err(),
+            "unknown SOS cid must return Err"
+        );
+    }
+
+    #[test]
+    fn dng_pipeline_rejects_short_strip_table_and_huge_linear_raw_before_alloc() {
+        // Craft a minimal classic LE TIFF with Bayer 8x8, RowsPerStrip=4 (needs 2 strips)
+        // but StripOffsets/StripByteCounts only supply 1 strip!
+        let mut dng = Vec::new();
+        dng.extend_from_slice(b"II");
+        dng.extend_from_slice(&42u16.to_le_bytes());
+        dng.extend_from_slice(&8u32.to_le_bytes());
+        let tags: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 8),            // ImageWidth = 8
+            (257, 4, 1, 8),            // ImageLength = 8
+            (258, 3, 1, 16),           // BitsPerSample = 16
+            (259, 3, 1, 1),            // Compression = 1
+            (262, 3, 1, 32803),        // Photometric = Bayer CFA
+            (273, 4, 1, 200),          // StripOffsets = [200] (ONLY 1 strip!)
+            (277, 3, 1, 1),            // SamplesPerPixel = 1
+            (278, 4, 1, 4),            // RowsPerStrip = 4 (needs 2 strips!)
+            (279, 4, 1, 64),           // StripByteCounts = [64] (4 rows * 8 * 2B)
+            (33421, 3, 2, 0x00020002), // CFARepeatPatternDim = [2, 2]
+            (33422, 1, 4, 0x02010100), // CFAPattern = RGGB
+        ];
+        dng.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in tags {
+            dng.extend_from_slice(&tag.to_le_bytes());
+            dng.extend_from_slice(&typ.to_le_bytes());
+            dng.extend_from_slice(&cnt.to_le_bytes());
+            dng.extend_from_slice(&val.to_le_bytes());
+        }
+        dng.extend_from_slice(&0u32.to_le_bytes());
+        dng.resize(264, 0);
+
+        let mut sess = StripFusedSession::new(PipelineConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: ProresProfile::Hq,
+            dng_quality: DngQuality::Balanced,
+            dng_color: DngColorMode::D65,
+            dng_map: DngMap::None,
+            lut: None,
+            lut_intensity: 0.0,
+            threads: 1,
+            apply_lens_shading: false,
+        })
+        .unwrap();
+        assert!(
+            sess.encode_dng(&dng).is_err(),
+            "encode_dng must reject short strip table"
+        );
+        let mut y = vec![0u8; 64];
+        let mut u = vec![0u8; 32];
+        let mut v = vec![0u8; 32];
+        assert!(
+            sess.decode_dng_to_yuv(&dng, YuvPixFmt::Yuv420p, &mut y, 8, &mut u, 4, &mut v, 4)
+                .is_err(),
+            "decode_dng_to_yuv must reject short strip table"
+        );
+        let mut g = vec![0u8; 8 * 8 * 2];
+        let mut b = vec![0u8; 8 * 8 * 2];
+        let mut r = vec![0u8; 8 * 8 * 2];
+        assert!(
+            sess.decode_dng_to_gbrp16(&dng, false, &mut g, 16, &mut b, 16, &mut r, 16)
+                .is_err(),
+            "decode_dng_to_gbrp16 must reject short strip table"
+        );
+
+        // Oversized 16384x16384x3 LinearRaw (~1.6 GiB) in tiny 300-byte DNG must fail fast before alloc.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(b"II");
+        huge.extend_from_slice(&42u16.to_le_bytes());
+        huge.extend_from_slice(&8u32.to_le_bytes());
+        let htags: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 16384),
+            (257, 4, 1, 16384),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 34892), // LinearRaw
+            (273, 4, 1, 200),
+            (277, 3, 1, 3), // spp = 3 -> 16384*16384*3 = 805M samples > 256M cap!
+            (278, 4, 1, 16384),
+            (279, 4, 1, 16),
+        ];
+        huge.extend_from_slice(&(htags.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in htags {
+            huge.extend_from_slice(&tag.to_le_bytes());
+            huge.extend_from_slice(&typ.to_le_bytes());
+            huge.extend_from_slice(&cnt.to_le_bytes());
+            huge.extend_from_slice(&val.to_le_bytes());
+        }
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        huge.resize(256, 0);
+        let err = sess
+            .encode_dng(&huge)
+            .expect_err("huge LinearRaw must fail");
+        assert_eq!(err.ffi_code(), 3, "expected PRF_RS_NOMEM, got: {err}");
+    }
+
+    #[test]
+    fn cube_lut_and_tiff_reject_non_finite_and_grammar_mismatch() {
+        // NaN / Inf / SIZE / lowercase / trailing tokens rejected by Rust CubeLut3D::parse.
+        let valid_2 = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert!(CubeLut3D::parse(valid_2).is_ok());
+        assert!(CubeLut3D::parse(&valid_2.replace("LUT_3D_SIZE", "SIZE")).is_err());
+        assert!(CubeLut3D::parse(&valid_2.replace("LUT_3D_SIZE", "lut_3d_size")).is_err());
+        assert!(CubeLut3D::parse(&valid_2.replace("0 0 0", "NaN 0 0")).is_err());
+        assert!(CubeLut3D::parse(&valid_2.replace("0 0 0", "inf 0 0")).is_err());
+        assert!(CubeLut3D::parse(&format!("DOMAIN_MIN NaN 0 0\n{valid_2}")).is_err());
+        assert!(CubeLut3D::parse(&valid_2.replace("0 0 0", "0 0 0 0")).is_err());
+
+        // TIFF FLOAT BlackLevel = NaN must be rejected.
+        let mut nan_dng = Vec::new();
+        nan_dng.extend_from_slice(b"II");
+        nan_dng.extend_from_slice(&42u16.to_le_bytes());
+        nan_dng.extend_from_slice(&8u32.to_le_bytes());
+        let tags: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 4),
+            (257, 4, 1, 4),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 32803),
+            (273, 4, 1, 200),
+            (277, 3, 1, 1),
+            (278, 4, 1, 4),
+            (279, 4, 1, 32),
+            (33421, 3, 2, 0x00020002),
+            (33422, 1, 4, 0x02010100),
+            (50714, 11, 1, f32::NAN.to_bits()), // TAG_BLACK_LEVEL FLOAT NaN
+        ];
+        nan_dng.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in tags {
+            nan_dng.extend_from_slice(&tag.to_le_bytes());
+            nan_dng.extend_from_slice(&typ.to_le_bytes());
+            nan_dng.extend_from_slice(&cnt.to_le_bytes());
+            nan_dng.extend_from_slice(&val.to_le_bytes());
+        }
+        nan_dng.extend_from_slice(&0u32.to_le_bytes());
+        nan_dng.resize(256, 0);
+        assert!(crate::tiff_dng::parse_dng(&nan_dng).is_err());
+    }
+
+    #[test]
+    fn mcraw_tiny_input_rejects_huge_allocations_and_ffi_rejects_overlapping_planes() {
+        use crate::mcraw_codec::decode_mcraw_type7;
+
+        // 20-byte crafted Type-7 input claiming 32M metadata blocks must fail without 64 MiB alloc.
+        let mut tiny_t7 = vec![0u8; 20];
+        tiny_t7[0..4].copy_from_slice(&64u32.to_le_bytes());
+        tiny_t7[4..8].copy_from_slice(&4u32.to_le_bytes());
+        tiny_t7[8..12].copy_from_slice(&16u32.to_le_bytes());
+        tiny_t7[12..16].copy_from_slice(&16u32.to_le_bytes());
+        tiny_t7[16..20].copy_from_slice(&(32 * 1024 * 1024u32).to_le_bytes());
+        let mut out = vec![0u16; 64 * 4];
+        assert!(decode_mcraw_type7(&tiny_t7, 64, 4, &mut out).is_err());
+
+        // FFI overlapping plane pointers must be rejected before creating aliasing &mut slices.
+        let cfg = ffi::PrfRsConfig {
+            out_w: 0,
+            out_h: 0,
+            prores_profile: 3,
+            dng_quality: 0,
+            dng_color: 2,
+            dng_map: 0,
+            lut_path: std::ptr::null(),
+            lut_intensity: 0.0,
+            threads: 1,
+            disable_lens_shading: 0,
+        };
+        let raw_le = vec![0u8; 8 * 8 * 2];
+        let dng = build_synthetic_bayer_dng(8, 8, 16, &raw_le);
+        let mut err_buf = [0 as std::os::raw::c_char; 256];
+        let sess = unsafe { ffi::prf_rs_session_create(&cfg, err_buf.as_mut_ptr(), err_buf.len()) };
+        assert!(!sess.is_null());
+        let mut shared = vec![0u8; 1024];
+        let rc = unsafe {
+            ffi::prf_rs_decode_dng_yuv(
+                sess,
+                dng.as_ptr(),
+                dng.len(),
+                0, // YUV420P
+                shared.as_mut_ptr(),
+                8,
+                shared.as_mut_ptr(), // intentionally aliases Y plane!
+                4,
+                shared.as_mut_ptr().add(512),
+                4,
+                std::ptr::null_mut(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(
+            rc, 2,
+            "overlapping FFI output planes must return PRF_RS_INVALID"
+        );
+        unsafe { ffi::prf_rs_session_destroy(sess) };
+    }
 }

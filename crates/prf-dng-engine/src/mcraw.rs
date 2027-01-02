@@ -11,9 +11,10 @@
 
 use crate::color::LensShadingMap;
 use crate::error::{EngineError, Result};
+use crate::ljpeg::try_resize_u16;
 use crate::mcraw_codec::{
     decode_mcraw_type6_legacy, decode_mcraw_type7, decode_mcraw_uncompressed,
-    MOTIONCAM_COMPRESSION_CURRENT, MOTIONCAM_COMPRESSION_LEGACY,
+    validate_mcraw_payload, MOTIONCAM_COMPRESSION_CURRENT, MOTIONCAM_COMPRESSION_LEGACY,
 };
 use crate::mcraw_json::{parse_json, JsonValue};
 use crate::tiff_dng::{CfaPattern, DataLayout, DngCompression, DngMetadata};
@@ -44,6 +45,14 @@ const TYPE_ACCEL_DATA: u32 = 13;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const MAX_AUDIO_WAV_BYTES: usize = 512 * 1024 * 1024;
+
+fn try_alloc_zeroed_bytes(len: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| EngineError::nomem("Out of memory allocating mcraw buffer"))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
 
 /// Check whether a file header starts with the MotionCam `.mcraw` v3 magic (`"MOTION "\x03`).
 #[inline]
@@ -170,17 +179,21 @@ impl McrawReader {
         Self::init(FdSource::Borrowed(file), resolved_len)
     }
 
-    fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    fn check_file_range(&self, offset: u64, len: u64) -> Result<()> {
         if offset
-            .checked_add(buf.len() as u64)
+            .checked_add(len)
             .map_or(true, |end| end > self.file_len)
         {
             return Err(EngineError::invalid(format!(
-                "mcraw read out of bounds: off={offset} len={} file_len={}",
-                buf.len(),
+                "mcraw read out of bounds: off={offset} len={len} file_len={}",
                 self.file_len
             )));
         }
+        Ok(())
+    }
+
+    fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        self.check_file_range(offset, buf.len() as u64)?;
         let file = self.source.as_file();
         while !buf.is_empty() {
             match file.read_at(buf, offset) {
@@ -276,7 +289,8 @@ impl McrawReader {
         if meta_size as usize > MAX_JSON_BYTES {
             return Err(EngineError::invalid("mcraw container metadata too large"));
         }
-        let mut meta_bytes = vec![0u8; meta_size as usize];
+        reader.check_file_range(16, meta_size as u64)?;
+        let mut meta_bytes = try_alloc_zeroed_bytes(meta_size as usize)?;
         reader.read_exact_at(16, &mut meta_bytes)?;
         let meta_json = parse_json(&meta_bytes)?;
         reader.container = parse_container_meta(&meta_json)?;
@@ -320,10 +334,14 @@ impl McrawReader {
         let idx_bytes_len = nframes
             .checked_mul(16)
             .ok_or_else(|| EngineError::invalid("mcraw index table size overflow"))?;
-        let mut offsets_raw = vec![0u8; idx_bytes_len];
+        reader.check_file_range(index_data_off as u64, idx_bytes_len as u64)?;
+        let mut offsets_raw = try_alloc_zeroed_bytes(idx_bytes_len)?;
         reader.read_exact_at(index_data_off as u64, &mut offsets_raw)?;
 
-        let mut frames = Vec::with_capacity(nframes);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(nframes)
+            .map_err(|_| EngineError::nomem("Out of memory allocating mcraw frame index"))?;
         let mut max_frame_off = buffer_start_offset;
         for chunk in offsets_raw.chunks_exact(16) {
             let off = i64::from_le_bytes(chunk[0..8].try_into().unwrap());
@@ -438,9 +456,12 @@ impl McrawReader {
                             .checked_add(16)
                             .and_then(|v| v.checked_add(byte_len as u64));
                         if table_end.is_some_and(|end| end <= self.file_len) {
-                            let mut raw = vec![0u8; byte_len];
+                            let mut raw = try_alloc_zeroed_bytes(byte_len)?;
                             self.read_exact_at(pos + 16, &mut raw)?;
-                            let mut aoffs = Vec::with_capacity(num_audio as usize);
+                            let mut aoffs = Vec::new();
+                            aoffs.try_reserve_exact(num_audio as usize).map_err(|_| {
+                                EngineError::nomem("Out of memory allocating mcraw audio index")
+                            })?;
                             for c in raw.chunks_exact(16) {
                                 let off = i64::from_le_bytes(c[0..8].try_into().unwrap());
                                 let ts = i64::from_le_bytes(c[8..16].try_into().unwrap());
@@ -496,8 +517,12 @@ impl McrawReader {
         if msize as usize > MAX_JSON_BYTES {
             return Err(EngineError::invalid("mcraw frame metadata JSON too large"));
         }
-        let mut json_buf = vec![0u8; msize as usize];
-        self.read_exact_at(meta_off + 8, &mut json_buf)?;
+        let json_off = meta_off
+            .checked_add(8)
+            .ok_or_else(|| EngineError::invalid("mcraw frame JSON offset overflow"))?;
+        self.check_file_range(json_off, msize as u64)?;
+        let mut json_buf = try_alloc_zeroed_bytes(msize as usize)?;
+        self.read_exact_at(json_off, &mut json_buf)?;
         let json = parse_json(&json_buf)?;
         parse_frame_meta(&json, entry.timestamp_ns)
     }
@@ -531,6 +556,10 @@ impl McrawReader {
         if (msize as usize) > MAX_JSON_BYTES {
             return Err(EngineError::invalid("mcraw frame JSON exceeds limit"));
         }
+        let json_off = meta_off
+            .checked_add(8)
+            .ok_or_else(|| EngineError::invalid("mcraw frame JSON offset overflow"))?;
+        self.check_file_range(json_off, msize as u64)?;
         4usize
             .checked_add(bsize as usize)
             .and_then(|v| v.checked_add(msize as usize))
@@ -592,7 +621,7 @@ impl McrawReader {
     /// Convenience helper returning an owned frame blob `Vec<u8>`.
     pub fn read_frame_blob(&self, frame_idx: usize) -> Result<Vec<u8>> {
         let sz = self.frame_blob_size(frame_idx)?;
-        let mut buf = vec![0u8; sz];
+        let mut buf = try_alloc_zeroed_bytes(sz)?;
         let written = self.read_frame_blob_into(frame_idx, &mut buf)?;
         buf.truncate(written);
         Ok(buf)
@@ -637,9 +666,17 @@ impl McrawReader {
         let pixels = w
             .checked_mul(h)
             .ok_or_else(|| EngineError::invalid("mcraw frame pixel count overflow"))?;
-        if bayer_buf.len() != pixels {
-            bayer_buf.resize(pixels, 0);
-        }
+        // Validate compressed/uncompressed payload header & minimum size BEFORE resizing bayer_buf.
+        validate_mcraw_payload(
+            raw_bytes,
+            w,
+            h,
+            fmeta.row_stride as usize,
+            fmeta.is_compressed,
+            fmeta.compression_type,
+            &fmeta.pixel_format,
+        )?;
+        try_resize_u16(bayer_buf, pixels)?;
         if !fmeta.is_compressed {
             decode_mcraw_uncompressed(
                 raw_bytes,
@@ -677,6 +714,9 @@ impl McrawReader {
         }
         let sr = self.container.audio_sample_rate;
         let ch = self.container.audio_channels;
+        if sr == 0 || ch == 0 {
+            return Err(EngineError::invalid("mcraw invalid audio format"));
+        }
         let mut is_float = self.audio_is_float;
         let mut first_audio_ts_ns: Option<i64> = None;
         let mut pcm_bytes: Vec<u8> = Vec::new();
@@ -695,18 +735,26 @@ impl McrawReader {
                     "mcraw mixed int16 and float32 audio chunks",
                 ));
             }
-            let new_len = pcm_bytes.len().saturating_add(asize as usize);
-            if new_len > MAX_AUDIO_WAV_BYTES {
+            let audio_data_off = aoff
+                .offset
+                .checked_add(8)
+                .ok_or_else(|| EngineError::invalid("mcraw audio offset overflow"))?;
+            // Validate file range BEFORE growing pcm_bytes so truncated files cannot OOM.
+            self.check_file_range(audio_data_off, asize as u64)?;
+            let new_len = pcm_bytes
+                .len()
+                .checked_add(asize as usize)
+                .ok_or_else(|| EngineError::nomem("mcraw audio length overflow"))?;
+            if new_len > MAX_AUDIO_WAV_BYTES.saturating_sub(44) {
                 return Err(EngineError::nomem(
                     "mcraw audio track exceeds 512 MiB limit",
                 ));
             }
             let start = pcm_bytes.len();
+            pcm_bytes
+                .try_reserve(asize as usize)
+                .map_err(|_| EngineError::nomem("Out of memory growing mcraw audio buffer"))?;
             pcm_bytes.resize(new_len, 0);
-            let audio_data_off = aoff
-                .offset
-                .checked_add(8)
-                .ok_or_else(|| EngineError::invalid("mcraw audio offset overflow"))?;
             self.read_exact_at(audio_data_off, &mut pcm_bytes[start..new_len])?;
 
             // Optional trailing AUDIO_DATA_METADATA item carrying exact nanosecond start timestamp.
@@ -733,9 +781,13 @@ impl McrawReader {
         }
 
         let bytes_per_sample: usize = if is_float { 4 } else { 2 };
-        let frame_align = (ch as usize) * bytes_per_sample;
-        if frame_align == 0 {
-            return Err(EngineError::invalid("mcraw invalid audio channels"));
+        let frame_align = (ch as usize)
+            .checked_mul(bytes_per_sample)
+            .ok_or_else(|| EngineError::invalid("mcraw audio frame_align overflow"))?;
+        if frame_align == 0 || frame_align > u16::MAX as usize {
+            return Err(EngineError::invalid(
+                "mcraw invalid audio channels / block_align",
+            ));
         }
         // Truncate any trailing partial sample frame.
         let aligned_len = (pcm_bytes.len() / frame_align) * frame_align;
@@ -747,11 +799,11 @@ impl McrawReader {
         if let (Some(ats), Some(v0)) = (first_audio_ts_ns, self.frames.first()) {
             let vts = v0.timestamp_ns;
             if vts > 0 {
-                let delta_ns = ats - vts;
+                let delta_ns: i128 = (ats as i128) - (vts as i128);
                 // Only apply when timestamps are within +-5s (same monotonic clock domain).
-                if delta_ns.abs() < 5_000_000_000 {
-                    let delta_frames = ((delta_ns.unsigned_abs() as u128 * sr as u128)
-                        / 1_000_000_000u128) as usize;
+                if delta_ns.abs() < 5_000_000_000i128 {
+                    let delta_frames =
+                        ((delta_ns.unsigned_abs() * sr as u128) / 1_000_000_000u128) as usize;
                     let delta_bytes = delta_frames.saturating_mul(frame_align);
                     if delta_ns < 0 {
                         trim_bytes = delta_bytes.min(pcm_bytes.len());
@@ -763,7 +815,17 @@ impl McrawReader {
         }
 
         let payload = &pcm_bytes[trim_bytes..];
-        let data_len = lead_silence_bytes.saturating_add(payload.len());
+        let data_len = lead_silence_bytes
+            .checked_add(payload.len())
+            .ok_or_else(|| EngineError::nomem("mcraw WAV size overflow"))?;
+        let total_wav_len = 44usize
+            .checked_add(data_len)
+            .ok_or_else(|| EngineError::nomem("mcraw WAV total size overflow"))?;
+        if total_wav_len > MAX_AUDIO_WAV_BYTES {
+            return Err(EngineError::nomem(
+                "mcraw synthesized WAV exceeds 512 MiB limit",
+            ));
+        }
         if data_len > (u32::MAX as usize - 44) {
             return Err(EngineError::nomem("mcraw WAV exceeds 4 GiB RIFF limit"));
         }
@@ -774,7 +836,9 @@ impl McrawReader {
         let block_align: u16 = frame_align as u16;
         let riff_size: u32 = (36 + data_len) as u32;
 
-        let mut wav = Vec::with_capacity(44 + data_len);
+        let mut wav = Vec::new();
+        wav.try_reserve_exact(total_wav_len)
+            .map_err(|_| EngineError::nomem("Out of memory allocating mcraw WAV buffer"))?;
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&riff_size.to_le_bytes());
         wav.extend_from_slice(b"WAVE");
@@ -865,7 +929,9 @@ fn parse_container_meta(json: &JsonValue) -> Result<McrawContainerMeta> {
     let audio_channels = extra
         .and_then(|e| e.get("audioChannels"))
         .and_then(|v| v.as_u32())
-        .unwrap_or(0) as u16;
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&c| (c as usize).saturating_mul(4) <= u16::MAX as usize)
+        .unwrap_or(0);
 
     let disable_shading_map = json
         .get("deviceSpecificProfile")
@@ -1055,7 +1121,7 @@ fn compute_timing(frames: &[BufferOffset]) -> (u32, u32, i64) {
     }
     let first = frames.first().unwrap().timestamp_ns;
     let last = frames.last().unwrap().timestamp_ns;
-    let span_ns = last - first;
+    let span_ns: i128 = (last as i128) - (first as i128);
     if span_ns <= 0 {
         return (25, 1, 0);
     }
@@ -1174,5 +1240,54 @@ mod tests {
                 .expect_err("malicious raw_len must fail cleanly");
             assert_eq!(err.ffi_code(), 2);
         }
+
+        // Tiny blob claiming 16384x16384 compressed frame must fail BEFORE resizing bayer_buf!
+        let mut huge_blob = Vec::new();
+        huge_blob.extend_from_slice(&20u32.to_le_bytes());
+        huge_blob.extend_from_slice(&[0u8; 20]);
+        huge_blob.extend_from_slice(
+            br#"{"width":16384,"height":16384,"isCompressed":true,"compressionType":7}"#,
+        );
+        let mut bayer_buf = Vec::new();
+        assert!(reader
+            .decode_frame_blob(&huge_blob, &mut bayer_buf)
+            .is_err());
+        assert_eq!(
+            bayer_buf.capacity(),
+            0,
+            "bayer_buf must not be allocated on invalid huge payload"
+        );
+
+        // Extreme timestamps in compute_timing must not overflow i64.
+        let extreme = vec![
+            BufferOffset {
+                offset: 0,
+                timestamp_ns: i64::MIN,
+            },
+            BufferOffset {
+                offset: 0,
+                timestamp_ns: i64::MAX,
+            },
+        ];
+        let (fps_n, fps_d, dur) = compute_timing(&extreme);
+        assert!(fps_n > 0 && fps_d > 0 && dur >= 0);
+
+        // Malicious container with nframes = 10_000_000 on tiny file must reject before 160 MiB alloc.
+        let bad_path = dir.join(format!("prf_mcraw_bigidx_{}.mcraw", std::process::id()));
+        let mut bad_mc = Vec::new();
+        bad_mc.extend_from_slice(b"MOTION ");
+        bad_mc.push(3);
+        let cjson = br#"{"sensorArrangment":"rggb","extraData":{"audioSampleRate":48000,"audioChannels":70000}}"#;
+        bad_mc.extend_from_slice(&TYPE_METADATA.to_le_bytes());
+        bad_mc.extend_from_slice(&(cjson.len() as u32).to_le_bytes());
+        bad_mc.extend_from_slice(cjson);
+        bad_mc.extend_from_slice(&TYPE_BUFFER_INDEX.to_le_bytes());
+        bad_mc.extend_from_slice(&16u32.to_le_bytes());
+        bad_mc.extend_from_slice(&INDEX_MAGIC.to_le_bytes());
+        bad_mc.extend_from_slice(&10_000_000i32.to_le_bytes());
+        bad_mc.extend_from_slice(&0i64.to_le_bytes());
+        std::fs::write(&bad_path, &bad_mc).unwrap();
+        assert!(McrawReader::open_path(&bad_path).is_err());
+        let _ = std::fs::remove_file(&bad_path);
     }
 }

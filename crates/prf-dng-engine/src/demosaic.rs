@@ -19,15 +19,35 @@ pub enum DngQuality {
     Fine = 2,
 }
 
-/// Mirror-clamp coordinate `idx` into `[0, len - 1]`.
+/// Mirror out-of-bounds row coordinate `idx` into `[0, len - 1]` while preserving
+/// Bayer CFA vertical parity (`(result & 1) == idx.rem_euclid(2)` for all `len >= 2`).
+/// Mirrors `fill_bayer_halo` horizontally (`-2 -> 2, -1 -> 1, len -> len-2, len+1 -> len-3`).
 #[inline(always)]
-fn clamp_idx(idx: isize, len: usize) -> usize {
+fn mirror_bayer_idx(idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
     if idx < 0 {
-        0
-    } else if (idx as usize) >= len {
-        len - 1
+        let m = (-idx) as usize;
+        if m < len {
+            m
+        } else {
+            m & 1
+        }
     } else {
-        idx as usize
+        let u = idx as usize;
+        if u < len {
+            u
+        } else {
+            let over = u - (len - 1);
+            if over < len {
+                (len - 1) - over
+            } else if ((len - 1) & 1) == (u & 1) {
+                len - 1
+            } else {
+                len - 2
+            }
+        }
     }
 }
 
@@ -91,7 +111,7 @@ pub(crate) fn normalize_bayer_row_padded_scalar(
     out_padded: &mut [f32],
 ) {
     assert!(out_padded.len() >= w + 4);
-    let cy = clamp_idx(y, h);
+    let cy = mirror_bayer_idx(y, h);
     let row = &bayer[cy * w..(cy + 1) * w];
     let c0 = (cy & 1) << 1;
     let c1 = c0 | 1;
@@ -127,7 +147,7 @@ unsafe fn normalize_bayer_row_padded_neon(
     use std::arch::aarch64::*;
 
     assert!(out_padded.len() >= w + 4);
-    let cy = clamp_idx(y, h);
+    let cy = mirror_bayer_idx(y, h);
     let row = &bayer[cy * w..(cy + 1) * w];
     let c0 = (cy & 1) << 1;
     let c1 = c0 | 1;
@@ -210,7 +230,7 @@ pub(crate) fn normalize_bayer_row_padded_shaded_scalar(
     out_padded: &mut [f32],
 ) {
     assert!(out_padded.len() >= w + 4);
-    let cy = clamp_idx(y, h);
+    let cy = mirror_bayer_idx(y, h);
     let row = &bayer[cy * w..(cy + 1) * w];
     let c0 = (cy & 1) << 1;
     let c1 = c0 | 1;
@@ -255,7 +275,7 @@ unsafe fn normalize_bayer_row_padded_shaded_neon(
     use std::arch::aarch64::*;
 
     assert!(out_padded.len() >= w + 4);
-    let cy = clamp_idx(y, h);
+    let cy = mirror_bayer_idx(y, h);
     let row = &bayer[cy * w..(cy + 1) * w];
     let c0 = (cy & 1) << 1;
     let c1 = c0 | 1;
@@ -1006,6 +1026,13 @@ pub(crate) fn demosaic_row_half_size_scalar(
         acc[1] *= 0.5;
         *slot = acc;
     }
+    if half_w > 0 && out_rgb.len() > half_w {
+        let last = out_rgb[half_w - 1];
+        out_rgb[half_w..].fill(last);
+    } else if half_w == 0 && !out_rgb.is_empty() && w > 0 {
+        let v = norm_bayer(bayer, w, 0, y0, color);
+        out_rgb.fill([v, v, v]);
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1108,6 +1135,13 @@ unsafe fn demosaic_row_half_size_neon(
         acc[1] *= 0.5;
         *slot = acc;
     }
+    if half_w > 0 && out_rgb.len() > half_w {
+        let last = out_rgb[half_w - 1];
+        out_rgb[half_w..].fill(last);
+    } else if half_w == 0 && !out_rgb.is_empty() && w > 0 {
+        let v = norm_bayer(bayer, w, 0, y0, color);
+        out_rgb.fill([v, v, v]);
+    }
 }
 
 /// Optional lens-shading-aware 2x2 Bayer binning for `DngQuality::Fast` and half-res previews.
@@ -1184,5 +1218,12 @@ pub fn demosaic_row_half_size_shaded(
         acc[c3] += v3;
         acc[1] *= 0.5;
         *slot = acc;
+    }
+    if half_w > 0 && out_rgb.len() > half_w {
+        let last = out_rgb[half_w - 1];
+        out_rgb[half_w..].fill(last);
+    } else if half_w == 0 && !out_rgb.is_empty() && w > 0 {
+        let v = norm_bayer(bayer, w, 0, y0, color);
+        out_rgb.fill([v, v, v]);
     }
 }

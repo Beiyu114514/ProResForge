@@ -345,6 +345,11 @@ impl CubeLut3D {
                         .next()
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| EngineError::invalid("Invalid LUT_3D_SIZE"))?;
+                    if it.next().is_some() {
+                        return Err(EngineError::invalid(
+                            "Unexpected trailing tokens after LUT_3D_SIZE",
+                        ));
+                    }
                     if !(2..=256).contains(&n) {
                         return Err(EngineError::invalid("LUT_3D_SIZE out of range 2..=256"));
                     }
@@ -387,6 +392,9 @@ impl CubeLut3D {
                         .next()
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| EngineError::invalid(format!("Invalid LUT row: {line}")))?;
+                    if it.next().is_some() || !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err(EngineError::invalid(format!("Invalid LUT row: {line}")));
+                    }
                     if expect > 0 && entries.len() >= expect {
                         return Err(EngineError::invalid(format!(
                             "LUT_3D_SIZE={size} has more than {expect} rows"
@@ -683,10 +691,19 @@ impl CubeLut3D {
 fn parse_3f<'a>(it: &mut impl Iterator<Item = &'a str>, name: &str) -> Result<[f32; 3]> {
     let mut a = [0.0f32; 3];
     for slot in &mut a {
-        *slot = it
+        let v: f32 = it
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| EngineError::invalid(format!("Invalid {name}")))?;
+        if !v.is_finite() {
+            return Err(EngineError::invalid(format!("Non-finite {name}")));
+        }
+        *slot = v;
+    }
+    if it.next().is_some() {
+        return Err(EngineError::invalid(format!(
+            "Unexpected trailing tokens in {name}"
+        )));
     }
     Ok(a)
 }

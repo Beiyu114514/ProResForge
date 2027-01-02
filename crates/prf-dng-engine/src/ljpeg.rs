@@ -9,8 +9,24 @@
 //!   Bayer buffer (zero per-frame heap allocation).
 
 use crate::error::{EngineError, Result};
-use crate::tiff_dng::{DataLayout, DngCompression, DngMetadata, MAX_DIM};
+use crate::tiff_dng::{
+    validate_dng_payload, DataLayout, DngCompression, DngMetadata, MAX_DIM, MAX_RAW_SAMPLES,
+};
 use rayon::prelude::*;
+
+pub(crate) fn try_resize_u16(buf: &mut Vec<u16>, len: usize) -> Result<()> {
+    if len > MAX_RAW_SAMPLES {
+        return Err(EngineError::nomem(format!(
+            "RAW sample buffer length {len} exceeds 512 MiB limit"
+        )));
+    }
+    if len > buf.len() {
+        buf.try_reserve_exact(len - buf.len())
+            .map_err(|_| EngineError::nomem("Out of memory allocating RAW sample buffer"))?;
+    }
+    buf.resize(len, 0);
+    Ok(())
+}
 
 const HUFF_LUT_BITS: usize = 10;
 const HUFF_LUT_SIZE: usize = 1 << HUFF_LUT_BITS;
@@ -40,10 +56,15 @@ impl HuffTable {
         };
         let mut code: u32 = 0;
         let mut sym_idx: usize = 0;
+        let mut left: i32 = 1;
         for bits in 1..=16usize {
             let cnt = counts[bits - 1] as usize;
             if sym_idx + cnt > symbols.len() {
                 return Err(EngineError::invalid("LJpeg DHT symbol table truncated"));
+            }
+            left = (left << 1) - cnt as i32;
+            if left < 0 {
+                return Err(EngineError::invalid("LJpeg oversubscribed Huffman table"));
             }
             if cnt == 0 {
                 t.max_code[bits] = -1;
@@ -58,6 +79,14 @@ impl HuffTable {
                             let shift = HUFF_LUT_BITS - bits;
                             let fill = 1usize << shift;
                             let base = c << shift;
+                            if base
+                                .checked_add(fill)
+                                .map_or(true, |end| end > HUFF_LUT_SIZE)
+                            {
+                                return Err(EngineError::invalid(
+                                    "LJpeg Huffman code exceeds fast LUT bounds",
+                                ));
+                            }
                             let entry = bits as i32; // diff = 0, total_len = bits
                             for slot in &mut t.fast_lut[base..base + fill] {
                                 *slot = entry;
@@ -74,6 +103,14 @@ impl HuffTable {
                                 let diff = if vi < half { vi - neg_bias } else { vi };
                                 let entry = (diff << 8) | (total_len as i32);
                                 let base = ((c << sym) | v) << rem_shift;
+                                if base
+                                    .checked_add(fill)
+                                    .map_or(true, |end| end > HUFF_LUT_SIZE)
+                                {
+                                    return Err(EngineError::invalid(
+                                        "LJpeg fused Huffman code exceeds fast LUT bounds",
+                                    ));
+                                }
                                 for slot in &mut t.fast_lut[base..base + fill] {
                                     *slot = entry;
                                 }
@@ -83,6 +120,14 @@ impl HuffTable {
                             let shift = HUFF_LUT_BITS - bits;
                             let fill = 1usize << shift;
                             let base = c << shift;
+                            if base
+                                .checked_add(fill)
+                                .map_or(true, |end| end > HUFF_LUT_SIZE)
+                            {
+                                return Err(EngineError::invalid(
+                                    "LJpeg Huffman code exceeds fast LUT bounds",
+                                ));
+                            }
                             let entry = ((sym as i32) << 8) | (0x80 | (bits as i32));
                             for slot in &mut t.fast_lut[base..base + fill] {
                                 *slot = entry;
@@ -302,7 +347,7 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
 
     // SOS parameters.
     let mut sos_data_off: Option<usize> = None;
-    let mut comp_tbl: [usize; 4] = [0; 4];
+    let mut comp_tbl: [Option<usize>; 4] = [None; 4];
     let mut predictor: u8 = 1;
     let mut point_transform: u8 = 0;
 
@@ -407,15 +452,20 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
                         "LJpeg SOS component count mismatch",
                     ));
                 }
+                comp_tbl = [None; 4];
                 for s in 0..ns {
                     let cid = seg[1 + s * 2];
                     let td = (seg[1 + s * 2 + 1] >> 4) as usize;
                     if td >= 4 || tables[td].is_none() {
                         return Err(EngineError::invalid("LJpeg SOS references missing DHT"));
                     }
-                    // Map SOS component id to SOF component order (or positional fallback).
-                    let slot = comps.iter().position(|c| c.id == cid).unwrap_or(s);
-                    comp_tbl[slot] = td;
+                    let slot = comps.iter().position(|c| c.id == cid).ok_or_else(|| {
+                        EngineError::invalid("LJpeg SOS references unknown component id")
+                    })?;
+                    if comp_tbl[slot].is_some() {
+                        return Err(EngineError::invalid("LJpeg SOS duplicate component id"));
+                    }
+                    comp_tbl[slot] = Some(td);
                 }
                 predictor = seg[1 + ns * 2];
                 if predictor == 0 {
@@ -439,20 +489,22 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
     if sof_w == 0 || sof_h == 0 || ncomp == 0 {
         return Err(EngineError::invalid("LJpeg missing SOF3"));
     }
-    let max_samples = (MAX_DIM as usize)
-        .checked_mul(MAX_DIM as usize)
-        .and_then(|v| v.checked_mul(4))
-        .unwrap_or(usize::MAX);
+    let mut comp_tables: [Option<&HuffTable>; 4] = [None; 4];
+    for c in 0..ncomp {
+        let td =
+            comp_tbl[c].ok_or_else(|| EngineError::invalid("LJpeg SOS missing component table"))?;
+        comp_tables[c] = Some(
+            tables[td]
+                .as_ref()
+                .ok_or_else(|| EngineError::invalid("LJpeg SOS references missing DHT"))?,
+        );
+    }
     let total_samples = sof_w
         .checked_mul(sof_h)
         .and_then(|v| v.checked_mul(ncomp))
         .ok_or_else(|| EngineError::nomem("LJpeg sample count overflow"))?;
-    if total_samples > max_samples {
-        return Err(EngineError::nomem(format!(
-            "LJpeg decoded sample count {total_samples} exceeds limit"
-        )));
-    }
-    let mut out = vec![0u16; total_samples];
+    let mut out = Vec::new();
+    try_resize_u16(&mut out, total_samples)?;
     let init_pred: i32 = 1i32 << (precision.saturating_sub(point_transform).saturating_sub(1));
     let row_stride = sof_w * ncomp;
 
@@ -464,8 +516,8 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
     // (predictor 1, no restart interval, point_transform == 0): 2-component & 4-component!
     if restart_interval == 0 && predictor == 1 && point_transform == 0 {
         if ncomp == 2 {
-            let t0 = tables[comp_tbl[0]].as_ref().unwrap();
-            let t1 = tables[comp_tbl[1]].as_ref().unwrap();
+            let t0 = comp_tables[0].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t1 = comp_tables[1].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
             for y in 0..sof_h {
                 let (mut p0, mut p1) = if y == 0 {
                     (init_pred, init_pred)
@@ -484,9 +536,9 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             return Ok((sof_w, sof_h, ncomp, out));
         }
         if ncomp == 3 {
-            let t0 = tables[comp_tbl[0]].as_ref().unwrap();
-            let t1 = tables[comp_tbl[1]].as_ref().unwrap();
-            let t2 = tables[comp_tbl[2]].as_ref().unwrap();
+            let t0 = comp_tables[0].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t1 = comp_tables[1].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t2 = comp_tables[2].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
             for y in 0..sof_h {
                 let (mut p0, mut p1, mut p2) = if y == 0 {
                     (init_pred, init_pred, init_pred)
@@ -507,10 +559,10 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
             return Ok((sof_w, sof_h, ncomp, out));
         }
         if ncomp == 4 {
-            let t0 = tables[comp_tbl[0]].as_ref().unwrap();
-            let t1 = tables[comp_tbl[1]].as_ref().unwrap();
-            let t2 = tables[comp_tbl[2]].as_ref().unwrap();
-            let t3 = tables[comp_tbl[3]].as_ref().unwrap();
+            let t0 = comp_tables[0].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t1 = comp_tables[1].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t2 = comp_tables[2].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+            let t3 = comp_tables[3].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
             for y in 0..sof_h {
                 let (mut p0, mut p1, mut p2, mut p3) = if y == 0 {
                     (init_pred, init_pred, init_pred, init_pred)
@@ -542,9 +594,9 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
     // Fast path for Apple ProRAW Lossless JPEG (predictor 7 = (ra + rb) >> 1, 3 interleaved RGB
     // components, no restart interval, point_transform == 0). Eliminates per-sample branches.
     if restart_interval == 0 && predictor == 7 && point_transform == 0 && ncomp == 3 {
-        let t0 = tables[comp_tbl[0]].as_ref().unwrap();
-        let t1 = tables[comp_tbl[1]].as_ref().unwrap();
-        let t2 = tables[comp_tbl[2]].as_ref().unwrap();
+        let t0 = comp_tables[0].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+        let t1 = comp_tables[1].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+        let t2 = comp_tables[2].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
         {
             let (mut p0, mut p1, mut p2) = (init_pred, init_pred, init_pred);
             let row0 = &mut out[..row_stride];
@@ -609,7 +661,9 @@ pub fn decode_ljpeg_stream(stream: &[u8]) -> Result<(usize, usize, usize, Vec<u1
                     let rc = out[(y - 1) * row_stride + (x - 1) * ncomp + c] as i32;
                     predict(predictor, ra, rb, rc)
                 };
-                let diff = br.decode_diff(tables[comp_tbl[c]].as_ref().unwrap())?;
+                let tbl =
+                    comp_tables[c].ok_or_else(|| EngineError::invalid("LJpeg missing DHT"))?;
+                let diff = br.decode_diff(tbl)?;
                 let val = ((pred + diff) & 0xFFFF) as u16;
                 out[row_off + x * ncomp + c] = val.wrapping_shl(point_transform as u32);
             }
@@ -819,6 +873,10 @@ pub fn unpack_dng_bayer(
     bayer_out: &mut Vec<u16>,
     raw_scratch: &mut Vec<u16>,
 ) -> Result<()> {
+    // Validate full strip/tile table coverage, payload byte ranges, and sample budget
+    // BEFORE reserving/resizing any pixel buffer (prevents OOM abort & stale tail rows).
+    validate_dng_payload(dng_bytes, meta)?;
+
     let raw_w = meta.raw_w as usize;
     let raw_h = meta.raw_h as usize;
     let need_crop = meta.crop_x != 0
@@ -831,10 +889,10 @@ pub fn unpack_dng_bayer(
         .ok_or_else(|| EngineError::nomem("Bayer buffer size overflow"))?;
 
     let target: &mut Vec<u16> = if need_crop {
-        raw_scratch.resize(raw_len, 0);
+        try_resize_u16(raw_scratch, raw_len)?;
         raw_scratch
     } else {
-        bayer_out.resize(raw_len, 0);
+        try_resize_u16(bayer_out, raw_len)?;
         bayer_out
     };
 
@@ -845,21 +903,26 @@ pub fn unpack_dng_bayer(
             byte_counts,
         } => {
             let rps = *rows_per_strip as usize;
-            let nstrips = offsets.len();
+            let need_strips = raw_h.div_ceil(rps);
+            if offsets.len() < need_strips || byte_counts.len() < need_strips {
+                return Err(EngineError::invalid(
+                    "DNG strip table has fewer entries than image rows",
+                ));
+            }
             let row_bytes = (raw_w * meta.bits_per_sample as usize).div_ceil(8);
 
-            // Split mutable target into disjoint horizontal strip slices for lock-free parallel unpack!
-            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(nstrips);
+            // Split mutable target into disjoint horizontal strip slices covering all `raw_h` rows.
+            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(need_strips);
             let mut rem = target.as_mut_slice();
-            for s in 0..nstrips {
+            for s in 0..need_strips {
                 let y0 = s * rps;
-                if y0 >= raw_h {
-                    break;
-                }
                 let sh = rps.min(raw_h - y0);
                 let (head, tail) = rem.split_at_mut(sh * raw_w);
                 strip_slices.push((s, head));
                 rem = tail;
+            }
+            if !rem.is_empty() {
+                return Err(EngineError::invalid("DNG strips do not cover full height"));
             }
 
             strip_slices
@@ -982,7 +1045,12 @@ pub fn unpack_dng_bayer(
                                 .ok_or_else(|| EngineError::invalid("Tile data out of bounds"))?;
                             let x0 = tx * tw;
                             let cw = tw.min(raw_w - x0);
-                            let mut tile_buf = vec![0u16; cw * bh];
+                            let mut tile_buf = Vec::new();
+                            try_resize_u16(
+                                &mut tile_buf,
+                                cw.checked_mul(bh)
+                                    .ok_or_else(|| EngineError::nomem("Tile buffer overflow"))?,
+                            )?;
                             match meta.compression {
                                 DngCompression::Uncompressed => {
                                     let mut tmp_row = vec![0u16; tw];
@@ -1049,7 +1117,10 @@ pub fn unpack_dng_bayer(
         let cy = meta.crop_y as usize;
         let cw = meta.crop_w as usize;
         let ch = meta.crop_h as usize;
-        bayer_out.resize(cw * ch, 0);
+        let crop_len = cw
+            .checked_mul(ch)
+            .ok_or_else(|| EngineError::nomem("Cropped Bayer buffer overflow"))?;
+        try_resize_u16(bayer_out, crop_len)?;
         let src = raw_scratch.as_slice();
         bayer_out
             .par_chunks_mut(cw)
@@ -1075,6 +1146,9 @@ pub fn unpack_dng_linear_rgb(
     rgb_out: &mut Vec<u16>,
     raw_scratch: &mut Vec<u16>,
 ) -> Result<()> {
+    // Validate full strip/tile coverage, byte bounds, and sample budget BEFORE allocation.
+    validate_dng_payload(dng_bytes, meta)?;
+
     let raw_w = meta.raw_w as usize;
     let raw_h = meta.raw_h as usize;
     let spp = meta.samples_per_pixel as usize;
@@ -1095,12 +1169,23 @@ pub fn unpack_dng_linear_rgb(
     let raw_len = raw_row_samples
         .checked_mul(raw_h)
         .ok_or_else(|| EngineError::nomem("LinearRaw buffer size overflow"))?;
+    if need_crop || need_expand_mono {
+        let out_len = (meta.crop_w as usize)
+            .checked_mul(meta.crop_h as usize)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| EngineError::nomem("LinearRaw RGB output overflow"))?;
+        if out_len > MAX_RAW_SAMPLES {
+            return Err(EngineError::nomem(
+                "LinearRaw RGB output exceeds 512 MiB limit",
+            ));
+        }
+    }
 
     let target: &mut Vec<u16> = if need_crop || need_expand_mono {
-        raw_scratch.resize(raw_len, 0);
+        try_resize_u16(raw_scratch, raw_len)?;
         raw_scratch
     } else {
-        rgb_out.resize(raw_len, 0);
+        try_resize_u16(rgb_out, raw_len)?;
         rgb_out
     };
 
@@ -1111,20 +1196,27 @@ pub fn unpack_dng_linear_rgb(
             byte_counts,
         } => {
             let rps = *rows_per_strip as usize;
-            let nstrips = offsets.len();
+            let need_strips = raw_h.div_ceil(rps);
+            if offsets.len() < need_strips || byte_counts.len() < need_strips {
+                return Err(EngineError::invalid(
+                    "LinearRaw strip table has fewer entries than image rows",
+                ));
+            }
             let row_bytes = (raw_row_samples * meta.bits_per_sample as usize).div_ceil(8);
 
-            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(nstrips);
+            let mut strip_slices: Vec<(usize, &mut [u16])> = Vec::with_capacity(need_strips);
             let mut rem = target.as_mut_slice();
-            for s in 0..nstrips {
+            for s in 0..need_strips {
                 let y0 = s * rps;
-                if y0 >= raw_h {
-                    break;
-                }
                 let sh = rps.min(raw_h - y0);
                 let (head, tail) = rem.split_at_mut(sh * raw_row_samples);
                 strip_slices.push((s, head));
                 rem = tail;
+            }
+            if !rem.is_empty() {
+                return Err(EngineError::invalid(
+                    "LinearRaw strips do not cover full height",
+                ));
             }
 
             strip_slices
@@ -1256,7 +1348,13 @@ pub fn unpack_dng_linear_rgb(
                             let x0 = tx * tw;
                             let cw = tw.min(raw_w - x0);
                             let cw_samples = cw * spp;
-                            let mut tile_buf = vec![0u16; cw_samples * bh];
+                            let mut tile_buf = Vec::new();
+                            try_resize_u16(
+                                &mut tile_buf,
+                                cw_samples
+                                    .checked_mul(bh)
+                                    .ok_or_else(|| EngineError::nomem("Tile buffer overflow"))?,
+                            )?;
                             match meta.compression {
                                 DngCompression::Uncompressed => {
                                     let mut tmp_row = vec![0u16; tile_row_samples];
@@ -1323,7 +1421,11 @@ pub fn unpack_dng_linear_rgb(
         let cy = meta.crop_y as usize;
         let cw = meta.crop_w as usize;
         let ch = meta.crop_h as usize;
-        rgb_out.resize(cw * ch * 3, 0);
+        let out_len = cw
+            .checked_mul(ch)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| EngineError::nomem("LinearRaw RGB output overflow"))?;
+        try_resize_u16(rgb_out, out_len)?;
         let src = raw_scratch.as_slice();
         if need_expand_mono {
             rgb_out

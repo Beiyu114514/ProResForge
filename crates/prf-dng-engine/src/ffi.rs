@@ -109,6 +109,36 @@ fn write_err(err_buf: *mut c_char, err_cap: usize, msg: &str) {
     }
 }
 
+/// Return `true` if two byte buffers `[a, a+a_len)` and `[b, b+b_len)` overlap (or wrap address space).
+/// Prevents constructing aliasing `&mut [u8]` slices across FFI multi-plane outputs.
+fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let Some(a1) = a0.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b1) = b0.checked_add(b_len) else {
+        return true;
+    };
+    a0 < b1 && b0 < a1
+}
+
+fn check_disjoint_planes(planes: &[(*const u8, usize)]) -> crate::error::Result<()> {
+    for i in 0..planes.len() {
+        for j in (i + 1)..planes.len() {
+            if ranges_overlap(planes[i].0, planes[i].1, planes[j].0, planes[j].1) {
+                return Err(EngineError::invalid(
+                    "overlapping output plane buffers passed across FFI",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn prf_rs_version() -> *const c_char {
     #[cfg(target_arch = "aarch64")]
@@ -277,8 +307,10 @@ pub unsafe extern "C" fn prf_rs_probe_dng_header(
 /// Probe a raw DNG buffer for fast-path compatibility and frame geometry.
 ///
 /// # Safety
-/// `sess` must be a valid live session pointer; `dng_bytes` must be valid for `dng_len` bytes;
-/// non-null `out_meta` / `err_buf` must be valid for writes.
+/// `sess` must be a valid live session pointer with NO concurrent mutable FFI call
+/// (`prf_rs_encode_*` / `prf_rs_decode_*` / `prf_rs_session_destroy`) executing on the same
+/// `sess`; `dng_bytes` must be valid for `dng_len` bytes; non-null `out_meta` / `err_buf` must
+/// be valid for writes.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_probe_dng(
     sess: *const PrfRsSession,
@@ -384,9 +416,10 @@ pub unsafe extern "C" fn prf_rs_encode_dng(
 /// direct ingestion by MediaCodec / FFmpeg H.265, H.264, or VP9 encoders.
 ///
 /// # Safety
-/// `sess` must be an exclusively borrowed live session pointer; `dng_bytes` must be valid
-/// for `dng_len` bytes; `dst_y`, `dst_u` (and `dst_v` for 3-plane formats) must point to
-/// writable plane buffers of at least `out_h * stride_y` and `chroma_h * stride_{u,v}` bytes.
+/// `sess` must be an exclusively borrowed live session pointer (no concurrent probe/encode/decode
+/// on the same `sess`); `dng_bytes` must be valid for `dng_len` bytes; `dst_y`, `dst_u` (and
+/// `dst_v` for 3-plane formats) must point to mutually non-overlapping writable plane buffers of
+/// at least `out_h * stride_y` and `chroma_h * stride_{u,v}` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
     sess: *mut PrfRsSession,
@@ -435,13 +468,17 @@ pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
         let u_len = ch
             .checked_mul(stride_u)
             .ok_or_else(|| EngineError::invalid("U plane byte size overflow"))?;
+        let v_len = if need_v {
+            ch.checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane byte size overflow"))?
+        } else {
+            0
+        };
+        check_disjoint_planes(&[(dst_y, y_len), (dst_u, u_len), (dst_v, v_len)])?;
         let y_slice = std::slice::from_raw_parts_mut(dst_y, y_len);
         let u_slice = std::slice::from_raw_parts_mut(dst_u, u_len);
         let mut empty_v: [u8; 0] = [];
         let v_slice: &mut [u8] = if need_v {
-            let v_len = ch
-                .checked_mul(stride_v)
-                .ok_or_else(|| EngineError::invalid("V plane byte size overflow"))?;
             std::slice::from_raw_parts_mut(dst_v, v_len)
         } else {
             &mut empty_v
@@ -474,7 +511,9 @@ pub unsafe extern "C" fn prf_rs_decode_dng_yuv(
 /// for `preview.cpp` thumbnails and FFmpeg ProRes 4444 paths.
 ///
 /// # Safety
-/// `sess` must be exclusively borrowed; `dng_bytes[..dng_len]` and plane buffers must be valid.
+/// `sess` must be exclusively borrowed (no concurrent probe/encode/decode on the same `sess`);
+/// `dng_bytes[..dng_len]` and mutually non-overlapping plane buffers `dst_g`/`dst_b`/`dst_r` must
+/// be valid.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_decode_dng_gbrp16(
     sess: *mut PrfRsSession,
@@ -517,6 +556,7 @@ pub unsafe extern "C" fn prf_rs_decode_dng_gbrp16(
         let r_len = dec_h
             .checked_mul(stride_r)
             .ok_or_else(|| EngineError::invalid("R plane size overflow"))?;
+        check_disjoint_planes(&[(dst_g, g_len), (dst_b, b_len), (dst_r, r_len)])?;
         let g_slice = std::slice::from_raw_parts_mut(dst_g, g_len);
         let b_slice = std::slice::from_raw_parts_mut(dst_b, b_len);
         let r_slice = std::slice::from_raw_parts_mut(dst_r, r_len);
@@ -754,7 +794,8 @@ pub unsafe extern "C" fn prf_rs_free_bytes(ptr_val: *mut u8, len: usize) {
 /// Probe a packed `.mcraw` frame blob without decoding pixels.
 ///
 /// # Safety
-/// `sess`, `mc`, and `blob[..blob_len]` must be valid.
+/// `sess` must be live with NO concurrent mutable call on the same `sess`; `mc`, and
+/// `blob[..blob_len]` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_probe_mcraw(
     sess: *const PrfRsSession,
@@ -855,7 +896,8 @@ pub unsafe extern "C" fn prf_rs_encode_mcraw(
 /// Decode one packed `.mcraw` frame blob directly into caller-owned YUV planes.
 ///
 /// # Safety
-/// `sess` must be exclusively borrowed; `mc`, `blob[..blob_len]`, and plane buffers must be valid.
+/// `sess` must be exclusively borrowed (no concurrent probe/encode/decode on the same `sess`);
+/// `mc`, `blob[..blob_len]`, and mutually non-overlapping plane buffers must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_decode_mcraw_yuv(
     sess: *mut PrfRsSession,
@@ -905,13 +947,17 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_yuv(
         let u_len = ch
             .checked_mul(stride_u)
             .ok_or_else(|| EngineError::invalid("U plane byte size overflow"))?;
+        let v_len = if need_v {
+            ch.checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane byte size overflow"))?
+        } else {
+            0
+        };
+        check_disjoint_planes(&[(dst_y, y_len), (dst_u, u_len), (dst_v, v_len)])?;
         let y_slice = std::slice::from_raw_parts_mut(dst_y, y_len);
         let u_slice = std::slice::from_raw_parts_mut(dst_u, u_len);
         let mut empty_v: [u8; 0] = [];
         let v_slice: &mut [u8] = if need_v {
-            let v_len = ch
-                .checked_mul(stride_v)
-                .ok_or_else(|| EngineError::invalid("V plane byte size overflow"))?;
             std::slice::from_raw_parts_mut(dst_v, v_len)
         } else {
             &mut empty_v
@@ -950,7 +996,8 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_yuv(
 /// (`dst_g`, `dst_b`, `dst_r`) for `preview.cpp` and ProRes 4444 paths.
 ///
 /// # Safety
-/// `sess` must be exclusively borrowed; `mc`, `blob[..blob_len]`, and plane buffers must be valid.
+/// `sess` must be exclusively borrowed (no concurrent probe/encode/decode on the same `sess`);
+/// `mc`, `blob[..blob_len]`, and mutually non-overlapping plane buffers must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_decode_mcraw_gbrp16(
     sess: *mut PrfRsSession,
@@ -995,6 +1042,7 @@ pub unsafe extern "C" fn prf_rs_decode_mcraw_gbrp16(
         let r_len = dec_h
             .checked_mul(stride_r)
             .ok_or_else(|| EngineError::invalid("R plane size overflow"))?;
+        check_disjoint_planes(&[(dst_g, g_len), (dst_b, b_len), (dst_r, r_len)])?;
         let g_slice = std::slice::from_raw_parts_mut(dst_g, g_len);
         let b_slice = std::slice::from_raw_parts_mut(dst_b, b_len);
         let r_slice = std::slice::from_raw_parts_mut(dst_r, r_len);
@@ -1091,7 +1139,8 @@ pub unsafe extern "C" fn prf_rs_lut_destroy(lut: *mut PrfRsLut) {
 /// `YUV420P10LE` / `YUV422P10LE` / `YUV444P10LE`) in parallel with AArch64 NEON SIMD.
 ///
 /// # Safety
-/// `lut` must be live; plane pointers must be writable for `height * stride_y` / `chroma_h * stride_{u,v}` bytes.
+/// `lut` must be live; plane pointers must be mutually non-overlapping and writable for
+/// `height * stride_y` / `chroma_h * stride_{u,v}` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn prf_rs_lut_apply_yuv(
     lut: *const PrfRsLut,
@@ -1133,13 +1182,17 @@ pub unsafe extern "C" fn prf_rs_lut_apply_yuv(
         let u_len = ch
             .checked_mul(stride_u)
             .ok_or_else(|| EngineError::invalid("U plane size overflow"))?;
+        let v_len = if need_v {
+            ch.checked_mul(stride_v)
+                .ok_or_else(|| EngineError::invalid("V plane size overflow"))?
+        } else {
+            0
+        };
+        check_disjoint_planes(&[(plane_y, y_len), (plane_u, u_len), (plane_v, v_len)])?;
         let y_slice = std::slice::from_raw_parts_mut(plane_y, y_len);
         let u_slice = std::slice::from_raw_parts_mut(plane_u, u_len);
         let mut empty_v: [u8; 0] = [];
         let v_slice: &mut [u8] = if need_v {
-            let v_len = ch
-                .checked_mul(stride_v)
-                .ok_or_else(|| EngineError::invalid("V plane size overflow"))?;
             std::slice::from_raw_parts_mut(plane_v, v_len)
         } else {
             &mut empty_v

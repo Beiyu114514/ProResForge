@@ -276,6 +276,7 @@ impl StripFusedSession {
     /// Returns `(borrowed_icpf_slice, frame_meta)`.
     pub fn encode_dng(&mut self, dng_bytes: &[u8]) -> Result<(&[u8], FrameMeta)> {
         let meta = parse_dng(dng_bytes)?;
+        validate_dng_payload(dng_bytes, &meta)?;
         let raw_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
         self.pool.install(|| {
@@ -597,6 +598,7 @@ impl StripFusedSession {
         stride_v: usize,
     ) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
+        validate_dng_payload(dng_bytes, &meta)?;
         let raw_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
         self.pool.install(|| {
@@ -913,6 +915,7 @@ impl StripFusedSession {
         stride_r: usize,
     ) -> Result<FrameMeta> {
         let meta = parse_dng(dng_bytes)?;
+        validate_dng_payload(dng_bytes, &meta)?;
         let raw_buf = &mut self.bayer_buf;
         let raw_scratch = &mut self.raw_scratch;
         self.pool.install(|| {
@@ -2090,6 +2093,17 @@ fn normalize_linear_rgb_row(
                 px[c] = ((avg - bl[c]) * sc[c]).clamp(0.0, 1.0);
             }
             *slot = px;
+        }
+        if half_w > 0 && out_rgb.len() > half_w {
+            let last = out_rgb[half_w - 1];
+            out_rgb[half_w..].fill(last);
+        } else if half_w == 0 && !out_rgb.is_empty() && src_w > 0 {
+            let mut px = [0.0f32; 3];
+            for c in 0..3 {
+                let avg = 0.5 * (r0[c] as f32 + r1[c] as f32);
+                px[c] = ((avg - bl[c]) * sc[c]).clamp(0.0, 1.0);
+            }
+            out_rgb.fill(px);
         }
     } else {
         let y = row_y.min(src_h - 1);
