@@ -5,6 +5,21 @@
 namespace proresforge {
 
 #if defined(PRF_HAS_RUST_DNG_ENGINE) && PRF_HAS_RUST_DNG_ENGINE
+// AVColorSpace -> Rust 引擎色彩空间枚举(普通视频 NEON LUT / ProRes 直出共用)。
+int32_t resolve_rs_color_space(enum AVColorSpace cs)
+{
+    switch (cs) {
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            return PRF_RS_CS_BT2020;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            return PRF_RS_CS_BT601;
+        default:
+            return PRF_RS_CS_BT709;
+    }
+}
+
 int mcraw_read_frame_blob(const PrfRsMcraw *mc, size_t idx,
                                  std::vector<uint8_t> &out, std::string &err)
 {
